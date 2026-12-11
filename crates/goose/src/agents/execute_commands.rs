@@ -91,8 +91,12 @@ pub fn context_management_unsupported_message(command: &str, provider: &str) -> 
     )
 }
 
-fn is_clear_goal_param(params_str: &str) -> bool {
-    matches!(params_str, "off" | "clear" | "none")
+/// The arguments that clear a `/goal` or `/grind` instead of setting one.
+pub(crate) fn is_clear_goal_param(params_str: &str) -> bool {
+    matches!(
+        params_str,
+        "off" | "clear" | "none" | "stop" | "reset" | "cancel"
+    )
 }
 
 /// Whether a slash command should kick off an agent turn instead of just
@@ -142,6 +146,7 @@ mod tests {
         assert!(!command_starts_turn("/goal off"));
         assert!(!command_starts_turn("/goal clear"));
         assert!(!command_starts_turn("/goal none"));
+        assert!(!command_starts_turn("/goal cancel"));
         assert!(!command_starts_turn("/grind"));
         assert!(!command_starts_turn("/grind off"));
 

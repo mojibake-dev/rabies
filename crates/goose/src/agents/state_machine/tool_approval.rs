@@ -6,6 +6,13 @@ use oi_kit_agent::tool_approval::{ApprovalDecision, ToolApproval};
 
 use crate::agents::tool_execution::DECLINED_RESPONSE;
 use crate::config::permission::PermissionLevel;
+use crate::config::GooseMode;
+
+/// What the model hears when plan mode refuses a tool, so it does not mistake the
+/// refusal for the user declining.
+const PLAN_MODE_REFUSAL: &str = "Plan mode is read-only, so this tool was not run. Keep \
+    investigating with read-only tools, then call present_plan; once the user approves the \
+    plan, you can make changes.";
 use crate::conversation::message::ToolRequest;
 use crate::conversation::Conversation;
 use crate::permission::Permission;
@@ -70,8 +77,13 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
             .iter()
             .map(|request| {
                 if denied.contains(request.id.as_str()) {
+                    let reason = if session.goose_mode == GooseMode::Plan {
+                        PLAN_MODE_REFUSAL
+                    } else {
+                        DECLINED_RESPONSE
+                    };
                     return ApprovalDecision::Deny {
-                        reason: DECLINED_RESPONSE.to_string(),
+                        reason: reason.to_string(),
                     };
                 }
                 if !needs_approval.contains(request.id.as_str()) {

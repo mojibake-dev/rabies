@@ -1571,6 +1571,11 @@ fn select_goose_mode() -> anyhow::Result<GooseMode> {
             "Smart Approve Mode",
             "Editing, creating, deleting files and using extensions will require human approval",
         )
+        .item(
+            GooseMode::Plan,
+            "Plan Mode",
+            "Read-only investigation; changes wait until you approve a plan",
+        )
         .interact()?;
     Ok(mode)
 }
@@ -1580,6 +1585,7 @@ fn goose_mode_saved_message(mode: GooseMode) -> &'static str {
         GooseMode::Auto => "Set to Auto Mode - full file modification enabled",
         GooseMode::Approve => "Set to Approve Mode - all tools and modifications require approval",
         GooseMode::SmartApprove => "Set to Smart Approve Mode - modifications require approval",
+        GooseMode::Plan => "Set to Plan Mode - read-only until you approve a plan",
     }
 }
 

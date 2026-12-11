@@ -2371,7 +2371,7 @@ fn resolve_mode(
 fn permission_decision_from_mode(goose_mode: GooseMode) -> Option<PermissionDecision> {
     match goose_mode {
         GooseMode::Auto => Some(PermissionDecision::AllowOnce),
-        GooseMode::Approve | GooseMode::SmartApprove => None,
+        GooseMode::Approve | GooseMode::SmartApprove | GooseMode::Plan => None,
     }
 }
 

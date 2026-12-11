@@ -1,5 +1,6 @@
 mod edit;
 pub mod image;
+pub mod sandbox;
 pub mod shell;
 mod shell_output_streaming;
 mod shell_process;
@@ -38,6 +39,9 @@ pub struct DeveloperClient {
     edit_tools: Arc<EditTools>,
     tree_tool: Arc<TreeTool>,
     image_tool: Arc<ImageTool>,
+    /// Lets a tool see its session's mode: plan mode shells run read-only, and plan
+    /// mode refuses writes here even if an approval rule would let one through.
+    sessions: Option<Arc<crate::session::SessionManager>>,
 }
 
 fn developer_instructions() -> &'static str {
@@ -86,7 +90,27 @@ impl DeveloperClient {
             edit_tools: Arc::new(EditTools::new()),
             tree_tool: Arc::new(TreeTool::new()),
             image_tool: Arc::new(ImageTool::new()),
+            sessions: None,
         })
+    }
+
+    pub fn with_context(
+        context: crate::agents::extension::PlatformExtensionContext,
+    ) -> Result<Self> {
+        Ok(Self {
+            sessions: Some(context.session_manager),
+            ..Self::new()?
+        })
+    }
+
+    async fn in_plan_mode(&self, session_id: &str) -> bool {
+        let Some(sessions) = &self.sessions else {
+            return false;
+        };
+        sessions
+            .get_session(session_id, false)
+            .await
+            .is_ok_and(|session| session.goose_mode == crate::config::GooseMode::Plan)
     }
 
     fn schema<T: JsonSchema>() -> JsonObject {
@@ -203,18 +227,33 @@ impl PlatformExtension for DeveloperClient {
         cancel_token: CancellationToken,
     ) -> Result<CallToolResult, Error> {
         let working_dir = ctx.working_dir.as_deref();
+        let plan_mode = self.in_plan_mode(&ctx.session_id).await;
+        if plan_mode && matches!(name, "write" | "edit") {
+            return Ok(CallToolResult::error(vec![visible_text(
+                "Plan mode is read-only: no files were changed. Present the plan with \
+                 present_plan; once it is approved, make the change.",
+            )]));
+        }
         match name {
             "shell" => match Self::parse_args::<ShellParams>(arguments) {
-                Ok(params) => Ok(self
-                    .shell_tool
-                    .shell_with_cwd_and_emitter(
-                        params,
-                        working_dir,
-                        Some(&ctx.session_id),
-                        ctx.notification_emitter().cloned(),
-                        cancel_token,
-                    )
-                    .await),
+                Ok(params) => {
+                    let policy = if plan_mode {
+                        sandbox::SandboxPolicy::ReadOnly
+                    } else {
+                        sandbox::SandboxPolicy::configured()
+                    };
+                    Ok(self
+                        .shell_tool
+                        .shell_with_policy(
+                            params,
+                            working_dir,
+                            Some(&ctx.session_id),
+                            ctx.notification_emitter().cloned(),
+                            cancel_token,
+                            policy,
+                        )
+                        .await)
+                }
                 Err(error) => Ok(ShellTool::error_result(&format!("Error: {error}"), None)),
             },
             "write" => match Self::parse_args::<FileWriteParams>(arguments) {

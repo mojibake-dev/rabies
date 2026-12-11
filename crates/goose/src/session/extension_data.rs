@@ -102,6 +102,33 @@ impl TodoState {
 pub struct GoalState {
     pub goal: Option<String>,
     pub grind: Option<String>,
+    /// lysogen: how the active goal is going, as the independent evaluator sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<GoalProgress>,
+    /// lysogen: how the last goal ended, for `/goal` with no goal active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<GoalOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoalProgress {
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    /// The session's accumulated total tokens when the goal was set.
+    pub tokens_at_start: i64,
+    /// Turns the evaluator has judged so far.
+    pub checks: u32,
+    pub last_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoalOutcome {
+    pub condition: String,
+    /// True when the evaluator judged the goal met, false when it judged it impossible.
+    pub achieved: bool,
+    pub reason: String,
+    pub checks: u32,
+    pub seconds: i64,
+    pub tokens: i64,
 }
 
 impl ExtensionState for GoalState {
@@ -112,6 +139,34 @@ impl ExtensionState for GoalState {
 impl GoalState {
     pub fn of(session: &Session) -> Self {
         Self::from_extension_data(&session.extension_data).unwrap_or_default()
+    }
+}
+
+/// Plan mode (lysogen): the mode a session was in before it entered plan mode, so
+/// approving a plan returns there instead of guessing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlanState {
+    pub return_to: Option<crate::config::GooseMode>,
+}
+
+impl ExtensionState for PlanState {
+    const EXTENSION_NAME: &'static str = "plan";
+    const VERSION: &'static str = "v0";
+}
+
+impl PlanState {
+    pub fn of(session: &Session) -> Self {
+        Self::from_extension_data(&session.extension_data).unwrap_or_default()
+    }
+
+    /// The mode to leave plan mode for: where the session came from, or `Approve`, the
+    /// cautious choice, when that is unknown. Never plan itself.
+    pub fn return_mode(&self) -> crate::config::GooseMode {
+        use crate::config::GooseMode;
+        match self.return_to {
+            Some(mode) if mode != GooseMode::Plan => mode,
+            _ => GooseMode::Approve,
+        }
     }
 }
 

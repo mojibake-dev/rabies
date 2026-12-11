@@ -139,8 +139,11 @@ fn parse_arguments<T: serde::de::DeserializeOwned>(
         .map_err(|e| format!("Invalid arguments: {e}; inspect the tool's input schema"))
 }
 
+/// `delegate` and `orchestrate` hand their work off through tool-result meta, which the
+/// code-mode bridge drops (it keeps text only), so neither can be called from code.
 fn is_summon_delegate(tool: &McpTool) -> bool {
-    tool.name == "delegate" && is_tool_owned_by_extension(tool, super::summon::EXTENSION_NAME)
+    (tool.name == "delegate" || tool.name == "orchestrate")
+        && is_tool_owned_by_extension(tool, super::summon::EXTENSION_NAME)
 }
 
 fn execution_timeout() -> Duration {

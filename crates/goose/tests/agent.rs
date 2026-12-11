@@ -1674,12 +1674,17 @@ mod tests {
             async fn stream(
                 &self,
                 _model_config: &ModelConfig,
-                _system_prompt: &str,
+                system_prompt: &str,
                 _messages: &[Message],
                 _tools: &[Tool],
             ) -> Result<MessageStream, ProviderError> {
                 let count = self.call_count.fetch_add(1, Ordering::SeqCst);
-                let text = format!("Response number {count}");
+                // lysogen: the goal evaluator is a separate call; it judges the goal met.
+                let text = if system_prompt.contains("goal evaluator") {
+                    r#"{"verdict":"met","reason":"the sky is blue"}"#.to_string()
+                } else {
+                    format!("Response number {count}")
+                };
                 let message = Message::assistant().with_text(&text);
                 let usage = ProviderUsage::new(
                     "mock-model".to_string(),
@@ -1734,7 +1739,7 @@ mod tests {
                     &session.id,
                     &GoalState {
                         goal: Some("Ensure the sky is blue".to_string()),
-                        grind: None,
+                        ..Default::default()
                     },
                 )
                 .await?;

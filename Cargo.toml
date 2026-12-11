@@ -117,6 +117,11 @@ cudaforge = { git = "https://github.com/jbg/cudaforge", rev = "e7c1967340e40673d
 [profile.dev.package."*"]
 debug = false
 
+# lysogen: first-party crates keep line tables only (backtraces still resolve),
+# which keeps a debug build plus test binaries from filling a laptop disk.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.lean]
 inherits = "release"
 opt-level = "z"

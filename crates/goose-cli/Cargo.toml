@@ -12,7 +12,7 @@ description.workspace = true
 workspace = true
 
 [[bin]]
-name = "goose"
+name = "lysogen"
 path = "src/main.rs"
 
 [[bin]]
@@ -34,6 +34,10 @@ rmcp = { workspace = true }
 clap = { workspace = true }
 cliclack = { version = "0.5", default-features = false }
 console = { version = "0.16", default-features = false, features = ["std"] }
+# lysogen: edit diffs (already in the tree through insta)
+similar = "2.7.0"
+# lysogen: the inbox lives under ~/.pi/inbox
+dirs = { workspace = true }
 crossterm = { version = "0.29", default-features = false, features = ["events", "use-dev-tty", "windows"] }
 textwrap = { version = "0.16", default-features = false, features = ["unicode-width"] }
 unicode-segmentation = { version = "1.12", default-features = false }

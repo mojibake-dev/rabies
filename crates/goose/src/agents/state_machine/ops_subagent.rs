@@ -90,7 +90,7 @@ fn delegated_subagent_ids(content: &[MessageContent]) -> impl Iterator<Item = &s
     })
 }
 
-fn readable_output(output: &str) -> String {
+pub(super) fn readable_output(output: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(output) {
         Ok(serde_json::Value::Object(fields)) if fields.len() == 1 => fields
             .get("summary")
@@ -102,14 +102,12 @@ fn readable_output(output: &str) -> String {
 
 #[async_trait]
 impl SubagentRunner<Session> for ForegroundSubagentRunner {
+    // Subagents may delegate too; summon's depth limit decides whether one can.
     fn requested_subagent_session_ids(
         &self,
-        parent_session: &Session,
+        _parent_session: &Session,
         message: &Message,
     ) -> Vec<String> {
-        if parent_session.session_type == SessionType::SubAgent {
-            return Vec::new();
-        }
         delegated_subagent_ids(&message.content)
             .map(str::to_owned)
             .collect()
@@ -360,10 +358,12 @@ mod tests {
         assert!(runner
             .requested_subagent_session_ids(&parent, &Message::user().with_text("delegate"))
             .is_empty());
+        // A subagent's own delegations run too; summon's depth limit gates creating them.
         parent.session_type = SessionType::SubAgent;
-        assert!(runner
-            .requested_subagent_session_ids(&parent, &mixed)
-            .is_empty());
+        assert_eq!(
+            runner.requested_subagent_session_ids(&parent, &mixed),
+            ["first"]
+        );
         Ok(())
     }
 

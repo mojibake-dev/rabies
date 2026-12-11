@@ -362,6 +362,12 @@ impl ClaudeCodeProvider {
                 cmd.arg("--permission-prompt-tool").arg("stdio");
                 Ok(true)
             }
+            // Claude Code has its own plan mode; leaving it still asks, over stdio.
+            GooseMode::Plan => {
+                cmd.args(["--permission-mode", "plan"]);
+                cmd.arg("--permission-prompt-tool").arg("stdio");
+                Ok(true)
+            }
         }
     }
 

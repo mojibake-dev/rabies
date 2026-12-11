@@ -148,7 +148,10 @@ impl StateMachineServices {
         let input = machine
             .collect_inference_input(&session, &next_conversation)
             .await?;
-        if session.goose_mode == crate::config::GooseMode::SmartApprove {
+        if matches!(
+            session.goose_mode,
+            crate::config::GooseMode::SmartApprove | crate::config::GooseMode::Plan
+        ) {
             self.tool_inspection_manager
                 .apply_tool_annotations(&input.tools);
         }

@@ -442,20 +442,43 @@ async fn auto_effort_is_scoped_to_each_turn_and_reused_across_inferences() -> Re
     Ok(())
 }
 
+const EVALUATOR: &str = "goal evaluator";
+
 #[tokio::test]
-async fn goal_starts_nudges_and_clears_when_met() -> Result<()> {
+async fn goal_is_judged_by_a_separate_check_until_met() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
     api.on("Start working toward this goal now")
         .reply("did some work");
-    api.on("fully met").reply("goal is met");
+    api.on("independent check says")
+        .reply("migration finished, tests green");
+    api.on_system(EVALUATOR)
+        .reply(r#"{"verdict":"met","reason":"tests pass"}"#);
+    api.on_system(EVALUATOR)
+        .reply(r#"{"verdict":"not_met","reason":"run the migration tests"}"#)
+        .times(1);
 
     let (pipeline, result, _) = pipeline
         .run_reconstructing_each_step("/goal finish the migration")
         .await?;
 
-    assert_eq!(api.call_count(), 2);
+    // Two agent turns, each judged by a separate tool-less call.
+    assert_eq!(api.call_count(), 4);
+    let evaluations: Vec<_> = api
+        .calls()
+        .into_iter()
+        .filter(|call| call.system_contains(EVALUATOR))
+        .collect();
+    assert_eq!(evaluations.len(), 2);
+    assert!(evaluations[0].input_contains("<condition>\nfinish the migration\n</condition>"));
+    assert!(evaluations[1].input_contains("migration finished, tests green"));
+
     assert!(pipeline.get_goal().await.is_none());
-    result.assert_message(-1, Agent, "goal is met");
+    let state = crate::session::GoalState::of(&pipeline.session().await?);
+    let outcome = state.last_outcome.expect("goal outcome recorded");
+    assert!(outcome.achieved);
+    assert_eq!(outcome.checks, 2);
+    assert_eq!(outcome.reason, "tests pass");
+    result.assert_message(-1, Agent, "migration finished, tests green");
 
     let command = result
         .conversation()
@@ -466,36 +489,86 @@ async fn goal_starts_nudges_and_clears_when_met() -> Result<()> {
     assert!(command.is_user_visible());
     assert!(!command.is_agent_visible());
 
-    result
+    let nudges: Vec<_> = result
         .conversation()
         .messages()
         .iter()
-        .find(|message| {
-            message.as_concat_text().contains("finish the migration")
-                && !message.is_user_visible()
-                && message.is_agent_visible()
-        })
-        .expect("hidden goal kickoff");
-    result
-        .conversation()
-        .messages()
-        .iter()
-        .find(|message| {
-            message.as_concat_text().contains("fully met")
-                && !message.is_user_visible()
-                && message.is_agent_visible()
-        })
-        .expect("hidden goal nudge");
+        .filter(|message| message.metadata.operation_note("retry", NUDGED).is_some())
+        .collect();
+    assert_eq!(nudges.len(), 1);
+    assert!(nudges[0]
+        .as_concat_text()
+        .contains("run the migration tests"));
+    assert!(!nudges[0].is_user_visible() && nudges[0].is_agent_visible());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_judged_impossible_is_cleared() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    api.on("Start working toward this goal now")
+        .reply("there is no network here");
+    api.on_system(EVALUATOR)
+        .reply(r#"{"verdict":"impossible","reason":"needs network access"}"#);
+
+    pipeline.run(["/goal download the dataset"]).await?;
+
+    assert_eq!(api.call_count(), 2);
+    assert!(pipeline.get_goal().await.is_none());
+    let outcome = crate::session::GoalState::of(&pipeline.session().await?)
+        .last_outcome
+        .expect("goal outcome recorded");
+    assert!(!outcome.achieved);
+    assert_eq!(outcome.reason, "needs network access");
+    let status = pipeline.run(["/goal"]).await?;
+    status.assert_message(-1, Agent, "judged impossible");
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_loop_stops_when_turns_call_no_tools() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    api.on("Start working toward this goal now")
+        .reply("thinking about it");
+    api.on("independent check says").reply("still thinking");
+    api.on_system(EVALUATOR)
+        .reply(r#"{"verdict":"not_met","reason":"do the work"}"#);
+
+    pipeline.run(["/goal ship it"]).await?;
+
+    // Three idle turns, each judged, then lysogen hands control back.
+    assert_eq!(api.call_count(), 6);
+    assert_eq!(pipeline.get_goal().await.as_deref(), Some("ship it"));
+    let progress = crate::session::GoalState::of(&pipeline.session().await?)
+        .progress
+        .expect("goal progress recorded");
+    assert_eq!(progress.checks, 3);
+    assert_eq!(progress.last_reason.as_deref(), Some("do the work"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_check_that_cannot_be_read_keeps_the_goal_and_stops() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    api.on("Start working toward this goal now").reply("did it");
+    api.on_system(EVALUATOR).reply("looks good to me");
+
+    pipeline.run(["/goal tidy the readme"]).await?;
+
+    assert_eq!(api.call_count(), 2);
     assert_eq!(
-        result
-            .conversation()
-            .messages()
-            .iter()
-            .filter(|message| message.metadata.operation_note("retry", NUDGED).is_some())
-            .count(),
-        1
+        pipeline.get_goal().await.as_deref(),
+        Some("tidy the readme")
     );
 
+    let rejected = pipeline.run(["/goal \u{200B}\u{2060}"]).await?;
+    rejected.assert_message(-1, Agent, "empty once invisible characters are removed");
+    assert_eq!(
+        pipeline.get_goal().await.as_deref(),
+        Some("tidy the readme")
+    );
+    assert_eq!(api.call_count(), 2);
     Ok(())
 }
 

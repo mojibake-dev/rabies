@@ -51,7 +51,8 @@ impl InferenceRequestPreparer<Session> for GooseInferenceRequestPreparer<'_> {
         let code_execution_mode = false;
 
         let goose_mode = session.goose_mode;
-        if goose_mode == GooseMode::SmartApprove {
+        // Plan mode (lysogen) also decides by read-only annotation, so it needs them too.
+        if matches!(goose_mode, GooseMode::SmartApprove | GooseMode::Plan) {
             self.tool_inspection_manager
                 .apply_tool_annotations(&input.tools);
         }

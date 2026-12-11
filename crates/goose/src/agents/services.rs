@@ -1428,6 +1428,21 @@ impl StateMachineServices {
     }
 
     pub async fn update_goose_mode(&self, mode: GooseMode, session_id: &str) -> Result<()> {
+        // Entering plan mode remembers where it came from, so approving the plan can
+        // return there. Every front end changes modes through here.
+        if mode == GooseMode::Plan {
+            if let Ok(session) = self.session_manager.get_session(session_id, false).await {
+                if session.goose_mode != GooseMode::Plan {
+                    let state = crate::session::extension_data::PlanState {
+                        return_to: Some(session.goose_mode),
+                    };
+                    self.session_manager
+                        .set_extension_state(session_id, &state)
+                        .await
+                        .context("Failed to remember the mode before plan mode")?;
+                }
+            }
+        }
         if let Ok(provider) = self.provider(session_id).await {
             provider
                 .update_mode(session_id, mode)

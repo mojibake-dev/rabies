@@ -387,6 +387,14 @@ impl GooseCompleter {
                 return Ok((line.len(), vec![]));
             }
 
+            // @path mentions complete the path after the @
+            if let Some(path) = last_part.strip_prefix('@') {
+                let pos = line.len() - path.len();
+                let (start, candidates) =
+                    self.filename_completer.complete(path, path.len(), ctx)?;
+                return Ok((pos + start, candidates));
+            }
+
             if last_part.starts_with('-') || last_part.contains('=') {
                 // Skip flag or key-value pairs
                 return Ok((line.len(), vec![]));
@@ -535,19 +543,25 @@ impl Hinter for GooseCompleter {
             }
             HintStatus::Default => {
                 let newline_key = super::input::get_newline_key().to_ascii_uppercase();
-                Some(format!("Enter to send · Ctrl+{newline_key} newline"))
+                let mode = super::lysogen_ui::mode_label(cache.mode);
+                Some(format!(
+                    "{mode} mode (Shift+Tab) · Enter to send · Ctrl+{newline_key} newline"
+                ))
             }
         }
     }
 }
 
 impl Highlighter for GooseCompleter {
+    /// The prompt takes the mode's color, so the mode shows even while typing. Color
+    /// codes take no width, so rustyline's cursor math is unchanged.
     fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
         &'s self,
         prompt: &'p str,
         _default: bool,
     ) -> Cow<'b, str> {
-        Cow::Borrowed(prompt)
+        let mode = self.completion_cache.read().unwrap().mode;
+        Cow::Owned(super::lysogen_ui::paint_mode(prompt, mode))
     }
 
     fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {

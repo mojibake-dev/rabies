@@ -1,6 +1,8 @@
 use crate::agents::extension::PlatformExtensionContext;
 use crate::agents::platform_extensions::PlatformExtension;
-use crate::agents::state_machine::DELEGATED_META_KEY;
+use crate::agents::state_machine::{
+    PipelinePlan, StagePlan, DELEGATED_META_KEY, PIPELINE_META_KEY,
+};
 use crate::agents::tool_execution::ToolCallContext;
 use crate::config::paths::Paths;
 use crate::config::{resolve_extensions_for_new_session, Config, GooseMode};
@@ -34,6 +36,13 @@ pub static EXTENSION_NAME: &str = "summon";
 
 const SUBAGENT_DESCRIPTION_BUDGET: usize = 160;
 
+/// How many levels of subagents may exist below a top-level session. 1 is upstream
+/// goose's behavior (subagents cannot delegate). GOOSE_MAX_DELEGATION_DEPTH overrides.
+const DEFAULT_MAX_DELEGATION_DEPTH: usize = 2;
+
+/// Upper bound on the subagents one `orchestrate` plan may create, across all stages.
+const MAX_PIPELINE_SUBAGENTS: usize = 50;
+
 fn kind_plural(kind: SourceType) -> &'static str {
     match kind {
         SourceType::Subrecipe => "Subrecipes",
@@ -56,6 +65,23 @@ pub struct DelegateParams {
     pub context: Option<String>,
     pub working_dir: Option<String>,
     pub resume: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OrchestrateParams {
+    pub stages: Vec<StageParams>,
+    pub context: Option<String>,
+    pub extensions: Option<Vec<String>>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub max_turns: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StageParams {
+    pub name: String,
+    pub tasks: Option<Vec<String>>,
+    pub each: Option<String>,
 }
 
 const DEFAULT_RESUME_INSTRUCTIONS: &str = "Continue the task from where you left off.";
@@ -332,6 +358,122 @@ fn delegated_result(text: String, subagent_id: &str) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(text)]).with_meta(Some(meta))
 }
 
+/// The instructions for every subagent of a plan, stage by stage. An `each` stage
+/// gets one copy of its instructions per subagent in the stage before it.
+fn pipeline_shape(stages: &[StageParams]) -> Result<Vec<Vec<String>>, String> {
+    if stages.is_empty() {
+        return Err("'stages' must not be empty".to_string());
+    }
+    let mut shape: Vec<Vec<String>> = Vec::new();
+    for stage in stages {
+        let tasks = match (&stage.tasks, &stage.each, shape.last()) {
+            (Some(tasks), None, _) if !tasks.is_empty() => tasks.clone(),
+            (None, Some(each), Some(previous)) => vec![each.clone(); previous.len()],
+            (None, Some(_), None) => {
+                return Err(format!(
+                    "stage '{}': the first stage needs 'tasks'; 'each' maps over a previous stage",
+                    stage.name
+                ))
+            }
+            _ => {
+                return Err(format!(
+                    "stage '{}': give exactly one of 'tasks' (non-empty) or 'each'",
+                    stage.name
+                ))
+            }
+        };
+        shape.push(tasks);
+    }
+    let total: usize = shape.iter().map(Vec::len).sum();
+    if total > MAX_PIPELINE_SUBAGENTS {
+        return Err(format!(
+            "this plan needs {total} subagents; the limit is {MAX_PIPELINE_SUBAGENTS}"
+        ));
+    }
+    Ok(shape)
+}
+
+/// The subagent sessions an `orchestrate` call has created so far. If the call errors,
+/// is cancelled, or is dropped (the user stopped the turn) before the plan is handed off,
+/// they are deleted: nothing would ever run them.
+struct PlanSetup {
+    sessions: std::sync::Arc<crate::session::SessionManager>,
+    created: Vec<String>,
+    handed_off: bool,
+}
+
+impl Drop for PlanSetup {
+    fn drop(&mut self) {
+        if self.handed_off || self.created.is_empty() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let sessions = std::sync::Arc::clone(&self.sessions);
+        let created = std::mem::take(&mut self.created);
+        runtime.spawn(async move {
+            for id in created {
+                if let Err(error) = sessions.delete_session(&id).await {
+                    warn!("could not delete abandoned subagent {id}: {error}");
+                }
+            }
+        });
+    }
+}
+
+fn max_delegation_depth() -> usize {
+    Config::global()
+        .get_param::<usize>("GOOSE_MAX_DELEGATION_DEPTH")
+        .unwrap_or(DEFAULT_MAX_DELEGATION_DEPTH)
+}
+
+#[cfg(test)]
+mod orchestrate_tests {
+    use super::*;
+
+    fn stage(name: &str, tasks: Option<&[&str]>, each: Option<&str>) -> StageParams {
+        StageParams {
+            name: name.to_string(),
+            tasks: tasks.map(|t| t.iter().map(|s| s.to_string()).collect()),
+            each: each.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn each_fans_out_over_the_previous_stage() {
+        let shape = pipeline_shape(&[
+            stage("find", Some(&["a", "b", "c"]), None),
+            stage("verify", None, Some("check it")),
+            stage("report", Some(&["merge"]), None),
+        ])
+        .unwrap();
+        assert_eq!(shape.iter().map(Vec::len).collect::<Vec<_>>(), [3, 3, 1]);
+        assert!(shape[1].iter().all(|task| task == "check it"));
+    }
+
+    #[test]
+    fn malformed_plans_are_refused() {
+        let first_each = [stage("verify", None, Some("check"))];
+        let both = [stage("x", Some(&["a"]), Some("b"))];
+        let neither = [stage("x", None, None)];
+        let empty_tasks = [stage("x", Some(&[]), None)];
+        for plan in [&first_each[..], &both, &neither, &empty_tasks, &[]] {
+            assert!(pipeline_shape(plan).is_err());
+        }
+    }
+
+    #[test]
+    fn the_subagent_limit_counts_every_stage() {
+        let tasks: Vec<&str> = vec!["t"; 30];
+        let plan = [
+            stage("a", Some(&tasks), None),
+            stage("b", None, Some("again")),
+        ];
+        assert!(pipeline_shape(&plan).unwrap_err().contains("60 subagents"));
+    }
+}
+
 fn build_instructions_with_context(context: &str, instructions: &str) -> String {
     let mut result = format!("# Reference Context\n\n{}", context);
     if !instructions.is_empty() {
@@ -542,6 +684,72 @@ impl SummonClient {
              Research (read-only): delegates explore and report back.\n\
              Work (writes): partition files strictly - no two delegates touch the same file."
                 .to_string(),
+            schema.as_object().unwrap().clone(),
+        )
+    }
+
+    fn create_orchestrate_tool(&self) -> Tool {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["stages"],
+            "properties": {
+                "stages": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Run in order. A stage's subagents run in parallel and are given the outputs of the stage before it.",
+                    "items": {
+                        "type": "object",
+                        "required": ["name"],
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "description": "Short label, e.g. research, verify, report."
+                            },
+                            "tasks": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "minItems": 1,
+                                "description": "One subagent per task. Each is given every output of the previous stage."
+                            },
+                            "each": {
+                                "type": "string",
+                                "description": "Instructions for one subagent per output of the previous stage, each given only its own output. Not allowed on the first stage."
+                            }
+                        }
+                    }
+                },
+                "context": {
+                    "type": "string",
+                    "description": "Reference context given to every subagent."
+                },
+                "extensions": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Restrict every subagent's extensions by name. Omit to inherit the parent's."
+                },
+                "provider": {"type": "string", "description": "Override LLM provider for every subagent."},
+                "model": {"type": "string", "description": "Override model for every subagent."},
+                "max_turns": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum turns per subagent."
+                }
+            }
+        });
+
+        Tool::new(
+            "orchestrate",
+            format!(
+                "Run a fixed multi-stage plan of subagents and get one report when the last stage finishes.\n\n\
+                 Each stage gives exactly one of:\n\
+                 - `tasks`: independent subagents, each given every output of the previous stage\n\
+                 - `each`: one subagent per output of the previous stage, given only that output\n\n\
+                 Patterns:\n\
+                 - Fan out, then merge: research (tasks) -> report (tasks: [\"merge into one answer\"])\n\
+                 - Find, then verify: find (tasks) -> verify (each: \"try to disprove this\") -> report (tasks: [\"keep what survived\"])\n\n\
+                 At most {MAX_PIPELINE_SUBAGENTS} subagents per plan. Subagents cannot coordinate: \
+                 partition files so no two write the same one. Use `delegate` for a single task."
+            ),
             schema.as_object().unwrap().clone(),
         )
     }
@@ -872,9 +1080,7 @@ impl SummonClient {
             .map_err(|e| format!("Failed to get session: {}", e))?;
         session.working_dir = working_dir.to_path_buf();
 
-        if session.session_type == SessionType::SubAgent {
-            return Err("Delegated tasks cannot spawn further delegations".to_string());
-        }
+        self.check_depth(&session).await?;
 
         if let Some(subagent_id) = &params.resume {
             return self
@@ -882,6 +1088,110 @@ impl SummonClient {
                 .await;
         }
         self.create_subagent(params, &session).await
+    }
+
+    /// How many subagent levels down a session is: 0 for a top-level session. An ancestor
+    /// that cannot be loaded, or a chain too long to be real, counts as past any limit;
+    /// treating it as the top would let a subagent whose parent was deleted go deeper.
+    async fn delegation_depth(&self, session: &Session) -> usize {
+        let mut depth = 0;
+        let mut parent = session.parent_session_id.clone();
+        while let Some(id) = parent {
+            depth += 1;
+            parent = match self.context.session_manager.get_session(&id, false).await {
+                Ok(session) if depth < 64 => session.parent_session_id,
+                _ => return usize::MAX,
+            };
+        }
+        depth
+    }
+
+    async fn check_depth(&self, session: &Session) -> Result<(), String> {
+        let max = max_delegation_depth();
+        if self.delegation_depth(session).await >= max {
+            return Err(format!(
+                "Delegation is limited to {max} level(s) of subagents (GOOSE_MAX_DELEGATION_DEPTH)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Creates every subagent of the plan up front, without their tasks, and leaves the
+    /// plan in the result's meta for the pipeline operation to run.
+    async fn handle_orchestrate(
+        &self,
+        session_id: &str,
+        working_dir: &Path,
+        arguments: Option<JsonObject>,
+        cancel: &CancellationToken,
+    ) -> Result<CallToolResult, String> {
+        let params: OrchestrateParams =
+            serde_json::from_value(serde_json::Value::Object(arguments.unwrap_or_default()))
+                .map_err(|e| format!("Invalid parameters: {e}"))?;
+        let mut parent = self
+            .context
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .map_err(|e| format!("Failed to get session: {e}"))?;
+        parent.working_dir = working_dir.to_path_buf();
+        self.check_depth(&parent).await?;
+
+        let shape = pipeline_shape(&params.stages)?;
+        let mut setup = PlanSetup {
+            sessions: std::sync::Arc::clone(&self.context.session_manager),
+            created: Vec::new(),
+            handed_off: false,
+        };
+        let mut stages = Vec::new();
+        for (stage, tasks) in params.stages.iter().zip(shape) {
+            let mut subagents = Vec::new();
+            for task in tasks {
+                if cancel.is_cancelled() {
+                    return Err("Cancelled while setting up the plan".to_string());
+                }
+                let delegate = DelegateParams {
+                    instructions: Some(task),
+                    context: params.context.clone(),
+                    extensions: params.extensions.clone(),
+                    provider: params.provider.clone(),
+                    model: params.model.clone(),
+                    max_turns: params.max_turns,
+                    ..Default::default()
+                };
+                self.validate_delegate_params(&delegate)?;
+                let (id, _task) = self.spawn_child(&delegate, &parent).await?;
+                setup.created.push(id.clone());
+                subagents.push(id);
+            }
+            stages.push(StagePlan {
+                name: stage.name.clone(),
+                each: stage.each.is_some(),
+                subagents,
+            });
+        }
+
+        let plan = PipelinePlan {
+            id: format!("pipeline_{:08x}", uuid::Uuid::new_v4().as_fields().0),
+            stages,
+        };
+        let outline = plan
+            .stages
+            .iter()
+            .map(|stage| format!("{} ({})", stage.name, stage.subagents.len()))
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        let mut meta = MetaObject::new();
+        meta.0.insert(
+            PIPELINE_META_KEY.to_string(),
+            serde_json::to_value(&plan).map_err(|e| e.to_string())?,
+        );
+        setup.handed_off = true;
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "Started {}: {outline}. Its report arrives when the last stage finishes.",
+            plan.id
+        ))])
+        .with_meta(Some(meta)))
     }
 
     async fn resume_subagent(
@@ -930,11 +1240,34 @@ impl SummonClient {
         params: DelegateParams,
         parent: &Session,
     ) -> Result<CallToolResult, String> {
+        let (child_id, task) = self.spawn_child(&params, parent).await?;
+        self.context
+            .session_manager
+            .add_message(
+                &child_id,
+                &Message::user().with_text(format!("Subagent ID: {child_id}\n\n{task}")),
+            )
+            .await
+            .map_err(|e| format!("Failed to save delegate task: {e}"))?;
+
+        Ok(delegated_result(
+            format!("Delegated to subagent {child_id}"),
+            &child_id,
+        ))
+    }
+
+    /// Creates and configures a subagent session without giving it its task.
+    /// Returns its id and the task to give it.
+    async fn spawn_child(
+        &self,
+        params: &DelegateParams,
+        parent: &Session,
+    ) -> Result<(String, String), String> {
         let mut recipe = self
-            .build_delegate_recipe(&params, &parent.id, &parent.working_dir)
+            .build_delegate_recipe(params, &parent.id, &parent.working_dir)
             .await?;
         let subagent_config = self
-            .resolve_subagent_config(&params, &recipe, parent)
+            .resolve_subagent_config(params, &recipe, parent)
             .await
             .map_err(|e| format!("Failed to resolve subagent config: {e}"))?;
         crate::providers::get_from_registry(&subagent_config.provider_name)
@@ -998,20 +1331,7 @@ impl SummonClient {
             .apply()
             .await
             .map_err(|e| format!("Failed to save delegate configuration: {e}"))?;
-
-        self.context
-            .session_manager
-            .add_message(
-                &child.id,
-                &Message::user().with_text(format!("Subagent ID: {}\n\n{task}", child.id)),
-            )
-            .await
-            .map_err(|e| format!("Failed to save delegate task: {e}"))?;
-
-        Ok(delegated_result(
-            format!("Delegated to subagent {}", child.id),
-            &child.id,
-        ))
+        Ok((child.id, task))
     }
 
     fn validate_resume_params(&self, params: &DelegateParams) -> Result<(), String> {
@@ -1442,18 +1762,21 @@ impl SummonClient {
 #[async_trait]
 impl PlatformExtension for SummonClient {
     async fn list_tools(&self, session_id: &str) -> Result<Vec<Tool>, Error> {
-        let is_subagent = self
+        let can_delegate = match self
             .context
             .session_manager
             .get_session(session_id, false)
             .await
-            .map(|s| s.session_type == SessionType::SubAgent)
-            .unwrap_or(false);
+        {
+            Ok(session) => self.check_depth(&session).await.is_ok(),
+            Err(_) => true,
+        };
 
         let mut tools = vec![self.create_load_tool()];
 
-        if !is_subagent {
+        if can_delegate {
             tools.push(self.create_delegate_tool());
+            tools.push(self.create_orchestrate_tool());
         }
 
         Ok(tools)
@@ -1464,7 +1787,7 @@ impl PlatformExtension for SummonClient {
         ctx: &ToolCallContext,
         name: &str,
         arguments: Option<JsonObject>,
-        _cancellation_token: CancellationToken,
+        cancellation_token: CancellationToken,
     ) -> Result<CallToolResult, Error> {
         let session_id = &ctx.session_id;
         let working_dir = self.working_dir(ctx);
@@ -1488,6 +1811,16 @@ impl PlatformExtension for SummonClient {
                     ))])),
                 }
             }
+            "orchestrate" => match self
+                .handle_orchestrate(session_id, &working_dir, arguments, &cancellation_token)
+                .await
+            {
+                Ok(result) => Ok(result),
+                Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Error: {}",
+                    error
+                ))])),
+            },
             _ => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "Error: Unknown tool: {}",
                 name
@@ -1907,6 +2240,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_missing_ancestor_counts_as_past_the_depth_limit() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let manager = Arc::new(crate::session::SessionManager::new(
+            temp_dir.path().to_path_buf(),
+        ));
+        let top = create_session(&manager, &temp_dir, SessionType::User, None).await?;
+        let child =
+            create_session(&manager, &temp_dir, SessionType::SubAgent, Some(&top.id)).await?;
+        let orphan = create_session(
+            &manager,
+            &temp_dir,
+            SessionType::SubAgent,
+            Some("deleted-session"),
+        )
+        .await?;
+        let client = SummonClient::new(create_test_context_with_session_manager(manager.clone()))?;
+        // The helper returns each session as created, before its parent link is saved.
+        let child = manager.get_session(&child.id, false).await?;
+        let orphan = manager.get_session(&orphan.id, false).await?;
+
+        assert_eq!(client.delegation_depth(&top).await, 0);
+        assert_eq!(client.delegation_depth(&child).await, 1);
+        assert!(client.check_depth(&child).await.is_ok());
+        assert!(client.check_depth(&orphan).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn delegate_resume_rejects_subagents_it_cannot_resume() -> Result<()> {
         let temp_dir = TempDir::new()?;
         let manager = Arc::new(crate::session::SessionManager::new(
@@ -1926,6 +2287,13 @@ mod tests {
         let completed =
             create_session(&manager, &temp_dir, SessionType::SubAgent, Some(&parent.id)).await?;
         complete_task(&manager, &completed.id).await?;
+        let grandchild = create_session(
+            &manager,
+            &temp_dir,
+            SessionType::SubAgent,
+            Some(&subagent.id),
+        )
+        .await?;
         let client = SummonClient::new(create_test_context_with_session_manager(manager.clone()))?;
 
         for (session_id, args, expected) in [
@@ -1949,10 +2317,17 @@ mod tests {
                 serde_json::json!({"resume": "missing"}),
                 "Failed to load subagent missing",
             ),
+            // A subagent may delegate (depth 1 < 2) but cannot resume itself.
             (
                 &subagent.id,
                 serde_json::json!({"resume": subagent.id}),
-                "Delegated tasks cannot spawn further delegations",
+                "does not belong to this session",
+            ),
+            // Two levels down is the default limit.
+            (
+                &grandchild.id,
+                serde_json::json!({"resume": subagent.id}),
+                "Delegation is limited to 2 level(s)",
             ),
             (
                 &parent.id,

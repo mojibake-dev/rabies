@@ -19,6 +19,7 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::agents::tool_execution::ToolCallNotificationEmitter;
 use crate::subprocess::SubprocessExt;
 
+use super::sandbox::{self, SandboxPolicy};
 pub use super::shell_output_streaming::{
     parse_shell_output_notification, ShellOutputNotificationChunk, ShellOutputNotificationParams,
     ShellOutputStream, DEVELOPER_SHELL_OUTPUT_NOTIFICATION_METHOD,
@@ -273,6 +274,37 @@ impl ShellTool {
         notification_emitter: Option<ToolCallNotificationEmitter>,
         cancellation_token: CancellationToken,
     ) -> CallToolResult {
+        self.shell_with_policy(
+            params,
+            working_dir,
+            session_id,
+            notification_emitter,
+            cancellation_token,
+            SandboxPolicy::configured(),
+        )
+        .await
+    }
+
+    /// Runs a command under an explicit sandbox policy; plan mode passes `ReadOnly`.
+    /// A policy that asks for a sandbox where none exists refuses to run, rather than
+    /// running unconfined.
+    pub(crate) async fn shell_with_policy(
+        &self,
+        params: ShellParams,
+        working_dir: Option<&std::path::Path>,
+        session_id: Option<&str>,
+        notification_emitter: Option<ToolCallNotificationEmitter>,
+        cancellation_token: CancellationToken,
+        policy: SandboxPolicy,
+    ) -> CallToolResult {
+        if policy != SandboxPolicy::Off && !sandbox::available() {
+            return Self::error_result(
+                "This command must run in the shell sandbox (plan mode is read-only), and \
+                 the sandbox is not available here: either this system has none, or lysogen \
+                 is itself running inside a sandbox, which macOS will not nest.",
+                None,
+            );
+        }
         if params.command.trim().is_empty() {
             return Self::error_result("Command cannot be empty.", None);
         }
@@ -294,6 +326,7 @@ impl ShellTool {
             session_id,
             notification_emitter,
             cancellation_token,
+            policy,
         )
         .await
         {
@@ -503,6 +536,7 @@ async fn run_command(
     session_id: Option<&str>,
     notification_emitter: Option<ToolCallNotificationEmitter>,
     cancellation_token: CancellationToken,
+    policy: SandboxPolicy,
 ) -> Result<ExecutionOutput, String> {
     let capture_limit = capture_limit_bytes();
     let deadline = Some(resolve_shell_timeout(timeout_secs))
@@ -523,7 +557,7 @@ async fn run_command(
         biased;
         _ = cancellation_token.cancelled() => return Ok(not_started(false)),
         _ = sleep_until_deadline(deadline) => return Ok(not_started(true)),
-        command = build_shell_command(command_line, working_dir, session_id) => command,
+        command = build_shell_command(command_line, working_dir, session_id, policy) => command,
     };
 
     command.stdout(Stdio::piped());
@@ -638,6 +672,7 @@ async fn build_shell_command(
     command_line: &str,
     working_dir: Option<&std::path::Path>,
     session_id: Option<&str>,
+    policy: SandboxPolicy,
 ) -> tokio::process::Command {
     #[cfg(windows)]
     let mut command = {
@@ -669,7 +704,8 @@ async fn build_shell_command(
         if is_flatpak() {
             flatpak_shell_command(&shell, command_line, working_dir, session_id).await
         } else {
-            let mut command = tokio::process::Command::new(shell);
+            let mut command = sandbox::sandboxed(policy, &shell, working_dir)
+                .unwrap_or_else(|| tokio::process::Command::new(&shell));
             command.args(unix_shell_command_args(command_line));
             if let Some(path) = working_dir {
                 command.current_dir(path);

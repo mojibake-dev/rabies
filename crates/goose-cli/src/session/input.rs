@@ -85,6 +85,28 @@ impl rustyline::ConditionalEventHandler for CtrlCHandler {
     }
 }
 
+/// Shift+Tab cycles the session mode at the prompt (auto, approve, smart_approve,
+/// plan); the prompt and hint repaint at once, and the mode applies when the input
+/// returns.
+struct ModeCycleHandler {
+    completion_cache: Arc<std::sync::RwLock<CompletionCache>>,
+}
+
+impl rustyline::ConditionalEventHandler for ModeCycleHandler {
+    fn handle(
+        &self,
+        _event: &rustyline::Event,
+        _n: u16,
+        _positive: bool,
+        _ctx: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        let mut cache = self.completion_cache.write().unwrap();
+        cache.mode = cache.mode.next();
+        cache.mode_changed = true;
+        Some(rustyline::Cmd::Repaint)
+    }
+}
+
 /// The Ctrl-modified character that inserts a newline instead of submitting the
 /// prompt. Configurable via `GOOSE_CLI_NEWLINE_KEY`, defaulting to `j` (Ctrl+J).
 /// Characters already bound to other actions are rejected: `m` (Ctrl+M is Enter)
@@ -173,6 +195,13 @@ pub fn get_input(
             rustyline::Modifiers::CTRL,
         ),
         rustyline::EventHandler::Simple(rustyline::Cmd::Newline),
+    );
+
+    editor.bind_sequence(
+        rustyline::KeyEvent(rustyline::KeyCode::BackTab, rustyline::Modifiers::NONE),
+        rustyline::EventHandler::Conditional(Box::new(ModeCycleHandler {
+            completion_cache: completion_cache.clone(),
+        })),
     );
 
     editor.bind_sequence(

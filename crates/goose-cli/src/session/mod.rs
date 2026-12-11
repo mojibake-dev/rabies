@@ -2,10 +2,14 @@ mod builder;
 mod completion;
 pub mod editor;
 mod elicitation;
+#[cfg(unix)]
+mod inbox;
 mod input;
+mod lysogen_ui;
 mod output;
 mod paste;
 mod program_status;
+mod strand;
 pub mod streaming_buffer;
 mod task_execution_display;
 mod thinking;
@@ -286,6 +290,10 @@ pub struct CompletionCache {
     pub current_session_provider: String,
     pub last_updated: Instant,
     pub hint_status: HintStatus,
+    /// The session mode as the prompt shows it; Shift+Tab advances it.
+    pub mode: GooseMode,
+    /// Set by Shift+Tab; the new mode is applied when the input returns.
+    pub mode_changed: bool,
 }
 
 impl CompletionCache {
@@ -298,6 +306,8 @@ impl CompletionCache {
             current_session_provider: String::new(),
             last_updated: Instant::now(),
             hint_status: HintStatus::Default,
+            mode: GooseMode::Auto,
+            mode_changed: false,
         }
     }
 }
@@ -648,6 +658,37 @@ impl CliSession {
         let history_manager = HistoryManager::new();
         history_manager.load(&mut editor);
 
+        // lysogen: peers can message this session; arrivals print above the prompt.
+        #[cfg(unix)]
+        let inbox = {
+            use rustyline::ExternalPrinter as _;
+            let printer = editor
+                .create_external_printer()
+                .ok()
+                .map(|printer| Arc::new(std::sync::Mutex::new(printer)));
+            inbox::Inbox::start(move |message| {
+                let line = inbox::notice(message);
+                match &printer {
+                    Some(printer) => {
+                        let _ = printer.lock().unwrap().print(line);
+                    }
+                    None => eprintln!("{line}"),
+                }
+            })
+        };
+        #[cfg(unix)]
+        if let Some(inbox) = &inbox {
+            println!(
+                "{}",
+                console::style(format!(
+                    "  ✉ inbox open at {} (pi-send --pid {})",
+                    inbox.path().display(),
+                    std::process::id()
+                ))
+                .dim()
+            );
+        }
+
         loop {
             if self
                 .extension_loading
@@ -657,7 +698,7 @@ impl CliSession {
                 self.ensure_extensions_loaded(true).await?;
             }
 
-            self.display_context_usage().await?;
+            self.display_status_line().await?;
 
             let conversation_strings: Vec<String> = self
                 .messages
@@ -675,6 +716,28 @@ impl CliSession {
             output::run_status_hook("waiting");
             program_status::report_idle();
             let input = input::get_input(&mut editor, Some(&conversation_strings))?;
+            self.apply_cycled_mode().await?;
+            // Peer messages ride with the next message, or go alone on an empty Enter.
+            #[cfg(unix)]
+            let input = match (&inbox, input) {
+                (Some(inbox), InputResult::Message(text)) => {
+                    let messages = inbox.take();
+                    if messages.is_empty() {
+                        InputResult::Message(text)
+                    } else {
+                        InputResult::Message(format!("{}\n\n{text}", inbox::frame(&messages)))
+                    }
+                }
+                (Some(inbox), InputResult::Retry) => {
+                    let messages = inbox.take();
+                    if messages.is_empty() {
+                        InputResult::Retry
+                    } else {
+                        InputResult::Message(inbox::frame(&messages))
+                    }
+                }
+                (_, other) => other,
+            };
             if matches!(input, InputResult::Exit) {
                 break;
             }
@@ -827,7 +890,8 @@ impl CliSession {
         editor: &mut rustyline::Editor<GooseCompleter, rustyline::history::DefaultHistory>,
     ) -> Result<()> {
         history.save(editor);
-        self.push_message(Message::user().with_text(content));
+        let cwd = std::env::current_dir().unwrap_or_default();
+        self.push_message(lysogen_ui::message_with_mentions(content, &cwd));
 
         let _provider = self.services.provider(&self.session_id).await?;
 
@@ -901,6 +965,67 @@ impl CliSession {
                 )
                 .dim()
             );
+        }
+    }
+
+    /// Applies a mode picked with Shift+Tab at the prompt.
+    async fn apply_cycled_mode(&self) -> Result<()> {
+        let mode = {
+            let mut cache = self.completion_cache.write().unwrap();
+            if !cache.mode_changed {
+                return Ok(());
+            }
+            cache.mode_changed = false;
+            cache.mode
+        };
+        self.handle_goose_mode(lysogen_ui::mode_label(mode)).await
+    }
+
+    /// lysogen's status line above the prompt, or upstream's context meter when the
+    /// status line is turned off. Also starts Shift+Tab from the session's mode.
+    pub async fn display_status_line(&self) -> Result<()> {
+        let provider = self.services.provider(&self.session_id).await?;
+        let model_config = self
+            .services
+            .model_config_for_session(&self.session_id)
+            .await?;
+        let context_limit =
+            goose::context_limit::get_context_limit(provider.as_ref(), &model_config.model_name)
+                .await?;
+        let session = self.get_session().await.ok();
+        let info = lysogen_ui::StatusInfo {
+            session_id: self.session_id.clone(),
+            mode: session.as_ref().map_or(GooseMode::Auto, |s| s.goose_mode),
+            provider: session
+                .as_ref()
+                .and_then(|s| s.provider_name.clone())
+                .unwrap_or_default(),
+            model: model_config.model_name.clone(),
+            cwd: session
+                .as_ref()
+                .map(|s| s.working_dir.clone())
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
+            context_tokens: session
+                .as_ref()
+                .and_then(|s| s.usage.total_tokens)
+                .map(|tokens| tokens.max(0) as usize),
+            context_limit,
+            cost_usd: session.as_ref().and_then(|s| s.accumulated_cost),
+            goal: session
+                .as_ref()
+                .and_then(|s| goose::session::GoalState::of(s).goal),
+        };
+        {
+            let mut cache = self.completion_cache.write().unwrap();
+            cache.mode = info.mode;
+            cache.mode_changed = false;
+        }
+        match lysogen_ui::status_line(&info).await {
+            Some(line) => {
+                println!("{line}");
+                Ok(())
+            }
+            None => self.display_context_usage().await,
         }
     }
 
@@ -1422,6 +1547,20 @@ impl CliSession {
                                     let permission = prompt_tool_confirmation(&confirmation_request)?;
                                     program_status::report(ProgramStatus::Working, None);
                                     permission
+                                } else if confirmation_request.tool_name
+                                    == goose::agents::platform_extensions::plan::PRESENT_PLAN_TOOL_NAME
+                                {
+                                    // Headless plan mode: nobody is here to approve, so the
+                                    // plan is the answer. Print it and stop; never carry it out.
+                                    let plan = confirmation_request
+                                        .arguments
+                                        .get("plan")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    println!("{plan}");
+                                    cancel_token_clone.cancel();
+                                    drain_stopped_run(&mut stream, &mut self.messages, &mut last_usage).await;
+                                    return Ok(());
                                 } else {
                                     // Non-interactive/headless mode: refuse to run in
                                     // Approve/SmartApprove modes since auto-allowing would
@@ -1689,6 +1828,16 @@ impl CliSession {
 
         if interactive {
             output::emit_attention_bell();
+            lysogen_ui::notify_done(
+                run_started.elapsed(),
+                if failed {
+                    "Failed"
+                } else if cancel_token_clone.is_cancelled() {
+                    "Stopped"
+                } else {
+                    "Done"
+                },
+            );
             program_status::report(
                 if failed {
                     ProgramStatus::Error

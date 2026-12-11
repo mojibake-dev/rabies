@@ -13,12 +13,15 @@ pub mod developer;
 pub mod ext_manager;
 #[cfg(feature = "code-mode")]
 mod javascript;
+pub mod peers;
+pub mod plan;
 #[cfg(feature = "scheduler")]
 pub mod scheduler;
 pub mod summarize;
 pub mod summon;
 pub mod todo;
 pub mod tom;
+pub mod web;
 
 use std::collections::HashMap;
 
@@ -183,7 +186,50 @@ pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>
                 default_enabled: true,
                 unprefixed_tools: true,
                 hidden: false,
-                client_factory: |_| Some(Box::new(developer::DeveloperClient::new().unwrap())),
+                client_factory: |ctx| {
+                    Some(Box::new(
+                        developer::DeveloperClient::with_context(ctx).unwrap(),
+                    ))
+                },
+            },
+        );
+
+        map.insert(
+            plan::EXTENSION_NAME,
+            PlatformExtensionDef {
+                name: plan::EXTENSION_NAME,
+                display_name: "Plan",
+                description: "Plan mode: read-only investigation ending in a plan you approve",
+                default_enabled: true,
+                unprefixed_tools: true,
+                hidden: true,
+                client_factory: |ctx| Some(Box::new(plan::PlanClient::new(ctx).unwrap())),
+            },
+        );
+
+        map.insert(
+            web::EXTENSION_NAME,
+            PlatformExtensionDef {
+                name: web::EXTENSION_NAME,
+                display_name: "Web",
+                description: "Search the web (SearXNG) and read pages as markdown",
+                default_enabled: true,
+                unprefixed_tools: true,
+                hidden: false,
+                client_factory: |ctx| web::WebClient::new(ctx).ok().map(|c| Box::new(c) as _),
+            },
+        );
+
+        map.insert(
+            peers::EXTENSION_NAME,
+            PlatformExtensionDef {
+                name: peers::EXTENSION_NAME,
+                display_name: "Peers",
+                description: "Message the other agents on this machine (Claude Code, pi)",
+                default_enabled: true,
+                unprefixed_tools: true,
+                hidden: false,
+                client_factory: |ctx| peers::PeersClient::new(ctx).ok().map(|c| Box::new(c) as _),
             },
         );
 

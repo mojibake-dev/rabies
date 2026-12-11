@@ -6,6 +6,7 @@
 //! configuration is part of `Agent::reply`, not the state-machine protocol.
 
 mod effects;
+pub(crate) mod goal_check;
 mod inference_preparation;
 mod ops_auto_effort;
 mod ops_context_relevance;
@@ -13,6 +14,7 @@ mod ops_doctor;
 mod ops_final_output;
 mod ops_llm;
 mod ops_mcp_prompts;
+mod ops_pipeline;
 mod ops_platform_extensions;
 mod ops_project;
 mod ops_recipe;
@@ -64,6 +66,7 @@ pub(super) use ops_doctor::DoctorOperation;
 pub(super) use ops_final_output::{recipe_unsupported_message, GooseFinalOutputSchemaSource};
 pub(super) use ops_llm::{GooseInferenceProvider, InferenceRunner};
 pub(super) use ops_mcp_prompts::McpPromptOperation;
+pub(super) use ops_pipeline::{PipelineOperation, PipelinePlan, StagePlan, PIPELINE_META_KEY};
 pub(super) use ops_platform_extensions::PlatformExtensionOperation;
 pub(super) use ops_project::ProjectOperation;
 pub(super) use ops_recipe::RecipeOperation;

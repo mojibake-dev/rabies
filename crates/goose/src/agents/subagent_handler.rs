@@ -88,7 +88,7 @@ impl ForegroundSubagentRunner {
         Self { services }
     }
 
-    fn session_manager(&self) -> &SessionManager {
+    pub(crate) fn session_manager(&self) -> &SessionManager {
         &self.services.session_manager
     }
 

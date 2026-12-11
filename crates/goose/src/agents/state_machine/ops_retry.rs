@@ -4,9 +4,11 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use std::time::Duration;
 
+use crate::agents::execute_commands::is_clear_goal_param;
 use crate::agents::retry::{
     execute_on_failure_command_with_timeout, execute_success_checks_with_timeout,
 };
+use crate::agents::state_machine::goal_check::{self, GoalJudge, Verdict};
 use crate::agents::state_machine::{
     applied, ends_turn, messages_since_kickoff, not_applicable, yielded, yielded_with, Command,
     ConversationEffect, Emitter, GooseEffect, Operation, OperationResult,
@@ -14,7 +16,7 @@ use crate::agents::state_machine::{
 use crate::agents::types::RetryConfig;
 use crate::conversation::message::{Message, MessageErrorKind, SystemNotificationType};
 use crate::conversation::Conversation;
-use crate::session::{GoalState, Session};
+use crate::session::{GoalOutcome, GoalProgress, GoalState, Session};
 
 pub(super) const NUDGED: &str = "nudged";
 pub(super) const ATTEMPTS: &str = "attempts";
@@ -35,13 +37,29 @@ enum GoalKind {
 pub struct RetryOperation {
     retry_timeout: Duration,
     on_failure_timeout: Duration,
+    judge: GoalJudge,
+}
+
+fn notice(text: impl Into<String>) -> Message {
+    Message::assistant().with_system_notification(SystemNotificationType::InlineMessage, text)
+}
+
+fn session_tokens(session: &Session) -> i64 {
+    session.accumulated_usage.total_tokens.unwrap_or(0)
+}
+
+fn elapsed_since(progress: &GoalProgress) -> Duration {
+    (chrono::Utc::now() - progress.started_at)
+        .to_std()
+        .unwrap_or_default()
 }
 
 impl RetryOperation {
-    pub fn new(retry_timeout: Duration, on_failure_timeout: Duration) -> Self {
+    pub fn new(retry_timeout: Duration, on_failure_timeout: Duration, judge: GoalJudge) -> Self {
         Self {
             retry_timeout,
             on_failure_timeout,
+            judge,
         }
     }
 
@@ -58,12 +76,6 @@ impl RetryOperation {
         Ok(Conversation::new_unvalidated(
             conversation.messages()[..=kickoff].to_vec(),
         ))
-    }
-
-    fn goal_was_nudged(&self, messages: &[Message]) -> bool {
-        messages
-            .iter()
-            .any(|message| self.message_meta(message, NUDGED).is_some())
     }
 
     /// Attempts are counted on the kickoff message because a retry replaces the
@@ -86,38 +98,59 @@ impl RetryOperation {
         emit: &Emitter,
     ) -> Result<OperationResult<GooseEffect>> {
         let mut state = GoalState::of(session);
-        let (name, label, target) = match kind {
-            GoalKind::Goal => ("goal", "goal", &mut state.goal),
-            GoalKind::Grind => ("grind", "grind goal", &mut state.grind),
-        };
-        let starts_turn = !params.is_empty() && !matches!(params, "off" | "clear" | "none");
+        let params = params.trim();
+        let clearing = is_clear_goal_param(params);
+        let mut starts_turn = !params.is_empty() && !clearing;
+        let mut changed = !params.is_empty();
 
-        let response = if params.is_empty() {
-            match target {
-                Some(value) => Message::assistant().with_text(format!("Current {label}: {value}")),
-                None => Message::assistant().with_text(format!(
-                    "No {label} set. Use `/{command_name} <description>` to set one.",
-                    command_name = name
-                )),
+        let response = match kind {
+            GoalKind::Goal if params.is_empty() => {
+                Message::assistant().with_text(goal_status(&state))
             }
-        } else if !starts_turn {
-            *target = None;
-            let text = match kind {
-                GoalKind::Goal => "Goal cleared. The agent will finish normally.",
-                GoalKind::Grind => "Grind cleared. The agent will finish normally.",
-            };
-            Message::assistant().with_text(text)
-        } else {
-            *target = Some(params.to_string());
-            let text = match kind {
-                GoalKind::Goal => format!(
-                    "Goal set. The agent will verify this goal is met before finishing:\n\n> {params}"
-                ),
-                GoalKind::Grind => format!(
+            GoalKind::Goal if clearing => {
+                let text = match state.goal.take() {
+                    Some(goal) => format!("Goal cleared: {goal}"),
+                    None => "No goal set".to_string(),
+                };
+                state.progress = None;
+                Message::assistant().with_text(text)
+            }
+            GoalKind::Goal => match goal_check::validate_condition(params) {
+                Ok(condition) => {
+                    state.goal = Some(condition.clone());
+                    state.progress = Some(GoalProgress {
+                        started_at: chrono::Utc::now(),
+                        tokens_at_start: session_tokens(session),
+                        checks: 0,
+                        last_reason: None,
+                    });
+                    Message::assistant().with_text(format!(
+                        "Goal set. After each turn an independent check decides whether this \
+                         holds, and lysogen keeps working until it does (`/goal clear` stops it):\n\n> {condition}"
+                    ))
+                }
+                Err(why) => {
+                    starts_turn = false;
+                    changed = false;
+                    Message::assistant().with_text(why)
+                }
+            },
+            GoalKind::Grind if params.is_empty() => {
+                Message::assistant().with_text(match &state.grind {
+                    Some(value) => format!("Current grind goal: {value}"),
+                    None => "No grind goal set. Use `/grind <description>` to set one.".to_string(),
+                })
+            }
+            GoalKind::Grind if clearing => {
+                state.grind = None;
+                Message::assistant().with_text("Grind cleared. The agent will finish normally.")
+            }
+            GoalKind::Grind => {
+                state.grind = Some(params.to_string());
+                Message::assistant().with_text(format!(
                     "Grind goal set. The agent will keep working until max_turns is reached:\n\n> {params}"
-                ),
-            };
-            Message::assistant().with_text(text)
+                ))
+            }
         };
 
         let command_message = messages_since_kickoff(conversation)?
@@ -142,14 +175,19 @@ impl RetryOperation {
             .into(),
             response.into(),
         ];
-        if !params.is_empty() {
+        if changed {
             effects.push(GooseEffect::extension_state(&state)?);
         }
         if starts_turn {
+            let goal = match kind {
+                GoalKind::Goal => state.goal.as_deref().unwrap_or(params),
+                GoalKind::Grind => params,
+            };
             effects.push(
                 Message::user()
                     .with_text(format!(
-                        "Start working toward this goal now:\n\n**Goal:** {params}"
+                        "Start working toward this goal now:\n\n**Goal:** {goal}\n\n{}",
+                        goal_check::LIMITS
                     ))
                     .with_visibility(false, true)
                     .into(),
@@ -158,6 +196,131 @@ impl RetryOperation {
             return yielded_with(effects);
         }
         applied(effects)
+    }
+
+    /// Ask the independent evaluator whether the goal holds after the turn that just
+    /// ended, then finish, keep working with its reason as guidance, or stop.
+    async fn check_goal(
+        &self,
+        goal: String,
+        mut state: GoalState,
+        session: &Session,
+        conversation: &Conversation,
+        messages: &[Message],
+        emit: &Emitter,
+    ) -> Result<OperationResult<GooseEffect>> {
+        let mut progress = state.progress.clone().unwrap_or_else(|| GoalProgress {
+            started_at: chrono::Utc::now(),
+            tokens_at_start: session_tokens(session),
+            checks: 0,
+            last_reason: None,
+        });
+        let verdict = match self
+            .judge
+            .judge(
+                &session.id,
+                &goal,
+                progress.checks,
+                elapsed_since(&progress),
+                conversation.messages(),
+            )
+            .await
+        {
+            Ok(verdict) => verdict,
+            Err(error) => {
+                let warning = emit.message(notice(format!(
+                    "Goal check failed ({error}). The goal is still set: send a message to \
+                     continue, or run /goal clear."
+                )));
+                return yielded_with([warning.into()]);
+            }
+        };
+        progress.checks += 1;
+        let (achieved, reason) = match verdict {
+            Verdict::NotMet(reason) => {
+                progress.last_reason = Some(reason.clone());
+                state.progress = Some(progress.clone());
+                let idle = goal_check::idle_goal_turns(messages, |message| {
+                    self.message_meta(message, NUDGED).is_some()
+                });
+                if idle >= goal_check::IDLE_TURN_CAP {
+                    let warning = emit.message(notice(format!(
+                        "Goal not yet met ({reason}), and the last {idle} goal turns called no \
+                         tools, so lysogen stopped looping. The goal is still set: send a \
+                         message to continue, or run /goal clear."
+                    )));
+                    return yielded_with([GooseEffect::extension_state(&state)?, warning.into()]);
+                }
+                emit.message(notice(format!(
+                    "\u{25CE} goal not yet met (check {}): {reason}",
+                    progress.checks
+                )));
+                let mut nudge = Message::user()
+                    .with_text(format!(
+                        "An independent check says the goal is not yet met:\n\n{reason}\n\n\
+                         Keep working toward it.\n\n**Goal:** {goal}\n\n{}",
+                        goal_check::LIMITS
+                    ))
+                    .with_visibility(false, true);
+                self.set_message_meta(&mut nudge, NUDGED, serde_json::json!(true));
+                return applied([GooseEffect::extension_state(&state)?, nudge.into()]);
+            }
+            Verdict::Met(reason) => (true, reason),
+            Verdict::Impossible(reason) => (false, reason),
+        };
+        let elapsed = elapsed_since(&progress);
+        emit.message(notice(if achieved {
+            format!(
+                "\u{2713} Goal achieved after {} check(s), {}: {reason}",
+                progress.checks,
+                goal_check::format_duration(elapsed)
+            )
+        } else {
+            format!("\u{2717} Goal judged impossible and cleared: {reason}")
+        }));
+        state.goal = None;
+        state.progress = None;
+        state.last_outcome = Some(GoalOutcome {
+            condition: goal,
+            achieved,
+            reason,
+            checks: progress.checks,
+            seconds: elapsed.as_secs() as i64,
+            tokens: session_tokens(session) - progress.tokens_at_start,
+        });
+        applied([GooseEffect::extension_state(&state)?])
+    }
+}
+
+/// What `/goal` with no arguments shows.
+fn goal_status(state: &GoalState) -> String {
+    if let Some(goal) = &state.goal {
+        let mut text = format!("Current goal: {goal}");
+        if let Some(progress) = &state.progress {
+            text.push_str(&format!(
+                "\n\nRunning for {}, {} check(s) so far.",
+                goal_check::format_duration(elapsed_since(progress)),
+                progress.checks
+            ));
+            if let Some(reason) = &progress.last_reason {
+                text.push_str(&format!("\nLast check: {reason}"));
+            }
+        }
+        return text;
+    }
+    match &state.last_outcome {
+        Some(outcome) => {
+            format!(
+            "No goal set. The last one was {} after {} check(s), {} and {} tokens:\n\n> {}\n\n{}",
+            if outcome.achieved { "achieved" } else { "judged impossible" },
+            outcome.checks,
+            goal_check::format_duration(Duration::from_secs(outcome.seconds.max(0) as u64)),
+            outcome.tokens,
+            outcome.condition,
+            outcome.reason,
+        )
+        }
+        None => "No goal set. Usage: `/goal <condition>`".to_string(),
     }
 }
 
@@ -210,30 +373,18 @@ impl Operation<Session, GooseEffect> for RetryOperation {
         }
 
         let state = GoalState::of(session);
-        if !self.goal_was_nudged(messages) {
-            if let Some(goal) = &state.goal {
-                let nudge = format!(
-                    "Before finishing, check whether the following goal has been fully met:\n\n\
-                     **Goal:** {goal}\n\n\
-                     If not, continue working toward it."
-                );
-                let mut message = Message::user()
-                    .with_text(&nudge)
-                    .with_visibility(false, true);
-                self.set_message_meta(&mut message, NUDGED, serde_json::json!(true));
-                emit.message(Message::assistant().with_system_notification(
-                    SystemNotificationType::InlineMessage,
-                    format!("Goal: {goal}"),
-                ));
-                return applied([message.into()]);
-            }
+        if let Some(goal) = state.goal.clone() {
+            return self
+                .check_goal(goal, state, session, conversation, messages, emit)
+                .await;
         }
 
         if let Some(grind) = &state.grind {
             let nudge = format!(
                 "Keep working. The grind goal is not yet complete:\n\n\
                  **Goal:** {grind}\n\n\
-                 Continue until it is fully done."
+                 Continue until it is fully done.\n\n{}",
+                goal_check::LIMITS
             );
             let message = Message::user()
                 .with_text(&nudge)
@@ -243,10 +394,6 @@ impl Operation<Session, GooseEffect> for RetryOperation {
                 format!("Grind: {grind}"),
             ));
             return applied([message.into()]);
-        }
-
-        if state.goal.is_some() {
-            return applied([GooseEffect::extension_state(&GoalState::default())?]);
         }
 
         let Some(retry_config) = Self::retry_config(session) else {

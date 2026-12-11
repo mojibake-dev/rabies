@@ -100,6 +100,10 @@ impl CodexProvider {
                 // Default codex behavior - interactive approvals
                 // No special flags needed
             }
+            GooseMode::Plan => {
+                // Plan mode is read-only: codex's read-only sandbox matches it
+                cmd.args(["--sandbox", "read-only"]);
+            }
         }
         Ok(())
     }

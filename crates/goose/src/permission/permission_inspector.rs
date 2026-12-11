@@ -11,6 +11,56 @@ use rmcp::model::Tool;
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
+/// Plan mode (lysogen): tools annotated read-only run; the shell runs only where it can
+/// be sandboxed read-only; subagent tools run, since their sessions inherit plan mode;
+/// session notes may be written; `present_plan` always asks, since approving it is
+/// approving the plan; everything else is refused. User permission rules are not
+/// consulted: an "always allow" must not open plan mode up.
+fn plan_mode_action(tool_name: &str, read_only: bool) -> InspectionAction {
+    use crate::agents::platform_extensions::developer::sandbox;
+    use crate::agents::platform_extensions::plan::PRESENT_PLAN_TOOL_NAME;
+    use crate::agents::platform_extensions::todo::TODO_WRITE_TOOL_NAME_COMPLETE;
+    match tool_name {
+        PRESENT_PLAN_TOOL_NAME => InspectionAction::RequireApproval(Some(
+            "Approve this plan? Plan mode ends and the plan is carried out.".to_string(),
+        )),
+        "shell" if sandbox::available() => InspectionAction::Allow,
+        "delegate" | "orchestrate" | "load" | TODO_WRITE_TOOL_NAME_COMPLETE => {
+            InspectionAction::Allow
+        }
+        _ if read_only => InspectionAction::Allow,
+        _ => InspectionAction::Deny,
+    }
+}
+
+#[cfg(test)]
+mod plan_mode_tests {
+    use super::*;
+
+    #[test]
+    fn plan_mode_reads_asks_to_leave_and_refuses_the_rest() {
+        let allowed =
+            |tool, read_only| plan_mode_action(tool, read_only) == InspectionAction::Allow;
+        assert!(allowed("tree", true));
+        assert!(allowed("some_mcp__search", true));
+        assert!(allowed("delegate", false));
+        assert!(allowed("orchestrate", false));
+        assert!(!allowed("write", false));
+        assert!(!allowed("edit", false));
+        assert!(!allowed("some_mcp__deploy", false));
+        assert!(matches!(
+            plan_mode_action("present_plan", false),
+            InspectionAction::RequireApproval(Some(_))
+        ));
+        let shell = plan_mode_action("shell", false);
+        if crate::agents::platform_extensions::developer::sandbox::available() {
+            assert_eq!(shell, InspectionAction::Allow);
+        } else {
+            assert_eq!(shell, InspectionAction::Deny);
+        }
+    }
+}
+
 /// Permission Inspector that handles tool permission checking
 pub struct PermissionInspector {
     pub permission_manager: Arc<PermissionManager>,
@@ -158,6 +208,9 @@ impl ToolInspector for PermissionInspector {
 
                 let action = match goose_mode {
                     GooseMode::Auto => InspectionAction::Allow,
+                    GooseMode::Plan => {
+                        plan_mode_action(tool_name, self.is_readonly_annotated_tool(tool_name))
+                    }
                     GooseMode::Approve | GooseMode::SmartApprove => {
                         // 1. Check user-defined permission first
                         if let Some(level) = permission_manager.get_user_permission(tool_name) {
@@ -195,6 +248,9 @@ impl ToolInspector for PermissionInspector {
                 };
 
                 let reason = match &action {
+                    _ if goose_mode == GooseMode::Plan => {
+                        "Plan mode: read-only tools and the sandboxed shell only".to_string()
+                    }
                     InspectionAction::Allow => {
                         if goose_mode == GooseMode::Auto {
                             "Auto mode - all tools approved".to_string()

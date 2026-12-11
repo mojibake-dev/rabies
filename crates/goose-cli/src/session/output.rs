@@ -1,4 +1,5 @@
 use crate::session::builder::ExtensionFailure;
+use crate::session::strand;
 use anstream::{adapter::strip_str, eprintln, println};
 use bat::WrappingMode;
 use console::{measure_text_width, style, Color, StyledObject, Term};
@@ -614,7 +615,18 @@ fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
     match &req.tool_call {
         Ok(call) => match call.name.to_string().as_str() {
             name if is_shell_tool_name(name) => render_shell_request(call, debug),
-            name if is_file_tool_name(name) => render_text_editor_request(call, debug),
+            name if is_file_tool_name(name) => {
+                render_text_editor_request(call, debug);
+                // lysogen: show what the edit or write changes, before it runs
+                let cwd = std::env::current_dir().unwrap_or_default();
+                if let Some(diff) = call
+                    .arguments
+                    .as_ref()
+                    .and_then(|args| super::lysogen_ui::request_diff(name, args, &cwd))
+                {
+                    println!("{diff}");
+                }
+            }
             "execute_javascript" | "execute_typescript" | "execute_code" => {
                 render_execute_code_request(call, debug)
             }
@@ -1541,39 +1553,32 @@ pub fn display_session_info(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "unknown".to_string());
 
-    // ASCII art goose with session info on the right
+    // A strand of DNA read from the session id, with session info beside it
+    let location = match session_id {
+        Some(id) => format!("{id} · {cwd_display}"),
+        None => cwd_display.clone(),
+    };
+    let info = [
+        format!(
+            "{} {} {} {} {}",
+            style("●").green(),
+            style(status).dim(),
+            style("·").dim(),
+            style(provider).dim(),
+            style(&model_display).cyan(),
+        ),
+        style(location).dim().to_string(),
+        style("lysogen is ready").white().to_string(),
+    ];
+    let seed = strand::seed(session_id.as_deref().unwrap_or(&cwd_display));
     println!();
-    println!(
-        "  {}  {} {} {} {} {}",
-        style("  __( O)>").white(),
-        style("●").green(),
-        style(status).dim(),
-        style("·").dim(),
-        style(provider).dim(),
-        style(&model_display).cyan(),
-    );
-
-    if let Some(id) = session_id {
+    for (i, row) in strand::strand(seed).iter().enumerate() {
+        let beside = info.get(i).map_or("", String::as_str);
         println!(
-            "  {}  {} {} {}",
-            style(r" \____)").white(),
-            style(" ").dim(),
-            style(id).dim(),
-            style(format!("· {}", cwd_display)).dim(),
-        );
-    } else {
-        println!(
-            "  {}  {} {}",
-            style(r" \____)").white(),
-            style(" ").dim(),
-            style(format!("  {}", cwd_display)).dim(),
+            "{}",
+            format!("    {}     {}", strand::paint(row), beside).trim_end()
         );
     }
-    println!(
-        "  {}  {}",
-        style("   L L").white(),
-        style("   goose is ready").white()
-    );
 }
 
 fn set_terminal_title() {
@@ -1587,7 +1592,7 @@ fn set_terminal_title() {
     // Sanitize: strip control characters (ESC, BEL, etc.) to prevent terminal escape injection
     let sanitized: String = dir_name.chars().filter(|c| !c.is_control()).collect();
     // OSC 0 sets the terminal window/tab title
-    print!("\x1b]0;🪿 {}\x07", sanitized);
+    print!("\x1b]0;🦠 {}\x07", sanitized);
     let _ = std::io::stdout().flush();
 }
 
