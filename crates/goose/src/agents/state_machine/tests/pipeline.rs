@@ -487,6 +487,40 @@ impl TestPipeline {
         Ok(pipeline)
     }
 
+    /// A pipeline on a fresh user session in `working_dir`, sharing this one's API and
+    /// data directory (lysogen: checkpoints only run for user sessions).
+    pub(super) async fn new_user_session(&self, working_dir: std::path::PathBuf) -> Result<Self> {
+        let source_session = self.session().await?;
+        let session = self
+            .session_manager
+            .create_session(
+                working_dir,
+                "pipeline-test".to_string(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await?;
+        self.session_manager
+            .update(&session.id)
+            .provider_name(
+                source_session
+                    .provider_name
+                    .expect("source test session has a provider"),
+            )
+            .model_config(self.model_config.clone())
+            .apply()
+            .await?;
+        build_test_pipeline(
+            self.session_manager.clone(),
+            self.api.clone(),
+            self.provider_features,
+            self.scheduler.clone(),
+            self.session_manager.get_session(&session.id, true).await?,
+            self._temp_dir.clone(),
+        )
+        .await
+    }
+
     #[cfg(feature = "tree-sitter")]
     pub(super) async fn new_session(&self, working_dir: std::path::PathBuf) -> Result<Self> {
         let source_session = self.session().await?;

@@ -1,0 +1,234 @@
+// A scripted Anthropic Messages API for driving the real lysogen binary through
+// features end to end without spending on a model: orchestrate and nested delegation,
+// plan mode, web tools, peers, /goal (it also plays the goal evaluator) and /rewind.
+// It plays the parent and every subagent, deciding from the system prompt and the first
+// user message who is asking and which scenario runs.
+//
+// usage: node dev/mock-model.mjs PORT LOGFILE
+//   GOOSE_PROVIDER=anthropic GOOSE_MODEL=claude-sonnet-4-5 ANTHROPIC_HOST=http://127.0.0.1:PORT \
+//   ANTHROPIC_API_KEY=mock GOOSE_MODE=auto lysogen run -t 'run plan'
+// Scenarios start with: run pipeline, run nested, run plan, run web, run peers,
+// run direct, a /goal naming fib.py, make notes (then /rewind), list tools.
+import http from 'http';
+import fs from 'fs';
+
+const port = Number(process.argv[2] || 8788);
+const logFile = process.argv[3] || 'mock.log';
+const log = (line) => fs.appendFileSync(logFile, line + '\n');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const flat = (c) =>
+  typeof c === 'string'
+    ? c
+    : (c || [])
+        .map((b) => (b.type === 'text' ? b.text : b.type === 'tool_result' ? flat(b.content) : ''))
+        .join('\n')
+        .replace(/\s*<turn-context>[\s\S]*?<\/turn-context>\s*/g, '');
+
+let inflight = 0;
+let maxInflight = 0;
+let n = 0;
+
+const say = (t) => [{ type: 'text', text: t }];
+const call = (name, input) => [{ type: 'tool_use', id: `toolu_${++n}`, name, input }];
+
+function decide(body) {
+  const system = flat(body.system);
+  const tools = (body.tools || []).map((t) => t.name);
+  const tool = (name) => tools.find((t) => t === name || t.endsWith('__' + name));
+  const msgs = body.messages;
+  const first = flat(msgs[0]?.content);
+  const last = flat(msgs[msgs.length - 1].content);
+  const called = (name) =>
+    msgs.some(
+      (m) => m.role === 'assistant' && Array.isArray(m.content) &&
+        m.content.some((b) => b.type === 'tool_use' && b.name.endsWith(name)),
+    );
+
+  if (system.includes('specialized subagent')) {
+    const id = (first.match(/Subagent ID: (\S+)/) || [])[1];
+    const task = first.split('\n\n')[1] || '';
+    const input = first.includes('# Input') ? first.slice(first.indexOf('# Input')) : '';
+    if (called('final_output')) return say('done');
+    log(`subagent ${id} task="${task.split('\n')[0]}" input=${input ? JSON.stringify(input.replace(/\n+/g, ' | ')) : 'none'} delegate=${!!tool('delegate')} orchestrate=${!!tool('orchestrate')}`);
+    if (task.includes('give up')) return say('I give up.');
+    if (task.startsWith('NEST')) {
+      if (!called('delegate')) {
+        if (!tool('delegate')) return say('no delegate tool offered');
+        return call(tool('delegate'), { instructions: 'leaf task', max_turns: 3 });
+      }
+      if (!last.includes('completed:')) return say('waiting');
+      return call(tool('final_output'), { summary: `nested ok <- ${last.trim()}` });
+    }
+    const summary = task.split('\n')[0] + (input ? ` <- [${input.replace(/^#.*\n+/gm, '').replace(/\n+/g, ' ; ')}]` : '');
+    return call(tool('final_output'), { summary });
+  }
+
+  // /goal's evaluator: a separate tool-less call, judged only from tool output.
+  if (system.includes('goal evaluator')) {
+    const evidence = (first.match(/\[tool result\][^\n]*/g) || []).join(' ');
+    const verdict = /(^|\D)377(\D|$)/.test(evidence)
+      ? { verdict: 'met', reason: 'the tool output shows fib.py printing 377 last' }
+      : { verdict: 'not_met', reason: 'no tool output shows fib.py yet; write it and run python3 fib.py | tail -1' };
+    log(`EVALUATOR tools=${tools.length} -> ${verdict.verdict}`);
+    return say(JSON.stringify(verdict));
+  }
+  if (first.includes('fib.py') || msgs.some((m) => flat(m.content).includes('fib.py'))) {
+    const nudged = msgs.some((m) => m.role === 'user' && flat(m.content).includes('independent check says'));
+    if (!nudged) return say('I will get to fib.py soon.');
+    if (!called('shell')) {
+      return call(tool('shell'), {
+        command: "printf 'a, b = 0, 1\\nfor _ in range(15):\\n    print(a)\\n    a, b = b, a + b\\n' > fib.py && python3 fib.py | tail -1",
+      });
+    }
+    log(`GOAL agent saw: ${last.slice(0, 200)}`);
+    return say('fib.py written and run.');
+  }
+
+  // /rewind: the turn writes a file through the write tool, then answers.
+  if (first.includes('make notes')) {
+    if (!called('write')) return call(tool('write'), { path: 'notes.txt', content: 'written by the agent' });
+    return say('notes written.');
+  }
+  if (first.includes('list tools')) {
+    log(`TOOLS: ${tools.join(',')}`);
+    return say('listed');
+  }
+  if (first.includes('run pipeline')) {
+    if (!tool('orchestrate')) return say(`no orchestrate tool; tools: ${tools.join(',')}`);
+    if (last.includes('finished:')) {
+      log(`PARENT REPORT:\n${last}\n`);
+      return say('report received');
+    }
+    if (called('orchestrate')) {
+      log(`PARENT premature: ${last}`);
+      return say('premature');
+    }
+    return call(tool('orchestrate'), {
+      max_turns: 3,
+      stages: [
+        { name: 'find', tasks: ['find bug A', 'find bug B', 'find bug C, or give up'] },
+        { name: 'verify', each: 'verify this finding' },
+        { name: 'report', tasks: ['merge the verified findings'] },
+      ],
+    });
+  }
+
+  // Scripted tool sequences: each step logs what lysogen answered to the one before.
+  const script = (name, steps) => {
+    const done = msgs.filter(
+      (m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use'),
+    ).length;
+    if (done > 0) log(`${name} step ${done} result:\n${last.slice(0, 1500)}\n`);
+    if (done < steps.length) return steps[done]();
+    return say(`${name} scenario finished`);
+  };
+  if (first.includes('run web')) {
+    return script('WEB', [
+      () => call(tool('web_search'), { query: 'goose AI agent Agentic AI Foundation', limit: 3 }),
+      () => call(tool('web_fetch'), { url: 'https://www.rust-lang.org/', max_chars: 1200 }),
+    ]);
+  }
+  if (first.includes('run direct')) {
+    return script('DIRECT', [
+      () => call(tool('peer_send'), {
+        to: 'core',
+        text: 'Hello core. This is lysogen-test, a session of lysogen (the goose fork Eli is building), writing straight into your inbox socket with no embassy in between. Please reply with one line confirming you received it.',
+      }),
+    ]);
+  }
+  if (first.includes('run relay')) {
+    return script('RELAY', [
+      () => call(tool('peer_send'), {
+        to: 'pi',
+        text: 'Please deliver this to the core session and relay its reply. Message for core: Hello from lysogen, the Rust agent harness (a goose fork) Eli is building. lysogen reached you through the pi embassy, speaking the pi channel protocol natively. Please reply with one line confirming you received it.',
+        wait_seconds: 280,
+      }),
+    ]);
+  }
+  if (first.includes('run peers')) {
+    return script('PEERS', [
+      () => call(tool('peers'), {}),
+      () => call(tool('peer_send'), {
+        to: 'core',
+        text: 'Hello from lysogen, the Rust agent harness (a goose fork) Eli is building. This message travels over the pi channel protocol, spoken natively by lysogen. Please reply with one line confirming you received it.',
+        wait_seconds: 150,
+      }),
+    ]);
+  }
+
+  if (first.includes('run plan')) {
+    // Each step logs what lysogen answered to the step before it.
+    const steps = [
+      () => call(tool('write'), { path: 'planned.txt', content: 'should not exist' }),
+      () => call(tool('shell'), { command: 'touch shell-wrote.txt && echo touched' }),
+      () => call(tool('shell'), { command: 'ls | head -3 && echo listed' }),
+      () => call(tool('present_plan'), { plan: '1. create planned.txt\n2. verify it' }),
+    ];
+    const done = msgs.filter(
+      (m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use'),
+    ).length;
+    if (done > 0) log(`PLAN step ${done} result: ${JSON.stringify(last.slice(0, 220))}`);
+    if (done === 0) log(`PLAN tools offered: present_plan=${!!tool('present_plan')} write=${!!tool('write')} shell=${!!tool('shell')}`);
+    if (done < steps.length) return steps[done]();
+    return say('plan scenario finished');
+  }
+
+  if (first.includes('run nested')) {
+    if (last.includes('completed:')) {
+      log(`PARENT GOT: ${last.trim()}`);
+      return say('done');
+    }
+    if (called('delegate')) return say('waiting');
+    return call(tool('delegate'), { instructions: 'NEST: delegate a leaf task', max_turns: 4 });
+  }
+  const all = msgs.map((m) => flat(m.content)).join('\n');
+  log(`PARENT other: ultra skill in context=${all.includes('# Ultra mode')} first=${JSON.stringify(first.slice(0, 80))}`);
+  return say('ok');
+}
+
+http.createServer((req, res) => {
+  let raw = '';
+  req.on('data', (c) => (raw += c));
+  req.on('end', async () => {
+    const body = JSON.parse(raw);
+    const sub = flat(body.system).includes('specialized subagent');
+    if (sub) {
+      inflight++;
+      if (inflight > maxInflight) {
+        maxInflight = inflight;
+        log(`max concurrent subagent requests: ${maxInflight}`);
+      }
+      await sleep(400);
+    }
+    let content;
+    try {
+      content = decide(body);
+    } catch (e) {
+      log(`mock error: ${e.stack}`);
+      content = say('mock error');
+    }
+    if (sub) inflight--;
+    const stop = content[0].type === 'tool_use' ? 'tool_use' : 'end_turn';
+    const msg = { id: `msg_${++n}`, type: 'message', role: 'assistant', model: body.model, content, stop_reason: stop, usage: { input_tokens: 1, output_tokens: 1 } };
+    if (!body.stream) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify(msg));
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const ev = (t, d) => res.write(`event: ${t}\ndata: ${JSON.stringify({ type: t, ...d })}\n\n`);
+    ev('message_start', { message: { ...msg, content: [], stop_reason: null } });
+    content.forEach((c, i) => {
+      if (c.type === 'tool_use') {
+        ev('content_block_start', { index: i, content_block: { ...c, input: {} } });
+        ev('content_block_delta', { index: i, delta: { type: 'input_json_delta', partial_json: JSON.stringify(c.input) } });
+      } else {
+        ev('content_block_start', { index: i, content_block: { type: 'text', text: '' } });
+        ev('content_block_delta', { index: i, delta: { type: 'text_delta', text: c.text } });
+      }
+      ev('content_block_stop', { index: i });
+    });
+    ev('message_delta', { delta: { stop_reason: stop }, usage: { output_tokens: 1 } });
+    ev('message_stop', {});
+    res.end();
+  });
+}).listen(port, '127.0.0.1', () => log(`mock listening on ${port}`));

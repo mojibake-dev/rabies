@@ -17,15 +17,15 @@ use oi_kit_providers::typesafe::{TypeSafeProvider, TYPESAFE_DEFAULT_HOST};
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::state_machine::{
-    recipe_unsupported_message, CompactionMode, CompactionOperation, ContextRelevanceOperation,
-    DoctorOperation, ExpiredToolsOperation, FinalOutputOperation, GooseEffect, GooseExtensions,
-    GooseFinalOutputSchemaSource, GooseInferenceProvider, GooseInferenceRequestPreparer,
-    GooseSkillSource, GooseToolApproval, InferenceRunner, McpPromptOperation, Operation,
-    PipelineOperation, PlatformExtensionOperation, ProjectOperation, RecipeOperation,
-    RetryOperation, SkillOperation, SlashCommandOperation, StateMachine, StatusOperation, Step,
-    StopHookOperation, SubagentOperation, SubdirectoryHintOperation, ThinkingRecoveryOperation,
-    ToolApprovalOperation, ToolDeferral, ToolDeferralOperation, ToolPairCompactionOperation,
-    UnavailableDecisions, UnhandledToolCallsOperation, NO_SKILLS_HELP,
+    recipe_unsupported_message, CheckpointOperation, CompactionMode, CompactionOperation,
+    ContextRelevanceOperation, DoctorOperation, ExpiredToolsOperation, FinalOutputOperation,
+    GooseEffect, GooseExtensions, GooseFinalOutputSchemaSource, GooseInferenceProvider,
+    GooseInferenceRequestPreparer, GooseSkillSource, GooseToolApproval, InferenceRunner,
+    McpPromptOperation, Operation, PipelineOperation, PlatformExtensionOperation, ProjectOperation,
+    RecipeOperation, RetryOperation, SkillOperation, SlashCommandOperation, StateMachine,
+    StatusOperation, Step, StopHookOperation, SubagentOperation, SubdirectoryHintOperation,
+    ThinkingRecoveryOperation, ToolApprovalOperation, ToolDeferral, ToolDeferralOperation,
+    ToolPairCompactionOperation, UnavailableDecisions, UnhandledToolCallsOperation, NO_SKILLS_HELP,
 };
 use crate::agents::subagent_handler::ForegroundSubagentRunner;
 use crate::agents::tool_execution::DECLINED_RESPONSE;
@@ -138,8 +138,14 @@ pub(crate) fn build_state_machine(
     // Compaction precedes everything that reacts to an assistant reply, so it
     // harvests the in-band summary before tool execution, steering, or turn-end
     // logic sees it. Bang-shell turns never reach the model, so they go first.
-    let mut operations: Vec<Arc<dyn Operation<Session, GooseEffect> + '_>> =
-        vec![Arc::new(BangCommandOperation::new("shell", "command"))];
+    // lysogen: the checkpoint for `/rewind` is taken before anything in the turn can
+    // change a file, bang-shell commands included.
+    let mut operations: Vec<Arc<dyn Operation<Session, GooseEffect> + '_>> = vec![
+        Arc::new(CheckpointOperation::new(
+            session_manager.data_dir().join("checkpoints"),
+        )),
+        Arc::new(BangCommandOperation::new("shell", "command")),
+    ];
     if !manages_own_context {
         if let Some(decisions) = context_relevance {
             operations.push(Arc::new(ContextRelevanceOperation::new(

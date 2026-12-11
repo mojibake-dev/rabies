@@ -51,6 +51,10 @@ static COMMANDS: &[CommandDef] = &[
         name: "status",
         description: "Show session status: session ID, model, provider, mode, and token usage",
     },
+    CommandDef {
+        name: "rewind",
+        description: "Restore files and conversation to before an earlier prompt: /rewind [N [code|chat] | undo]",
+    },
 ];
 
 pub struct ParsedSlashCommand<'a> {

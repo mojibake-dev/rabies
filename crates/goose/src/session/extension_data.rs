@@ -142,6 +142,38 @@ impl GoalState {
     }
 }
 
+/// lysogen: the checkpoint taken before each prompt, for `/rewind`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CheckpointState {
+    pub entries: Vec<Checkpoint>,
+    /// The kickoff message the last checkpoint attempt was for, so a turn is
+    /// checkpointed once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<String>,
+    /// The snapshot taken just before the last rewind that changed files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub message_id: String,
+    pub commit: String,
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub prompt: String,
+}
+
+impl ExtensionState for CheckpointState {
+    const EXTENSION_NAME: &'static str = "checkpoints";
+    const VERSION: &'static str = "v0";
+}
+
+impl CheckpointState {
+    pub fn of(session: &Session) -> Self {
+        Self::from_extension_data(&session.extension_data).unwrap_or_default()
+    }
+}
+
 /// Plan mode (lysogen): the mode a session was in before it entered plan mode, so
 /// approving a plan returns there instead of guessing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

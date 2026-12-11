@@ -573,6 +573,53 @@ async fn goal_check_that_cannot_be_read_keeps_the_goal_and_stops() -> Result<()>
 }
 
 #[tokio::test]
+async fn rewind_restores_files_and_conversation_and_can_be_undone() -> Result<()> {
+    let (base, api) = test_pipeline().await?;
+    let work = tempfile::tempdir()?;
+    let notes = work.path().join("notes.txt");
+    let extra = work.path().join("extra.txt");
+    let pipeline = base.new_user_session(work.path().to_path_buf()).await?;
+    api.on("first prompt").reply("first answer");
+    api.on("second prompt").reply("second answer");
+
+    std::fs::write(&notes, "v1")?;
+    pipeline.run(["first prompt"]).await?;
+    std::fs::write(&notes, "v2")?; // what the first turn changed
+    pipeline.run(["second prompt"]).await?;
+    std::fs::write(&notes, "v3")?; // and the second
+    std::fs::write(&extra, "new")?;
+
+    let listed = pipeline.run(["/rewind"]).await?;
+    listed.assert_message(-1, Agent, "1. ");
+    listed.assert_message(-1, Agent, "second prompt");
+
+    let rewound = pipeline.run(["/rewind 1"]).await?;
+    rewound.assert_message(-1, Agent, "back to before");
+    assert_eq!(std::fs::read_to_string(&notes)?, "v2");
+    assert!(!extra.exists());
+    let agent_text: Vec<String> = rewound
+        .conversation()
+        .messages()
+        .iter()
+        .filter(|m| m.is_agent_visible())
+        .map(|m| m.as_concat_text())
+        .collect();
+    assert!(agent_text.iter().any(|t| t.contains("first answer")));
+    assert!(!agent_text.iter().any(|t| t.contains("second")));
+    assert_eq!(api.call_count(), 2, "rewinding asks no model");
+
+    pipeline.run(["/rewind undo"]).await?;
+    assert_eq!(std::fs::read_to_string(&notes)?, "v3");
+    assert!(extra.exists());
+
+    // Code only: the conversation stays, the files go back to before the first prompt.
+    let code_only = pipeline.run(["/rewind 1 code"]).await?;
+    code_only.assert_message(-1, Agent, "Files are back");
+    assert_eq!(std::fs::read_to_string(&notes)?, "v1");
+    Ok(())
+}
+
+#[tokio::test]
 async fn grind_is_bounded_by_max_turns() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
     api.on("go").reply("grinding");

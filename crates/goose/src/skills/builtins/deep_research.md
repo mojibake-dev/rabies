@@ -8,6 +8,10 @@ description: Deep research. Answer a question from many web sources with every c
 You frame the question and write the answer. Subagents search, read and check
 sources. One `orchestrate` call does the work in between.
 
+Use `orchestrate`, not `delegate`: the verify stage is what makes this deep
+research, and only a pipeline runs it on every claim. If `orchestrate` is not among
+your tools, say so and stop instead of researching another way.
+
 ## 1. Frame the question
 
 Restate the question and what a complete answer must cover. Split it into 3 to 8
@@ -46,6 +50,9 @@ mode: subagents inherit the mode, the web tools still work, and shells run in a
 sandbox that refuses writes and network (so the web-search skill's commands do not).
 
 ## 4. Deliver
+
+Check that the verify stage ran: the report should rest on claims marked
+SUPPORTED or WEAK. If it did not run, say the answer is unverified at the top.
 
 Read the report before relaying it. Remove any claim without a source. Lead with
 the answer, then the sources. Say which sub-questions failed or came back thin,

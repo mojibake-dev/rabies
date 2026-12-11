@@ -449,6 +449,16 @@ impl SessionManager {
         }
     }
 
+    /// The directory this manager keeps sessions under (lysogen keeps checkpoints
+    /// beside them).
+    pub fn data_dir(&self) -> PathBuf {
+        self.storage
+            .session_dir
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| self.storage.session_dir.clone())
+    }
+
     pub fn instance() -> Self {
         Self {
             storage: Arc::clone(&SESSION_STORAGE),

@@ -1522,6 +1522,9 @@ impl CliSession {
         let mut prompted_credits_urls: HashSet<String> = HashSet::new();
         let mut has_prompted_elicitation = false;
         let mut thinking_header_shown = false;
+        // lysogen: the message streamed last, and whether it ended mid-line (text and tool
+        // output stream without a trailing newline), so the next message starts on its own.
+        let mut streamed: (Option<String>, bool) = (None, false);
         let mut output_limit = OutputTokenLimitTracker::default();
         let run_started = Instant::now();
         let mut first_token_at: Option<Instant> = None;
@@ -1664,7 +1667,19 @@ impl CliSession {
                                 if is_stream_json_mode {
                                     emit_stream_event(&StreamEvent::Message { message: message.clone() });
                                 } else if !is_json_mode {
+                                    if message.is_user_visible() && message.id != streamed.0 {
+                                        if streamed.1 {
+                                            output::flush_markdown_buffer_current_theme(&mut markdown_buffer);
+                                            println!();
+                                        }
+                                        streamed.0 = message.id.clone();
+                                    }
                                     output::render_message_streaming(&message, &mut markdown_buffer, &mut thinking_header_shown, &mut output_limit, self.debug);
+                                    if message.is_user_visible() {
+                                        streamed.1 = message.user_visible_content().content.last().is_some_and(|content| {
+                                            matches!(content, MessageContent::Text(_) | MessageContent::ToolResponse(_))
+                                        });
+                                    }
                                     maybe_open_credits_top_up_url(
                                         &message,
                                         interactive,
