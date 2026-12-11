@@ -1,0 +1,5 @@
+AGENTS.md is the main guide to this repository (structure, commands, rules); goose loads it alongside this file.
+
+Notes AGENTS.md doesn't cover:
+- implement non-trivial features in the goose crate (crates/goose), then call them from goose-cli for the CLI
+- when starting, look at unstaged changes to see what is being worked on

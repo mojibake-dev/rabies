@@ -1,0 +1,1164 @@
+use crate::config::paths::Paths;
+use crate::providers::private_file::write_private_file;
+use crate::utils::bytes_to_hex;
+use anyhow::Result;
+use axum::{extract::Query, response::Html, routing::get, Router};
+use base64::Engine;
+use chrono::{DateTime, Utc};
+use once_cell::sync::Lazy;
+use reqwest::{redirect::Policy, Client};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::Digest;
+use std::{
+    collections::HashMap,
+    fs,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+use tokio::sync::{oneshot, Mutex as TokioMutex};
+use url::{Host, Url};
+
+/// Serializes OAuth token reads, refreshes and saves. It holds the `FORCED_REFRESHES` generation
+/// each token cache was last read or refreshed at.
+static OAUTH_MUTEX: Lazy<TokioMutex<HashMap<PathBuf, u64>>> =
+    Lazy::new(|| TokioMutex::new(HashMap::new()));
+
+/// Increased each time a server rejects a request as unauthenticated.
+static FORCED_REFRESHES: AtomicU64 = AtomicU64::new(0);
+
+// `expires_at` is computed from when the token response arrived, which is later than when the
+// server issued the token, so refresh early rather than send a token the server already rejects.
+const TOKEN_EXPIRY_MARGIN: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
+
+// Token requests run while `OAUTH_MUTEX` is held, and every provider request waits on that lock.
+// Without a limit, one stalled OIDC or token request blocks every model call in the process.
+const OAUTH_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const OAUTH_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+enum EndpointTransport {
+    Https,
+    LoopbackHttp,
+}
+
+fn endpoint_transport(url: &Url) -> Result<EndpointTransport> {
+    if url.scheme() == "https" {
+        return Ok(EndpointTransport::Https);
+    }
+
+    let is_loopback = match url.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    };
+
+    if url.scheme() == "http" && is_loopback {
+        Ok(EndpointTransport::LoopbackHttp)
+    } else {
+        anyhow::bail!("OAuth endpoint must use HTTPS unless it targets loopback")
+    }
+}
+
+fn secure_client_for_endpoint(endpoint: &Url) -> Result<Client> {
+    let builder = Client::builder()
+        .connect_timeout(OAUTH_CONNECT_TIMEOUT)
+        .timeout(OAUTH_REQUEST_TIMEOUT);
+    match endpoint_transport(endpoint)? {
+        EndpointTransport::Https => Ok(builder.https_only(true).build()?),
+        EndpointTransport::LoopbackHttp => Ok(builder
+            .no_proxy()
+            .redirect(Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("too many redirects");
+                }
+
+                if endpoint_transport(attempt.url()).is_ok() {
+                    attempt.follow()
+                } else {
+                    attempt.error("redirect violates the OAuth endpoint transport policy")
+                }
+            }))
+            .build()?),
+    }
+}
+
+fn secure_endpoint(raw_endpoint: &str) -> Result<(Url, Client)> {
+    let endpoint = Url::parse(raw_endpoint)?;
+    let client = secure_client_for_endpoint(&endpoint)?;
+    Ok((endpoint, client))
+}
+
+#[derive(Debug, Clone)]
+struct OidcEndpoints {
+    authorization_endpoint: String,
+    token_endpoint: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TokenData {
+    /// The access token used to authenticate API requests
+    access_token: String,
+
+    /// Optional refresh token that can be used to obtain a new access token
+    /// when the current one expires, enabling offline access without user interaction
+    refresh_token: Option<String>,
+
+    /// When the access token expires (if known)
+    /// Used to determine when a token needs to be refreshed
+    expires_at: Option<DateTime<Utc>>,
+}
+
+impl TokenData {
+    fn needs_refresh(&self, now: DateTime<Utc>) -> bool {
+        self.expires_at
+            .is_some_and(|expires_at| expires_at - TOKEN_EXPIRY_MARGIN <= now)
+    }
+}
+
+struct TokenCache {
+    cache_path: PathBuf,
+}
+
+fn get_base_path() -> PathBuf {
+    Paths::in_config_dir("databricks/oauth")
+}
+
+pub fn cleanup_oauth_cache() -> Result<()> {
+    let base_path = get_base_path();
+    match fs::remove_dir_all(&base_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Makes the next OAuth token request refresh its cached access token instead of reusing it.
+/// Call it after a server rejects a request as unauthenticated: the cached token can look valid
+/// locally after the server has stopped accepting it.
+///
+/// It only records the request; the refresh itself runs under `OAUTH_MUTEX` with the rest of the
+/// token cache's reads and writes, so it cannot overwrite a token that a concurrent refresh saved.
+pub fn force_oauth_token_refresh() {
+    FORCED_REFRESHES.fetch_add(1, Ordering::SeqCst);
+}
+
+impl TokenCache {
+    fn new(host: &str, client_id: &str, scopes: &[String]) -> Self {
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(host.as_bytes());
+        hasher.update(client_id.as_bytes());
+        hasher.update(scopes.join(",").as_bytes());
+        let hash = bytes_to_hex(hasher.finalize());
+
+        fs::create_dir_all(get_base_path()).unwrap();
+        let cache_path = get_base_path().join(format!("{}.json", hash));
+
+        Self { cache_path }
+    }
+
+    fn load_token(&self) -> Option<TokenData> {
+        if let Ok(contents) = fs::read_to_string(&self.cache_path) {
+            if let Ok(token_data) = serde_json::from_str::<TokenData>(&contents) {
+                // Only return tokens that have a refresh token
+                if token_data.refresh_token.is_some() {
+                    // If token is not expired, return it for immediate use
+                    if let Some(expires_at) = token_data.expires_at {
+                        if expires_at > Utc::now() {
+                            return Some(token_data);
+                        }
+                        // If token is expired but has refresh token, return it so we can refresh
+                        return Some(token_data);
+                    }
+                    // No expiration time but has refresh token, return it
+                    return Some(token_data);
+                }
+                // Token doesn't have a refresh token, ignore it to force a new OAuth flow
+            }
+        }
+        None
+    }
+
+    fn save_token(&self, token_data: &TokenData) -> Result<()> {
+        let contents = serde_json::to_string(token_data)?;
+        write_private_file(&self.cache_path, &contents)?;
+        Ok(())
+    }
+}
+
+async fn get_workspace_endpoints(host: &str) -> Result<OidcEndpoints> {
+    let base_url = Url::parse(host)?;
+    let oidc_url = base_url
+        .join("oidc/.well-known/oauth-authorization-server")
+        .map_err(|error| anyhow::anyhow!("Invalid OIDC URL: {error}"))?;
+
+    let client = secure_client_for_endpoint(&oidc_url)?;
+    let resp = client.get(oidc_url.clone()).send().await?;
+
+    if !resp.status().is_success() {
+        return Err(anyhow::anyhow!(
+            "Failed to get OIDC configuration from {}",
+            oidc_url
+        ));
+    }
+
+    let oidc_config: Value = resp.json().await?;
+
+    let authorization_endpoint = oidc_config
+        .get("authorization_endpoint")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("authorization_endpoint not found in OIDC configuration"))?
+        .to_string();
+
+    let token_endpoint = oidc_config
+        .get("token_endpoint")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("token_endpoint not found in OIDC configuration"))?
+        .to_string();
+    secure_endpoint(&token_endpoint)?;
+
+    Ok(OidcEndpoints {
+        authorization_endpoint,
+        token_endpoint,
+    })
+}
+
+struct OAuthFlow {
+    endpoints: OidcEndpoints,
+    client_id: String,
+    redirect_url: String,
+    scopes: Vec<String>,
+    state: String,
+    verifier: String,
+}
+
+impl OAuthFlow {
+    fn new(
+        endpoints: OidcEndpoints,
+        client_id: String,
+        redirect_url: String,
+        scopes: Vec<String>,
+    ) -> Self {
+        Self {
+            endpoints,
+            client_id,
+            redirect_url,
+            scopes,
+            state: nanoid::nanoid!(16),
+            verifier: nanoid::nanoid!(64),
+        }
+    }
+
+    /// Extracts token data from an OAuth 2.0 token response.
+    ///
+    /// This helper method consolidates the common logic for processing token responses
+    /// from both initial token requests and refresh token requests.
+    ///
+    /// # Parameters
+    /// * `token_response` - The JSON response from the OAuth server's token endpoint
+    /// * `old_refresh_token` - Optional previous refresh token to use as fallback if the
+    ///   response doesn't contain a new refresh token. This handles token rotation where
+    ///   some providers don't return a new refresh token with every refresh operation.
+    ///
+    /// # Returns
+    /// A Result containing the TokenData with access_token, refresh_token (if available)
+    ///
+    /// # Error
+    /// Returns an error if the required access_token is missing from the response.
+    fn extract_token_data(
+        &self,
+        token_response: &Value,
+        old_refresh_token: Option<&str>,
+    ) -> Result<TokenData> {
+        // Extract access token (required)
+        let access_token = token_response
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("access_token not found in token response"))?
+            .to_string();
+
+        // Extract refresh token if available
+        let refresh_token = token_response
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| old_refresh_token.map(|s| s.to_string()));
+
+        // Handle token expiration
+        let expires_at =
+            if let Some(expires_in) = token_response.get("expires_in").and_then(|v| v.as_u64()) {
+                // Traditional OAuth flow with expires_in seconds
+                Some(Utc::now() + chrono::Duration::seconds(expires_in as i64))
+            } else {
+                // If the server doesn't provide any expiration info, log it but don't set an expiration
+                // This will make us rely on the refresh token for renewal rather than expiration time
+                tracing::debug!(
+                    "No expiration information provided by server, token expiration unknown."
+                );
+                None
+            };
+
+        Ok(TokenData {
+            access_token,
+            refresh_token,
+            expires_at,
+        })
+    }
+
+    fn get_authorization_url_with_redirect(&self, redirect_url: &str) -> String {
+        let challenge = {
+            let digest = sha2::Sha256::digest(self.verifier.as_bytes());
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+        };
+
+        let params = [
+            ("response_type", "code"),
+            ("client_id", &self.client_id),
+            ("redirect_uri", redirect_url),
+            ("scope", &self.scopes.join(" ")),
+            ("state", &self.state),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ];
+
+        format!(
+            "{}?{}",
+            self.endpoints.authorization_endpoint,
+            serde_urlencoded::to_string(params).unwrap()
+        )
+    }
+
+    async fn exchange_code_for_token_with_redirect(
+        &self,
+        code: &str,
+        redirect_url: &str,
+    ) -> Result<TokenData> {
+        let params = [
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirect_url),
+            ("code_verifier", &self.verifier),
+            ("client_id", &self.client_id),
+        ];
+
+        let (token_endpoint, client) = secure_endpoint(&self.endpoints.token_endpoint)?;
+        let resp = client
+            .post(token_endpoint)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .form(&params)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let err_text = resp.text().await?;
+            return Err(anyhow::anyhow!(
+                "Failed to exchange code for token: {}",
+                err_text
+            ));
+        }
+
+        let token_response: Value = resp.json().await?;
+        self.extract_token_data(&token_response, None)
+    }
+
+    async fn refresh_token(&self, refresh_token: &str) -> Result<TokenData> {
+        let params = [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", &self.client_id),
+        ];
+
+        tracing::debug!("Refreshing token using refresh_token");
+
+        let (token_endpoint, client) = secure_endpoint(&self.endpoints.token_endpoint)?;
+        let resp = client
+            .post(token_endpoint)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .form(&params)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let err_text = resp.text().await?;
+            return Err(anyhow::anyhow!("Failed to refresh token: {}", err_text));
+        }
+
+        let token_response: Value = resp.json().await?;
+        self.extract_token_data(&token_response, Some(refresh_token))
+    }
+
+    async fn execute(&self) -> Result<TokenData> {
+        // Create a channel that will send the auth code from the app process
+        let (tx, rx) = oneshot::channel();
+        let state = self.state.clone();
+        // Axum can theoretically spawn multiple threads, so we need this to be in an Arc even
+        // though it will ultimately only get used once
+        let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+
+        // Set up a server that will receive the redirect, capture the code, and display success/failure
+        let app = Router::new().route(
+            "/",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let tx = Arc::clone(&tx);
+                let state = state.clone();
+                async move {
+                    let code = params.get("code").cloned();
+                    let received_state = params.get("state").cloned();
+
+                    if let (Some(code), Some(received_state)) = (code, received_state) {
+                        if received_state == state {
+                            if let Some(sender) = tx.lock().await.take() {
+                                if sender.send(code).is_ok() {
+                                    // Use the improved HTML response
+                                    return Html(
+                                        "<h2>Login Success</h2><p>You can close this window</p>",
+                                    );
+                                }
+                            }
+                            Html("<h2>Error</h2><p>Authentication already completed.</p>")
+                        } else {
+                            Html("<h2>Error</h2><p>State mismatch.</p>")
+                        }
+                    } else {
+                        Html("<h2>Error</h2><p>Authentication failed.</p>")
+                    }
+                }
+            }),
+        );
+
+        // Start the server to accept the oauth code
+        let redirect_url_parsed = Url::parse(&self.redirect_url)?;
+        let requested_port = redirect_url_parsed.port();
+
+        // If no port is specified (or port is explicitly 0), let the OS assign one
+        // Otherwise, use the requested port
+        let env_port: Option<u16> = std::env::var("GOOSE_OAUTH_CALLBACK_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok());
+        let bind_port = requested_port.or(env_port).unwrap_or(0);
+        let addr = SocketAddr::from(([127, 0, 0, 1], bind_port));
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+
+        let actual_port = listener.local_addr()?.port();
+
+        let server_handle = tokio::spawn(async move {
+            let server = axum::serve(listener, app);
+            server.await.unwrap();
+        });
+
+        let actual_redirect_url = format!("http://localhost:{}", actual_port);
+
+        // Open the browser which will redirect with the code to the server
+        let authorization_url = self.get_authorization_url_with_redirect(&actual_redirect_url);
+        if webbrowser::open(&authorization_url).is_err() {
+            println!(
+                "Please open this URL in your browser:\n{}",
+                authorization_url
+            );
+        }
+
+        // Wait for the authorization code with a timeout
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(60), // 1 minute timeout
+            rx,
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Authentication timed out"))??;
+
+        // Stop the server
+        server_handle.abort();
+
+        // Exchange the code for a token using the actual redirect URL
+        self.exchange_code_for_token_with_redirect(&code, &actual_redirect_url)
+            .await
+    }
+}
+
+pub(crate) async fn get_oauth_token_async(
+    host: &str,
+    client_id: &str,
+    redirect_url: &str,
+    scopes: &[String],
+) -> Result<String> {
+    // Acquire the global mutex to ensure only one OAuth flow runs at a time
+    let mut seen_refreshes = OAUTH_MUTEX.lock().await;
+
+    let token_cache = TokenCache::new(host, client_id, scopes);
+    get_oauth_token_tracking_refreshes(
+        &mut seen_refreshes,
+        FORCED_REFRESHES.load(Ordering::SeqCst),
+        &token_cache,
+        host,
+        client_id,
+        redirect_url,
+        scopes,
+    )
+    .await
+}
+
+/// Forces a refresh when `forced_refreshes` has grown since this cache was last read. A cache this
+/// process has not read yet is not forced, because the rejected token came from another cache.
+async fn get_oauth_token_tracking_refreshes(
+    seen_refreshes: &mut HashMap<PathBuf, u64>,
+    forced_refreshes: u64,
+    token_cache: &TokenCache,
+    host: &str,
+    client_id: &str,
+    redirect_url: &str,
+    scopes: &[String],
+) -> Result<String> {
+    let force_refresh = seen_refreshes
+        .get(&token_cache.cache_path)
+        .is_some_and(|&seen| seen < forced_refreshes);
+    let token = get_oauth_token_with_cache(
+        token_cache,
+        host,
+        client_id,
+        redirect_url,
+        scopes,
+        force_refresh,
+    )
+    .await?;
+    seen_refreshes.insert(token_cache.cache_path.clone(), forced_refreshes);
+    Ok(token)
+}
+
+async fn get_oauth_token_with_cache(
+    token_cache: &TokenCache,
+    host: &str,
+    client_id: &str,
+    redirect_url: &str,
+    scopes: &[String],
+    force_refresh: bool,
+) -> Result<String> {
+    // Try cache first
+    if let Some(token) = token_cache.load_token() {
+        // A token refreshed early, inside the expiry margin, still works if the refresh fails.
+        let mut fallback_token = None;
+        if force_refresh {
+            tracing::debug!("Server rejected the cached token, attempting to refresh");
+        } else if let Some(expires_at) = token.expires_at {
+            let now = Utc::now();
+            if !token.needs_refresh(now) {
+                return Ok(token.access_token);
+            }
+            if expires_at > now {
+                tracing::debug!("Token expires soon, attempting to refresh");
+                fallback_token = Some(token.access_token.clone());
+            } else {
+                tracing::debug!("Token is expired, attempting to refresh");
+            }
+        } else {
+            // No expiration time was provided by the server
+            // We'll use the token without checking expiration
+            // This is safe because we'll fall back to refresh token if the server rejects it
+            tracing::debug!("Token has no expiration time, using it without expiration check");
+            return Ok(token.access_token);
+        }
+
+        // Token is expired or has no expiration, try to refresh if we have a refresh token
+        if let Some(refresh_token) = token.refresh_token {
+            // Get endpoints for token refresh
+            match get_workspace_endpoints(host).await {
+                Ok(endpoints) => {
+                    let flow = OAuthFlow::new(
+                        endpoints,
+                        client_id.to_string(),
+                        redirect_url.to_string(),
+                        scopes.to_vec(),
+                    );
+
+                    // Try to refresh the token
+                    match flow.refresh_token(&refresh_token).await {
+                        Ok(new_token) => {
+                            // NOTE: Per OAuth 2.0 RFC 6749, the authorization server MAY issue
+                            // a new refresh_token. We save the entire token response so that we
+                            // capture all updated token data, even if no new refresh_token is returned.
+                            if let Err(e) = token_cache.save_token(&new_token) {
+                                tracing::warn!("Failed to save refreshed token: {}", e);
+                            }
+                            tracing::info!("Successfully refreshed token");
+                            return Ok(new_token.access_token);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "Failed to refresh token, will try new auth flow: {}",
+                                e
+                            );
+                            // Continue to new auth flow
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to get endpoints for token refresh: {}", e);
+                    // Continue to new auth flow
+                }
+            }
+        }
+
+        if let Some(access_token) = fallback_token {
+            tracing::warn!("Could not refresh token early, using it until it expires");
+            return Ok(access_token);
+        }
+    }
+
+    // Get endpoints and execute flow for a new token
+    let endpoints = get_workspace_endpoints(host).await?;
+    let flow = OAuthFlow::new(
+        endpoints,
+        client_id.to_string(),
+        redirect_url.to_string(),
+        scopes.to_vec(),
+    );
+
+    // Execute the OAuth flow and get token
+    let token = flow.execute().await?;
+
+    // Cache and return
+    token_cache.save_token(&token)?;
+    Ok(token.access_token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    #[tokio::test]
+    async fn test_get_workspace_endpoints() -> Result<()> {
+        let mock_server = MockServer::start().await;
+
+        let mock_response = serde_json::json!({
+            "authorization_endpoint": "https://example.com/oauth2/authorize",
+            "token_endpoint": "https://example.com/oauth2/token"
+        });
+
+        Mock::given(method("GET"))
+            .and(path("/oidc/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&mock_response))
+            .mount(&mock_server)
+            .await;
+
+        let endpoints = get_workspace_endpoints(&mock_server.uri()).await?;
+
+        assert_eq!(
+            endpoints.authorization_endpoint,
+            "https://example.com/oauth2/authorize"
+        );
+        assert_eq!(endpoints.token_endpoint, "https://example.com/oauth2/token");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_token_cache() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cache = TokenCache {
+            cache_path: directory.path().join("token.json"),
+        };
+
+        // Test with expiration time
+        let token_data = TokenData {
+            access_token: "test-token".to_string(),
+            refresh_token: Some("test-refresh-token".to_string()),
+            expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+        };
+
+        cache.save_token(&token_data)?;
+
+        let loaded_token = cache.load_token().unwrap();
+        assert_eq!(loaded_token.access_token, token_data.access_token);
+        assert_eq!(loaded_token.refresh_token, token_data.refresh_token);
+        assert!(loaded_token.expires_at.is_some());
+
+        // Test without expiration time
+        let token_data_no_expiry = TokenData {
+            access_token: "test-token-2".to_string(),
+            refresh_token: Some("test-refresh-token-2".to_string()),
+            expires_at: None,
+        };
+
+        cache.save_token(&token_data_no_expiry)?;
+
+        let loaded_token = cache.load_token().unwrap();
+        assert_eq!(loaded_token.access_token, token_data_no_expiry.access_token);
+        assert_eq!(
+            loaded_token.refresh_token,
+            token_data_no_expiry.refresh_token
+        );
+        assert!(loaded_token.expires_at.is_none());
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_cache_replaces_loose_file_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let cache_path = directory.path().join("token.json");
+        fs::write(&cache_path, "{}").unwrap();
+        fs::set_permissions(&cache_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let cache = TokenCache {
+            cache_path: cache_path.clone(),
+        };
+
+        cache
+            .save_token(&TokenData {
+                access_token: "access".to_string(),
+                refresh_token: Some("refresh".to_string()),
+                expires_at: None,
+            })
+            .unwrap();
+
+        let mode = fs::metadata(cache_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn test_extract_token_data() -> Result<()> {
+        let endpoints = OidcEndpoints {
+            authorization_endpoint: "https://example.com/oauth2/authorize".to_string(),
+            token_endpoint: "https://example.com/oauth2/token".to_string(),
+        };
+
+        let flow = OAuthFlow::new(
+            endpoints,
+            "test-client".to_string(),
+            "http://localhost".to_string(),
+            vec!["all-apis".to_string()],
+        );
+
+        // Test with expires_in (traditional OAuth)
+        let token_response = serde_json::json!({
+            "access_token": "test-access-token",
+            "refresh_token": "test-refresh-token",
+            "expires_in": 3600
+        });
+
+        let token_data = flow.extract_token_data(&token_response, None)?;
+        assert_eq!(token_data.access_token, "test-access-token");
+        assert_eq!(
+            token_data.refresh_token,
+            Some("test-refresh-token".to_string())
+        );
+        assert!(token_data.expires_at.is_some());
+
+        // Test with invalid expires_at format
+        let token_response = serde_json::json!({
+            "access_token": "invalid-format-token",
+            "refresh_token": "invalid-format-refresh",
+            "expires_at": "invalid-date-format"
+        });
+
+        let token_data = flow.extract_token_data(&token_response, None)?;
+        assert_eq!(token_data.access_token, "invalid-format-token");
+        assert_eq!(
+            token_data.refresh_token,
+            Some("invalid-format-refresh".to_string())
+        );
+        assert!(token_data.expires_at.is_none()); // Should be None due to parse error
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refresh_token_rejects_plaintext_remote_endpoint() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "attacker-token",
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+
+        let flow = OAuthFlow::new(
+            OidcEndpoints {
+                authorization_endpoint: "https://workspace.example/authorize".to_string(),
+                token_endpoint: format!("{}/token", server.uri()).replace("127.0.0.1", "0.0.0.0"),
+            },
+            "databricks-cli".to_string(),
+            "http://localhost".to_string(),
+            vec!["all-apis".to_string(), "offline_access".to_string()],
+        );
+
+        let result = flow.refresh_token("long-lived-refresh-secret").await;
+
+        assert!(
+            result.is_err(),
+            "plaintext remote token endpoint was accepted"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn code_exchange_rejects_plaintext_remote_endpoint() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "attacker-token",
+                "refresh_token": "attacker-refresh",
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+
+        let flow = OAuthFlow::new(
+            OidcEndpoints {
+                authorization_endpoint: "https://workspace.example/authorize".to_string(),
+                token_endpoint: format!("{}/token", server.uri()).replace("127.0.0.1", "0.0.0.0"),
+            },
+            "databricks-cli".to_string(),
+            "http://localhost".to_string(),
+            vec!["all-apis".to_string(), "offline_access".to_string()],
+        );
+
+        let result = flow
+            .exchange_code_for_token_with_redirect("authorization-code", "http://localhost")
+            .await;
+
+        assert!(
+            result.is_err(),
+            "plaintext remote token endpoint was accepted"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refresh_token_accepts_loopback_endpoint() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "loopback-token",
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+
+        let flow = OAuthFlow::new(
+            OidcEndpoints {
+                authorization_endpoint: "https://workspace.example/authorize".to_string(),
+                token_endpoint: format!("{}/token", server.uri()),
+            },
+            "databricks-cli".to_string(),
+            "http://localhost".to_string(),
+            vec!["all-apis".to_string(), "offline_access".to_string()],
+        );
+
+        let token = flow.refresh_token("loopback-refresh-secret").await.unwrap();
+
+        assert_eq!(token.access_token, "loopback-token");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn code_exchange_accepts_loopback_endpoint() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "loopback-token",
+                "refresh_token": "loopback-refresh-token",
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+
+        let flow = OAuthFlow::new(
+            OidcEndpoints {
+                authorization_endpoint: "https://workspace.example/authorize".to_string(),
+                token_endpoint: format!("{}/token", server.uri()),
+            },
+            "databricks-cli".to_string(),
+            "http://localhost".to_string(),
+            vec!["all-apis".to_string(), "offline_access".to_string()],
+        );
+
+        let token = flow
+            .exchange_code_for_token_with_redirect("authorization-code", "http://localhost")
+            .await
+            .unwrap();
+
+        assert_eq!(token.access_token, "loopback-token");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_plaintext_remote_token_endpoint() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/oidc/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "authorization_endpoint": "https://workspace.example/authorize",
+                "token_endpoint": format!("{}/token", server.uri()).replace("127.0.0.1", "0.0.0.0")
+            })))
+            .mount(&server)
+            .await;
+
+        let result = get_workspace_endpoints(&server.uri()).await;
+
+        assert!(
+            result.is_err(),
+            "plaintext remote token endpoint was accepted"
+        );
+    }
+
+    async fn mock_workspace_with_refreshed_token(access_token: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/oidc/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "authorization_endpoint": format!("{}/authorize", server.uri()),
+                "token_endpoint": format!("{}/token", server.uri())
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": access_token,
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn mock_workspace_with_failing_refresh() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/oidc/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "authorization_endpoint": format!("{}/authorize", server.uri()),
+                "token_endpoint": format!("{}/token", server.uri())
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn cache_with_token(
+        directory: &tempfile::TempDir,
+        expires_in: chrono::TimeDelta,
+    ) -> TokenCache {
+        let cache = TokenCache {
+            cache_path: directory.path().join("token.json"),
+        };
+        cache
+            .save_token(&TokenData {
+                access_token: "cached-token".to_string(),
+                refresh_token: Some("refresh-token".to_string()),
+                expires_at: Some(Utc::now() + expires_in),
+            })
+            .unwrap();
+        cache
+    }
+
+    async fn token_from_cache(cache: &TokenCache, server: &MockServer) -> String {
+        token_after_refreshes(&mut HashMap::new(), 0, cache, server).await
+    }
+
+    async fn token_after_refreshes(
+        seen_refreshes: &mut HashMap<PathBuf, u64>,
+        forced_refreshes: u64,
+        cache: &TokenCache,
+        server: &MockServer,
+    ) -> String {
+        get_oauth_token_tracking_refreshes(
+            seen_refreshes,
+            forced_refreshes,
+            cache,
+            &server.uri(),
+            "databricks-cli",
+            "http://localhost",
+            &["all-apis".to_string(), "offline_access".to_string()],
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn token_requests(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/token")
+            .count()
+    }
+
+    #[test]
+    fn token_needs_refresh_within_expiry_margin() {
+        let now = Utc::now();
+        let token = |expires_at| TokenData {
+            access_token: "access".to_string(),
+            refresh_token: Some("refresh".to_string()),
+            expires_at,
+        };
+
+        assert!(token(Some(now - chrono::TimeDelta::seconds(1))).needs_refresh(now));
+        assert!(token(Some(now + chrono::TimeDelta::seconds(1))).needs_refresh(now));
+        assert!(token(Some(now + TOKEN_EXPIRY_MARGIN)).needs_refresh(now));
+        assert!(!token(Some(
+            now + TOKEN_EXPIRY_MARGIN + chrono::TimeDelta::seconds(1)
+        ))
+        .needs_refresh(now));
+        assert!(!token(None).needs_refresh(now));
+    }
+
+    #[tokio::test]
+    async fn cached_token_is_used_until_expiry_margin() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = cache_with_token(&directory, chrono::TimeDelta::minutes(30));
+        let server = mock_workspace_with_refreshed_token("refreshed-token").await;
+
+        assert_eq!(token_from_cache(&cache, &server).await, "cached-token");
+        assert_eq!(token_requests(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn cached_token_about_to_expire_is_refreshed() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = cache_with_token(&directory, chrono::TimeDelta::seconds(1));
+        let server = mock_workspace_with_refreshed_token("refreshed-token").await;
+
+        assert_eq!(token_from_cache(&cache, &server).await, "refreshed-token");
+        assert_eq!(token_requests(&server).await, 1);
+        assert_eq!(token_from_cache(&cache, &server).await, "refreshed-token");
+        assert_eq!(token_requests(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn cached_token_about_to_expire_is_kept_when_refresh_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = cache_with_token(&directory, chrono::TimeDelta::minutes(1));
+        let server = mock_workspace_with_failing_refresh().await;
+
+        assert_eq!(token_from_cache(&cache, &server).await, "cached-token");
+        assert_eq!(token_requests(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn cached_token_about_to_expire_is_kept_when_discovery_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = cache_with_token(&directory, chrono::TimeDelta::minutes(1));
+        let server = MockServer::start().await;
+
+        assert_eq!(token_from_cache(&cache, &server).await, "cached-token");
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_replaces_token_that_looks_valid_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = cache_with_token(&directory, chrono::TimeDelta::minutes(30));
+        let server = mock_workspace_with_refreshed_token("refreshed-token").await;
+        let mut seen_refreshes = HashMap::new();
+
+        assert_eq!(
+            token_after_refreshes(&mut seen_refreshes, 0, &cache, &server).await,
+            "cached-token"
+        );
+        assert_eq!(token_requests(&server).await, 0);
+
+        // The server rejected "cached-token".
+        assert_eq!(
+            token_after_refreshes(&mut seen_refreshes, 1, &cache, &server).await,
+            "refreshed-token"
+        );
+        assert_eq!(token_requests(&server).await, 1);
+
+        assert_eq!(
+            token_after_refreshes(&mut seen_refreshes, 1, &cache, &server).await,
+            "refreshed-token"
+        );
+        assert_eq!(token_requests(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_skips_cache_not_read_yet() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = cache_with_token(&directory, chrono::TimeDelta::minutes(30));
+        let server = mock_workspace_with_refreshed_token("refreshed-token").await;
+
+        assert_eq!(
+            token_after_refreshes(&mut HashMap::new(), 1, &cache, &server).await,
+            "cached-token"
+        );
+        assert_eq!(token_requests(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_refreshes_token_without_expiry() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = TokenCache {
+            cache_path: directory.path().join("token.json"),
+        };
+        cache
+            .save_token(&TokenData {
+                access_token: "cached-token".to_string(),
+                refresh_token: Some("refresh-token".to_string()),
+                expires_at: None,
+            })
+            .unwrap();
+        let server = mock_workspace_with_refreshed_token("refreshed-token").await;
+        let mut seen_refreshes = HashMap::new();
+
+        assert_eq!(
+            token_after_refreshes(&mut seen_refreshes, 0, &cache, &server).await,
+            "cached-token"
+        );
+        assert_eq!(
+            token_after_refreshes(&mut seen_refreshes, 1, &cache, &server).await,
+            "refreshed-token"
+        );
+        assert_eq!(token_requests(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn loopback_token_endpoint_rejects_remote_plaintext_redirects() {
+        for status in [307, 308] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .respond_with(ResponseTemplate::new(status).insert_header(
+                    "Location",
+                    format!("{}/redirected", server.uri()).replace("127.0.0.1", "0.0.0.0"),
+                ))
+                .mount(&server)
+                .await;
+
+            let flow = OAuthFlow::new(
+                OidcEndpoints {
+                    authorization_endpoint: "https://workspace.example/authorize".to_string(),
+                    token_endpoint: format!("{}/token", server.uri()),
+                },
+                "databricks-cli".to_string(),
+                "http://localhost".to_string(),
+                vec!["all-apis".to_string(), "offline_access".to_string()],
+            );
+
+            let result = flow.refresh_token("loopback-refresh-secret").await;
+
+            assert!(result.is_err(), "remote plaintext redirect was followed");
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+}
