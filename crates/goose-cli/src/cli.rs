@@ -1058,21 +1058,21 @@ enum Command {
         command: GatewayCommand,
     },
 
-    /// Update the goose CLI version
+    /// Update rabies to its latest release
     #[cfg(feature = "update")]
-    #[command(about = "Update the goose CLI version")]
+    #[command(about = "Update rabies to its latest release")]
     Update {
         /// Update to canary version
         #[arg(
             short,
             long,
-            help = "Update to canary version",
-            long_help = "Update to the latest canary version of the goose CLI, otherwise updates to the latest stable version."
+            help = "Not available: rabies publishes no canary builds",
+            long_help = "Not available: rabies publishes no canary builds, only the weekly release."
         )]
         canary: bool,
 
-        /// Enforce to re-configure goose during update
-        #[arg(short, long, help = "Enforce to re-configure goose during update")]
+        /// Run rabies configure after the update
+        #[arg(short, long, help = "Run rabies configure after the update")]
         reconfigure: bool,
     },
 

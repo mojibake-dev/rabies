@@ -1,0 +1,84 @@
+# rabies: every Thursday, build rabies for Apple silicon from master and publish it as a GitHub
+# release with SLSA build provenance. `rabies update` installs the latest release after checking
+# that provenance came from this workflow. A week with no change to master publishes nothing.
+# The build steps are goose's own, from bundle-macos.yml and release.yml.
+name: rabies release
+
+on:
+  schedule:
+    - cron: "41 15 * * 4"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: rabies-release
+
+jobs:
+  release:
+    runs-on: macos-latest
+    timeout-minutes: 150
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Skip an unchanged master
+        id: changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+          echo "last=$last" >> "$GITHUB_OUTPUT"
+          if [ -n "$last" ] && [ "$(git rev-parse "$last^{commit}")" = "$(git rev-parse HEAD)" ]; then
+            echo "master has not moved since $last"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache Rust dependencies
+        if: steps.changed.outputs.build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: rabies-release
+
+      - name: Build
+        if: steps.changed.outputs.build
+        run: |
+          source ./bin/activate-hermit
+          cargo build --locked --release -p goose-cli --bin rabies
+
+      - name: Package
+        if: steps.changed.outputs.build
+        run: |
+          mkdir -p package dist
+          cp target/release/rabies package/rabies
+          tar -cjf dist/rabies-aarch64-apple-darwin.tar.bz2 -C package .
+
+      - name: Attest build provenance
+        if: steps.changed.outputs.build
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: dist/rabies-aarch64-apple-darwin.tar.bz2
+
+      - name: Publish
+        if: steps.changed.outputs.build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LAST: ${{ steps.changed.outputs.last }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag="v${version}-rabies.${GITHUB_RUN_NUMBER}"
+          if [ -n "$LAST" ]; then
+            notes=$(printf 'Changes since %s:\n\n%s\n' "$LAST" "$(git log --first-parent --format='- %s' "$LAST..HEAD" | head -200)")
+          else
+            notes="The first rabies release."
+          fi
+          gh release create "$tag" dist/rabies-aarch64-apple-darwin.tar.bz2 \
+            --target "$(git rev-parse HEAD)" --title "rabies $version ($(date -u +%Y-%m-%d))" \
+            --notes "$notes" --latest

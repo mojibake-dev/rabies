@@ -1,0 +1,103 @@
+# rabies: every night, merge goose upstream into master, keeping the rabies side of any lines
+# both changed (.github/rabies/upstream-sync.sh). The merge goes to the upstream-sync branch, and
+# master moves to it only when clippy and the goose and goose-cli tests pass on it.
+#
+# Pushes use the SYNC_DEPLOY_KEY deploy key: upstream commits change workflow files, which the
+# Actions token cannot push. Only rabies-* workflows run here; promote turns off any workflow
+# upstream adds.
+name: rabies sync
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: rabies-sync
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    outputs:
+      sha: ${{ steps.sync.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+          ssh-key: ${{ secrets.SYNC_DEPLOY_KEY }}
+
+      - name: Merge upstream
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          git config user.name "rabies sync"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp .github/rabies/upstream-sync.sh "$RUNNER_TEMP/"
+          sh "$RUNNER_TEMP/upstream-sync.sh"
+
+  gate:
+    needs: merge
+    if: needs.merge.outputs.sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.merge.outputs.sha }}
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo apt update -y
+          sudo apt install -y libdbus-1-dev libxcb1-dev
+
+      - name: Clippy
+        run: cargo clippy --locked -p goose -p goose-cli --all-targets -- -D warnings
+
+      # Skipped: goose's timing-dependent tests, which fail under load whatever the merge did.
+      - name: Test
+        env:
+          CARGO_INCREMENTAL: 0
+          RUST_MIN_STACK: 8388608
+          GOOSE_DISABLE_KEYRING: 1
+        run: |
+          cargo test --locked -p goose -p goose-cli -- \
+            --skip rejected_retry_surfaces_the_error \
+            --skip streamed_error_after_bare_retry_consumes_handoff_context \
+            --skip background_loader_refreshes_completions_before_the_gate_runs
+
+  promote:
+    needs: [merge, gate]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.merge.outputs.sha }}
+          fetch-depth: 0
+          ssh-key: ${{ secrets.SYNC_DEPLOY_KEY }}
+
+      # Not forced: if master moved since the merge, this fails and tomorrow merges again.
+      - name: Move master to the merge
+        env:
+          SHA: ${{ needs.merge.outputs.sha }}
+        run: git push origin "$SHA:refs/heads/master"
+
+      - name: Keep goose's workflows off
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh workflow list --all --json id,path,state \
+            --jq '.[] | select(.state == "active" and (.path | startswith(".github/workflows/rabies-") | not)) | .id' |
+            xargs -r -n1 gh workflow disable

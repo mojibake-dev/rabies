@@ -24,41 +24,41 @@ use std::process::Command;
 fn asset_name() -> &'static str {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        "goose-aarch64-apple-darwin.tar.bz2"
+        "rabies-aarch64-apple-darwin.tar.bz2"
     }
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     {
-        "goose-x86_64-apple-darwin.tar.bz2"
+        "rabies-x86_64-apple-darwin.tar.bz2"
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     {
-        "goose-x86_64-unknown-linux-gnu.tar.bz2"
+        "rabies-x86_64-unknown-linux-gnu.tar.bz2"
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
     {
-        "goose-aarch64-unknown-linux-gnu.tar.bz2"
+        "rabies-aarch64-unknown-linux-gnu.tar.bz2"
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
     {
-        "goose-x86_64-unknown-linux-musl.tar.bz2"
+        "rabies-x86_64-unknown-linux-musl.tar.bz2"
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "musl"))]
     {
-        "goose-aarch64-unknown-linux-musl.tar.bz2"
+        "rabies-aarch64-unknown-linux-musl.tar.bz2"
     }
     // RISC-V builds compile with this asset name, but update() rejects the
     // platform until release artifacts are published. See update() below.
     #[cfg(all(target_os = "linux", target_arch = "riscv64", target_env = "gnu"))]
     {
-        "goose-riscv64gc-unknown-linux-gnu.tar.bz2"
+        "rabies-riscv64gc-unknown-linux-gnu.tar.bz2"
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64", feature = "cuda"))]
     {
-        "goose-x86_64-pc-windows-msvc-cuda.zip"
+        "rabies-x86_64-pc-windows-msvc-cuda.zip"
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64", not(feature = "cuda")))]
     {
-        "goose-x86_64-pc-windows-msvc.zip"
+        "rabies-x86_64-pc-windows-msvc.zip"
     }
 }
 
@@ -66,11 +66,11 @@ fn asset_name() -> &'static str {
 fn binary_name() -> &'static str {
     #[cfg(target_os = "windows")]
     {
-        "goose.exe"
+        "rabies.exe"
     }
     #[cfg(not(target_os = "windows"))]
     {
-        "goose"
+        "rabies"
     }
 }
 
@@ -100,6 +100,11 @@ struct AttestationEntry {
 
 const GITHUB_ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
 
+/// rabies: updates come from the rabies fork's latest release, built and attested by its
+/// rabies-release workflow, not from goose's releases.
+const REPO: &str = "mojibake-dev/rabies";
+const RELEASE_WORKFLOW: &str = "rabies-release.yml";
+
 fn sanitized_token(token: Option<&str>) -> Option<&str> {
     token.map(str::trim).filter(|tok| !tok.is_empty())
 }
@@ -128,7 +133,7 @@ fn should_retry_attestations_without_token(status: StatusCode, token: Option<&st
 
 async fn fetch_attestations(digest: &str, token: Option<&str>) -> Result<Vec<serde_json::Value>> {
     let url = format!(
-        "https://api.github.com/repos/aaif-goose/goose/attestations/sha256:{digest}\
+        "https://api.github.com/repos/{REPO}/attestations/sha256:{digest}\
          ?per_page=30&predicate_type=https://slsa.dev/provenance/v1"
     );
 
@@ -253,7 +258,7 @@ async fn verify_provenance(archive_data: &[u8], tag: &str) -> Result<()> {
 
     let workflow = match tag {
         "canary" => "canary.yml",
-        _ => "release.yml",
+        _ => RELEASE_WORKFLOW,
     };
 
     let token = github_token();
@@ -320,11 +325,16 @@ pub async fn update(canary: bool, reconfigure: bool) -> Result<()> {
 
     #[cfg(all(not(target_arch = "riscv64"), not(feature = "disable-update")))]
     {
-        let tag = if canary { "canary" } else { "stable" };
+        if canary {
+            bail!(
+                "rabies publishes no canary builds; `rabies update` installs the latest release."
+            );
+        }
+        let tag = "stable";
         let asset = asset_name();
-        let url = format!("https://github.com/aaif-goose/goose/releases/download/{tag}/{asset}");
+        let url = format!("https://github.com/{REPO}/releases/latest/download/{asset}");
 
-        println!("Downloading {asset} from {tag} release...");
+        println!("Downloading {asset} from the latest rabies release...");
 
         // --- Download -----------------------------------------------------------
         let response = reqwest::get(&url)
@@ -374,17 +384,17 @@ pub async fn update(canary: bool, reconfigure: bool) -> Result<()> {
         #[cfg(target_os = "windows")]
         copy_dlls(&extracted_binary, &current_exe)?;
 
-        println!("goose updated successfully (verified with Sigstore SLSA provenance).");
+        println!("rabies updated successfully (verified with Sigstore SLSA provenance).");
 
         // --- Reconfigure if requested -------------------------------------------
         if reconfigure {
-            println!("Running goose configure...");
+            println!("Running rabies configure...");
             let status = Command::new(current_exe)
                 .arg("configure")
                 .status()
-                .context("Failed to run goose configure")?;
+                .context("Failed to run rabies configure")?;
             if !status.success() {
-                eprintln!("Warning: goose configure exited with {status}");
+                eprintln!("Warning: rabies configure exited with {status}");
             }
         }
 
@@ -654,7 +664,7 @@ mod tests {
     fn test_asset_name_valid() {
         let name = asset_name();
         assert!(!name.is_empty());
-        assert!(name.starts_with("goose-"));
+        assert!(name.starts_with("rabies-"));
         #[cfg(target_os = "windows")]
         assert!(name.ends_with(".zip"));
         #[cfg(not(target_os = "windows"))]
@@ -665,9 +675,9 @@ mod tests {
     fn test_binary_name() {
         let name = binary_name();
         #[cfg(target_os = "windows")]
-        assert_eq!(name, "goose.exe");
+        assert_eq!(name, "rabies.exe");
         #[cfg(not(target_os = "windows"))]
-        assert_eq!(name, "goose");
+        assert_eq!(name, "rabies");
     }
 
     #[test]

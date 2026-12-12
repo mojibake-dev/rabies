@@ -90,13 +90,30 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - a bat beside the session info, flapping while the first prompt waits;
   - Nerd Font glyphs where goose used emoji, so the terminal font should be a
     [Nerd Font](https://www.nerdfonts.com/).
-- **No telemetry, no self-update.** The CLI is built without goose's usage
-  telemetry and its consent prompt, and without `update`, which would install
-  goose's own releases over the binary.
+- **No telemetry.** The CLI is built without goose's usage telemetry and its
+  consent prompt.
+- **`rabies update` installs rabies releases.** It is goose's own updater, pointed at
+  this fork. It downloads the latest release, checks the release's
+  [SLSA build provenance](https://slsa.dev/spec/v1.0/provenance) with
+  [Sigstore](https://docs.sigstore.dev/) to confirm that this repository's
+  `rabies-release` workflow built it, and then replaces the binary.
 
 ## Install
 
-Building needs the Rust toolchain pinned in `rust-toolchain.toml`.
+Releases are built for Apple silicon Macs:
+
+```sh
+curl -fsSL https://github.com/mojibake-dev/rabies/releases/latest/download/rabies-aarch64-apple-darwin.tar.bz2 \
+  | tar -xj -C ~/.local/bin rabies
+rabies configure
+rabies session
+```
+
+After that, `rabies update` installs each new release. Each release is a new
+ad-hoc-signed binary, so macOS asks once per release whether rabies may read the
+keychain items it saved before.
+
+From source, building needs the Rust toolchain pinned in `rust-toolchain.toml`:
 
 ```sh
 git clone https://github.com/mojibake-dev/rabies
@@ -202,11 +219,30 @@ and it isn't built or tested here.
 
 ## Upstream
 
-The `upstream` remote is `aaif-goose/goose`. Its history is merged in, not
-squashed, so `git diff upstream/main...master` lists every change rabies makes
-to goose, and `git merge upstream/main` takes a newer goose. New code goes in its
-own modules where possible, marked `rabies` in their headers, to keep merges
-small.
+This repository is a GitHub fork of `aaif-goose/goose`. Upstream history is merged
+in, not squashed, so `git diff upstream/main...master` lists every change rabies
+makes to goose. New code goes in its own modules where possible, marked `rabies`
+in their headers, to keep merges small.
+
+Two workflows keep it current, and they are the only workflows that run here:
+
+- **`rabies-sync`, nightly.** It merges goose's `main` into master with
+  [`-X ours`](https://git-scm.com/docs/merge-strategies#Documentation/merge-strategies.txt-ours):
+  - where upstream and rabies changed the same lines, the rabies side is kept, and
+    the merge commit lists those files;
+  - all other upstream changes come in;
+  - a conflict that keeping the rabies side can't settle stops the merge before
+    the upstream commit that causes it. One example is upstream changing a file
+    that rabies deleted. That commit gets an `upstream-conflict/<sha>` branch and an
+    issue, to merge by hand.
+
+  The merge goes to the `upstream-sync` branch, and master moves there only when
+  clippy and the goose and goose-cli tests pass. The workflow also turns off any
+  workflow that upstream adds. The script is `.github/rabies/upstream-sync.sh`, and
+  `DRY_RUN=1` runs it locally without pushing.
+- **`rabies-release`, Thursdays.** It builds master on macOS, attests the
+  archive's provenance and publishes a release, unless master hasn't changed
+  since the last one. Run it from the Actions tab to release sooner.
 
 `dev/mock-model.mjs` is a scripted stand-in for the Anthropic API. It drives the
 real binary through these features without a paid model.
@@ -215,3 +251,7 @@ real binary through these features without a paid model.
 
 Apache-2.0, as goose is. See [LICENSE](LICENSE). rabies is a modified version of
 goose; the [Upstream](#upstream) section shows how to list the changes.
+
+The bat is the top-left bat of an open-use GIF posted to
+[r/IndieGaming](https://www.reddit.com/r/IndieGaming/comments/qef5ay/), transcribed
+cell for cell.
