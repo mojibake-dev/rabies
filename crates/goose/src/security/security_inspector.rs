@@ -26,7 +26,7 @@ impl SecurityInspector {
     ) -> InspectionResult {
         let action = if security_result.is_malicious && security_result.should_ask_user {
             InspectionAction::RequireApproval(Some(format!(
-                "🔒 Security Alert\n\n\
+                "Security Alert\n\n\
                 {}\n\n\
                 Finding ID: {}",
                 security_result.explanation, security_result.finding_id

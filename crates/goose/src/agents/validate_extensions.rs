@@ -1,4 +1,5 @@
 use crate::agents::ExtensionConfig;
+use crate::glyphs::{CHECK, CROSS};
 use anyhow::Result;
 use serde::Deserialize;
 use std::path::Path;
@@ -76,9 +77,14 @@ pub fn validate_bundled_extensions(path: &Path) -> Result<String> {
     }
 
     if errors.is_empty() {
-        Ok(format!("✓ All {total} extensions validated successfully."))
+        Ok(format!(
+            "{CHECK} All {total} extensions validated successfully."
+        ))
     } else {
-        let mut output = format!("✗ Found {} error(s) in {total} extensions:\n", errors.len());
+        let mut output = format!(
+            "{CROSS} Found {} error(s) in {total} extensions:\n",
+            errors.len()
+        );
         for error in &errors {
             output.push_str(&format!("\n  {error}"));
         }

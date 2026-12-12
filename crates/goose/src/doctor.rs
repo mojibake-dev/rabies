@@ -4,6 +4,7 @@ use crate::agents::platform_extensions::developer;
 use crate::agents::ExtensionConfig;
 use crate::config::Config;
 use crate::conversation::message::Message;
+use crate::glyphs::{CHECK, CROSS};
 use crate::providers;
 use crate::providers::base::Provider;
 use crate::session::extension_data::EnabledExtensionsState;
@@ -105,7 +106,7 @@ async fn ensure_working_provider(
                 return Ok(None);
             }
             Err(e) => {
-                log.push(format!("❌ {} / {}: {}", pname, mname, describe_error(&e)));
+                log.push(format!("{CROSS} {pname} / {mname}: {}", describe_error(&e)));
             }
         }
 
@@ -213,10 +214,10 @@ async fn try_other_models(
         log.push(format!("  Trying {} / {} ...", provider_name, model));
         match try_create_and_test(provider_name, model).await {
             Ok(p) => {
-                log.push(format!("  ✓ {} / {} works", provider_name, model));
+                log.push(format!("  {CHECK} {provider_name} / {model} works"));
                 return Some(p);
             }
-            Err(e) => log.push(format!("  ✗ {}", describe_error(&e))),
+            Err(e) => log.push(format!("  {CROSS} {}", describe_error(&e))),
         }
     }
     None
@@ -247,10 +248,10 @@ async fn try_other_providers(
         log.push(format!("  Trying {} / {} ...", meta.name, model_name));
         match test_provider(provider.as_ref(), &model_config).await {
             Ok(()) => {
-                log.push(format!("  ✓ {} / {} works", meta.name, model_name));
+                log.push(format!("  {CHECK} {} / {model_name} works", meta.name));
                 return Some((provider, model_config));
             }
-            Err(e) => log.push(format!("  ✗ {}", describe_error(&e))),
+            Err(e) => log.push(format!("  {CROSS} {}", describe_error(&e))),
         }
     }
     None

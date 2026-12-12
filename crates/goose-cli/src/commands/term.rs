@@ -60,7 +60,7 @@ fi"#,
         r#"
 
 command_not_found_handle() {
-    echo "🪿 Command '$1' not found. Asking goose..."
+    echo "{bat} Command '$1' not found. Asking Lyssa..."
     '{goose_bin}' term run "$@"
     return 0
 }"#,
@@ -87,7 +87,7 @@ add-zsh-hook preexec goose_preexec"#,
         r#"
 
 command_not_found_handler() {
-    echo "🪿 Command '$1' not found. Asking goose..."
+    echo "{bat} Command '$1' not found. Asking Lyssa..."
     '{goose_bin}' term run "$@"
     return 0
 }"#,
@@ -142,7 +142,7 @@ if (($env | get -o GOOSE_NU_PREEXEC_INSTALLED | default false) != true) {
         r#"
 $env.config.hooks.command_not_found = {|command_name|
     let prompt = (try { commandline | str trim } catch { $command_name })
-    print $"🪿 Command '($command_name)' not found. Asking goose..."
+    print $"{bat} Command '($command_name)' not found. Asking Lyssa..."
     run-external "{goose_bin}" "term" "run" $prompt | complete | ignore
     null
 }"#,
@@ -187,7 +187,11 @@ fn render_term_init_script(
     let command_not_found_handler = if with_command_not_found {
         config
             .command_not_found
-            .map(|handler| handler.replace("{goose_bin}", goose_bin))
+            .map(|handler| {
+                handler
+                    .replace("{goose_bin}", goose_bin)
+                    .replace("{bat}", goose::glyphs::BAT)
+            })
             .unwrap_or_default()
     } else {
         String::new()
@@ -225,7 +229,7 @@ pub async fn handle_term_init(
             let session = session_manager
                 .create_session(
                     working_dir,
-                    "Goose Term Session".to_string(),
+                    "Term Session".to_string(),
                     SessionType::Terminal,
                     Config::global().get_goose_mode().unwrap_or_default(),
                 )
@@ -245,7 +249,7 @@ pub async fn handle_term_init(
 
     let goose_bin = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "goose".to_string());
+        .unwrap_or_else(|_| "rabies".to_string());
 
     if include_history {
         eprintln!(
@@ -271,7 +275,7 @@ pub async fn handle_term_init(
 pub async fn handle_term_log(command: String) -> Result<()> {
     let session_id = std::env::var("AGENT_SESSION_ID").map_err(|_| {
         anyhow!(
-            "AGENT_SESSION_ID not set. Initialize terminal integration with `goose term init <shell>` and reload your shell first."
+            "AGENT_SESSION_ID not set. Initialize terminal integration with `rabies term init <shell>` and reload your shell first."
         )
     })?;
 
@@ -308,7 +312,7 @@ pub async fn handle_term_run(prompt: Vec<String>) -> Result<()> {
     let session_id = std::env::var("AGENT_SESSION_ID").map_err(|_| {
         anyhow!(
             "AGENT_SESSION_ID not set.\n\n\
-             Initialize terminal integration with `goose term init <shell>` in your shell profile, \
+             Initialize terminal integration with `rabies term init <shell>` in your shell profile, \
              then restart or reload that shell."
         )
     })?;

@@ -437,7 +437,7 @@ impl ToolInspector for AdversaryInspector {
                     results.push(InspectionResult {
                         tool_request_id: request.id.clone(),
                         action: InspectionAction::Deny,
-                        reason: format!("🛡️ Adversary blocked: {}", reason),
+                        reason: format!("Adversary blocked: {}", reason),
                         confidence: 1.0,
                         inspector_name: self.name().to_string(),
                         finding_id: None,

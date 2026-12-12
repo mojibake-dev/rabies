@@ -75,7 +75,7 @@ pub fn load_local_recipe_file(recipe_name: &str) -> Result<RecipeFile> {
         .collect::<Vec<_>>()
         .join(":");
     Err(anyhow!(
-        "ℹ️  Failed to retrieve {}.yaml or {}.json in {}",
+        "Failed to retrieve {}.yaml or {}.json in {}",
         recipe_name,
         recipe_name,
         search_dirs_str

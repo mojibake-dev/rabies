@@ -233,7 +233,7 @@ fn render_update(update: &SessionUpdate) {
             }
         }
         SessionUpdate::ToolCall(tool_call) => {
-            eprintln!("\n🔧 {}", tool_call.title);
+            eprintln!("\n{} {}", goose::glyphs::WRENCH, tool_call.title);
         }
         SessionUpdate::ToolCallUpdate(update) => {
             if let Some(status) = &update.fields.status {
@@ -245,7 +245,10 @@ fn render_update(update: &SessionUpdate) {
 }
 
 fn prompt_permission(request: &RequestPermissionRequest) -> RequestPermissionOutcome {
-    eprintln!("\n⚠️  the remote agent requests permission:");
+    eprintln!(
+        "\n{} the remote agent requests permission:",
+        goose::glyphs::WARN
+    );
     for (i, opt) in request.options.iter().enumerate() {
         eprintln!("   {}) {}", i + 1, opt.name);
     }

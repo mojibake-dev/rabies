@@ -130,22 +130,22 @@ fn test_format_tasks_update_from_event() {
     let event = TaskExecutionNotificationEvent::TasksUpdate { stats, tasks };
     let result = format_tasks_update_from_event(&event);
 
-    assert!(result.contains("🎯 Task Execution Dashboard"));
+    assert!(result.contains(&format!("{TARGET} Task Execution Dashboard")));
     assert!(result.contains("═══════════════════════════"));
-    assert!(result.contains("📊 Progress: 3 total"));
-    assert!(result.contains("⏳ 1 pending"));
-    assert!(result.contains("🏃 1 running"));
-    assert!(result.contains("✅ 1 completed"));
-    assert!(result.contains("❌ 0 failed"));
-    assert!(result.contains("🏃 test-task"));
-    assert!(result.contains("✅ another-task"));
-    assert!(result.contains("📋 Parameters: param=value"));
-    assert!(result.contains("⏱️  1.5s"));
-    assert!(result.contains("💬 Processing..."));
+    assert!(result.contains(&format!("{CHART} Progress: 3 total")));
+    assert!(result.contains(&format!("{HOURGLASS} 1 pending")));
+    assert!(result.contains(&format!("{PLAY} 1 running")));
+    assert!(result.contains(&format!("{CHECK} 1 completed")));
+    assert!(result.contains(&format!("{CROSS} 0 failed")));
+    assert!(result.contains(&format!("{PLAY} test-task")));
+    assert!(result.contains(&format!("{CHECK} another-task")));
+    assert!(result.contains(&format!("{CLIPBOARD} Parameters: param=value")));
+    assert!(result.contains(&format!("{TIMER} 1.5s")));
+    assert!(result.contains(&format!("{CHAT} Processing...")));
 
     let result2 = format_tasks_update_from_event(&event);
-    assert!(!result2.contains("🎯 Task Execution Dashboard"));
-    assert!(result2.contains("📊 Progress:"));
+    assert!(!result2.contains(&format!("{TARGET} Task Execution Dashboard")));
+    assert!(result2.contains(&format!("{CHART} Progress:")));
 }
 
 #[test]
@@ -166,13 +166,13 @@ fn test_format_tasks_complete_from_event() {
     assert!(result.contains("Execution Complete!"));
     assert!(result.contains("═══════════════════════"));
     assert!(result.contains("Total Tasks: 5"));
-    assert!(result.contains("✅ Completed: 4"));
-    assert!(result.contains("❌ Failed: 1"));
-    assert!(result.contains("📈 Success Rate: 80.0%"));
-    assert!(result.contains("❌ Failed Tasks:"));
+    assert!(result.contains(&format!("{CHECK} Completed: 4")));
+    assert!(result.contains(&format!("{CROSS} Failed: 1")));
+    assert!(result.contains(&format!("{TRENDING_UP} Success Rate: 80.0%")));
+    assert!(result.contains(&format!("{CROSS} Failed Tasks:")));
     assert!(result.contains("• failed-task"));
     assert!(result.contains("Error: Connection timeout"));
-    assert!(result.contains("📝 Generating summary..."));
+    assert!(result.contains(&format!("{PENCIL} Generating summary...")));
 }
 
 #[test]
@@ -186,9 +186,9 @@ fn test_format_tasks_complete_from_event_no_failures() {
     };
     let result = format_tasks_complete_from_event(&event);
 
-    assert!(!result.contains("❌ Failed Tasks:"));
-    assert!(result.contains("📈 Success Rate: 100.0%"));
-    assert!(result.contains("❌ Failed: 0"));
+    assert!(!result.contains(&format!("{CROSS} Failed Tasks:")));
+    assert!(result.contains(&format!("{TRENDING_UP} Success Rate: 100.0%")));
+    assert!(result.contains(&format!("{CROSS} Failed: 0")));
 }
 
 #[test]
@@ -207,10 +207,12 @@ fn test_format_task_display_running() {
 
     let result = format_task_display(&task);
 
-    assert!(result.contains("🏃 data-processor (sub_recipe)"));
-    assert!(result.contains("📋 Parameters: input=file.txt,output=result.json"));
-    assert!(result.contains("⏱️  1.5s"));
-    assert!(result.contains("💬 Processing data... ... Almost done..."));
+    assert!(result.contains(&format!("{PLAY} data-processor (sub_recipe)")));
+    assert!(result.contains(&format!(
+        "{CLIPBOARD} Parameters: input=file.txt,output=result.json"
+    )));
+    assert!(result.contains(&format!("{TIMER} 1.5s")));
+    assert!(result.contains(&format!("{CHAT} Processing data... ... Almost done...")));
 }
 
 #[test]
@@ -229,10 +231,10 @@ fn test_format_task_display_completed() {
 
     let result = format_task_display(&task);
 
-    assert!(result.contains("✅ analyzer (text_instruction)"));
-    assert!(result.contains("⏱️  3.2s"));
-    assert!(!result.contains("📋 Parameters"));
-    assert!(result.contains("📄"));
+    assert!(result.contains(&format!("{CHECK} analyzer (text_instruction)")));
+    assert!(result.contains(&format!("{TIMER} 3.2s")));
+    assert!(!result.contains(&format!("{CLIPBOARD} Parameters")));
+    assert!(result.contains(FILE));
 }
 
 #[test]
@@ -254,9 +256,9 @@ fn test_format_task_display_failed() {
 
     let result = format_task_display(&task);
 
-    assert!(result.contains("❌ failing-task (sub_recipe)"));
-    assert!(!result.contains("⏱️"));
-    assert!(result.contains("⚠️"));
+    assert!(result.contains(&format!("{CROSS} failing-task (sub_recipe)")));
+    assert!(!result.contains(TIMER));
+    assert!(result.contains(WARN));
     assert!(result.contains("Network connection failed after multiple retries"));
 }
 
@@ -276,12 +278,12 @@ fn test_format_task_display_pending() {
 
     let result = format_task_display(&task);
 
-    assert!(result.contains("⏳ waiting-task (sub_recipe)"));
-    assert!(result.contains("📋 Parameters: priority=high"));
-    assert!(!result.contains("⏱️"));
-    assert!(!result.contains("💬"));
-    assert!(!result.contains("📄"));
-    assert!(!result.contains("⚠️"));
+    assert!(result.contains(&format!("{HOURGLASS} waiting-task (sub_recipe)")));
+    assert!(result.contains(&format!("{CLIPBOARD} Parameters: priority=high")));
+    assert!(!result.contains(TIMER));
+    assert!(!result.contains(CHAT));
+    assert!(!result.contains(FILE));
+    assert!(!result.contains(WARN));
 }
 
 #[test]
@@ -300,5 +302,5 @@ fn test_format_task_display_empty_current_output() {
 
     let result = format_task_display(&task);
 
-    assert!(!result.contains("💬"));
+    assert!(!result.contains(CHAT));
 }

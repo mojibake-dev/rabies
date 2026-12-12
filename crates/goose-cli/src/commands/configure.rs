@@ -19,6 +19,7 @@ use goose::config::{
     configure_tetrate, Config, ConfigError, ExperimentManager, ExtensionEntry, GooseMode,
     PermissionManager,
 };
+use goose::glyphs::{CHECK, SEARCH, WARN};
 #[cfg(feature = "telemetry")]
 use goose::posthog::{get_telemetry_choice, TELEMETRY_ENABLED_KEY};
 use goose::providers::base::ConfigKey;
@@ -145,8 +146,8 @@ impl Drop for CursorRestoreGuard {
 pub async fn handle_configure() -> anyhow::Result<()> {
     if !std::io::stdin().is_terminal() {
         anyhow::bail!(
-            "goose configure requires an interactive terminal.\n\
-             If you installed via 'curl ... | bash', run 'goose configure' separately after installation."
+            "rabies configure requires an interactive terminal.\n\
+             If you installed via 'curl ... | bash', run 'rabies configure' separately after installation."
         );
     }
 
@@ -203,7 +204,7 @@ pub fn configure_telemetry_consent_dialog() -> anyhow::Result<bool> {
     );
     println!(
         "{}",
-        style("or any personal data. You can change this anytime with 'goose configure'.").dim()
+        style("or any personal data. You can change this anytime with 'rabies configure'.").dim()
     );
     println!();
 
@@ -224,7 +225,10 @@ pub fn configure_telemetry_consent_dialog() -> anyhow::Result<bool> {
 
 async fn handle_first_time_setup(config: &Config) -> anyhow::Result<()> {
     println!();
-    println!("{}", style("Welcome to goose! Let's get you set up.").dim());
+    println!(
+        "{}",
+        style("Welcome to rabies! Let's get you set up.").dim()
+    );
     println!(
         "{}",
         style("  you can rerun this command later to update your configuration").dim()
@@ -235,7 +239,7 @@ async fn handle_first_time_setup(config: &Config) -> anyhow::Result<()> {
     configure_telemetry_consent_dialog()?;
 
     println!();
-    cliclack::intro(style(" goose-configure ").on_cyan().black())?;
+    cliclack::intro(style(" rabies-configure ").on_cyan().black())?;
 
     let setup_method = cliclack::select("How would you like to set up your provider?")
         .item(
@@ -295,10 +299,10 @@ fn configure_first_time_goose_mode(
     }
 
     println!();
-    cliclack::intro(style(" goose-mode ").on_cyan().black())?;
+    cliclack::intro(style(" rabies-mode ").on_cyan().black())?;
     let _ = cliclack::log::info(
-        "goose mode controls whether goose uses tools freely or asks for your approval first.\n\
-         Auto is the default. You can change it later in 'goose configure' > goose settings.",
+        "rabies mode controls whether Lyssa uses tools freely or asks for your approval first.\n\
+         Auto is the default. You can change it later in 'rabies configure' > rabies settings.",
     );
     let mode = select()?;
     config.set_goose_mode(mode)?;
@@ -312,7 +316,7 @@ async fn handle_manual_provider_setup(config: &Config) {
             println!(
                 "\n  {}: Run '{}' again to adjust your config or add extensions",
                 style("Tip").green().italic(),
-                style("goose configure").cyan()
+                style("rabies configure").cyan()
             );
             set_extension(ExtensionEntry {
                 enabled: true,
@@ -322,9 +326,9 @@ async fn handle_manual_provider_setup(config: &Config) {
         Ok(false) => {
             let _ = config.clear();
             println!(
-                "\n  {}: We did not save your config, inspect your credentials\n   and run '{}' again to ensure goose can connect",
+                "\n  {}: We did not save your config, inspect your credentials\n   and run '{}' again to ensure rabies can connect",
                 style("Warning").yellow().italic(),
-                style("goose configure").cyan()
+                style("rabies configure").cyan()
             );
         }
         Err(e) => {
@@ -341,7 +345,7 @@ fn print_manual_config_error(e: &anyhow::Error) {
                 "\n  {} Required configuration key '{}' not found \n  Please provide this value and run '{}' again",
                 style("Error").red().italic(),
                 key,
-                style("goose configure").cyan()
+                style("rabies configure").cyan()
             );
         }
         Some(ConfigError::KeyringError(msg)) => {
@@ -352,7 +356,7 @@ fn print_manual_config_error(e: &anyhow::Error) {
                 "\n  {} Invalid configuration value: {} \n  Please check your input and run '{}' again",
                 style("Error").red().italic(),
                 msg,
-                style("goose configure").cyan()
+                style("rabies configure").cyan()
             );
         }
         Some(ConfigError::FileError(err)) => {
@@ -360,7 +364,7 @@ fn print_manual_config_error(e: &anyhow::Error) {
                 "\n  {} Failed to access config file: {} \n  Please check file permissions and run '{}' again",
                 style("Error").red().italic(),
                 err,
-                style("goose configure").cyan()
+                style("rabies configure").cyan()
             );
         }
         Some(ConfigError::DirectoryError(msg)) => {
@@ -368,15 +372,15 @@ fn print_manual_config_error(e: &anyhow::Error) {
                 "\n  {} Failed to access config directory: {} \n  Please check directory permissions and run '{}' again",
                 style("Error").red().italic(),
                 msg,
-                style("goose configure").cyan()
+                style("rabies configure").cyan()
             );
         }
         _ => {
             println!(
-                "\n  {} {} \n  We did not save your config, inspect your credentials\n   and run '{}' again to ensure goose can connect",
+                "\n  {} {} \n  We did not save your config, inspect your credentials\n   and run '{}' again to ensure rabies can connect",
                 style("Error").red().italic(),
                 e,
-                style("goose configure").cyan()
+                style("rabies configure").cyan()
             );
         }
     }
@@ -388,7 +392,7 @@ fn print_keyring_error(msg: &str) {
         "\n  {} Failed to access secure storage (keyring): {} \n  Please check your system keychain and run '{}' again. \n  If your system is unable to use the keyring, please try setting secret key(s) via environment variables.",
         style("Error").red().italic(),
         msg,
-        style("goose configure").cyan()
+        style("rabies configure").cyan()
     );
 }
 
@@ -398,7 +402,7 @@ fn print_keyring_error(msg: &str) {
         "\n  {} Failed to access Windows Credential Manager: {} \n  Please check Windows Credential Manager and run '{}' again. \n  If your system is unable to use the Credential Manager, please try setting secret key(s) via environment variables.",
         style("Error").red().italic(),
         msg,
-        style("goose configure").cyan()
+        style("rabies configure").cyan()
     );
 }
 
@@ -408,7 +412,7 @@ fn print_keyring_error(msg: &str) {
         "\n  {} Failed to access secure storage: {} \n  Please check your system's secure storage and run '{}' again. \n  If your system is unable to use secure storage, please try setting secret key(s) via environment variables.",
         style("Error").red().italic(),
         msg,
-        style("goose configure").cyan()
+        style("rabies configure").cyan()
     );
 }
 
@@ -427,7 +431,7 @@ async fn handle_existing_config() -> anyhow::Result<()> {
     );
     println!();
 
-    cliclack::intro(style(" goose-configure ").on_cyan().black())?;
+    cliclack::intro(style(" rabies-configure ").on_cyan().black())?;
     let action = cliclack::select("What would you like to configure?")
         .item(
             "providers",
@@ -448,8 +452,8 @@ async fn handle_existing_config() -> anyhow::Result<()> {
         .item("remove", "Remove Extension", "Remove an extension")
         .item(
             "settings",
-            "goose settings",
-            "Set the goose mode, Tool Output, Tool Permissions, Experiment, goose recipe github repo and more",
+            "rabies settings",
+            "Set the rabies mode, Tool Output, Tool Permissions, Experiment, rabies recipe github repo and more",
         )
         .interact()?;
 
@@ -510,7 +514,7 @@ fn interactive_model_search(
         let _ = cliclack::clear_screen();
 
         let _ = cliclack::log::info(format!(
-            "🔍 {} models available. Type to filter.",
+            "{SEARCH} {} models available. Type to filter.",
             models.len()
         ));
 
@@ -698,7 +702,7 @@ fn try_store_secret(config: &Config, key_name: &str, value: String) -> anyhow::R
         Err(ConfigError::FallbackToFileStorage) => Ok(true),
         Err(e) => {
             cliclack::outro(style(format!(
-                "Failed to store {} securely: {}. Please ensure your system's secure storage is accessible. Alternatively you can run with GOOSE_DISABLE_KEYRING=true or set the key in your environment variables",
+                "Failed to store {} securely: {}. Please ensure your system's secure storage is accessible. Alternatively you can run with RABIES_DISABLE_KEYRING=true or set the key in your environment variables",
                 key_name, e
             )).on_red().white())?;
             Ok(false)
@@ -1364,7 +1368,7 @@ pub fn configure_extensions_dialog() -> anyhow::Result<()> {
         .item(
             "built-in",
             "Built-in Extension",
-            "Use an extension that comes with goose",
+            "Use an extension that comes with rabies",
         )
         .item(
             "stdio",
@@ -1454,8 +1458,8 @@ pub async fn configure_settings_dialog() -> anyhow::Result<()> {
     #[allow(unused_mut)]
     let mut setting_select = cliclack::select("What setting would you like to configure?").item(
         "goose_mode",
-        "goose mode",
-        "Configure goose mode",
+        "rabies mode",
+        "Configure rabies mode",
     );
     #[cfg(feature = "telemetry")]
     {
@@ -1493,8 +1497,8 @@ pub async fn configure_settings_dialog() -> anyhow::Result<()> {
         )
         .item(
             "recipe",
-            "goose recipe github repo",
-            "goose will pull recipes from this repo if not found locally.",
+            "rabies recipe github repo",
+            "rabies will pull recipes from this repo if not found locally.",
         )
         .interact()?;
 
@@ -1543,7 +1547,7 @@ pub fn configure_goose_mode_dialog() -> anyhow::Result<()> {
 
     if std::env::var("GOOSE_MODE").is_ok() {
         let _ = cliclack::log::info(
-            "Notice: GOOSE_MODE environment variable is set and will override the configuration here.",
+            "Notice: RABIES_MODE environment variable is set and will override the configuration here.",
         );
     }
 
@@ -1554,7 +1558,7 @@ pub fn configure_goose_mode_dialog() -> anyhow::Result<()> {
 }
 
 fn select_goose_mode() -> anyhow::Result<GooseMode> {
-    let mode = cliclack::select("Which goose mode would you like to configure?")
+    let mode = cliclack::select("Which rabies mode would you like to configure?")
         .initial_value(GooseMode::Auto)
         .item(
             GooseMode::Auto,
@@ -1595,7 +1599,7 @@ pub fn configure_telemetry_dialog() -> anyhow::Result<()> {
 
     if std::env::var("GOOSE_TELEMETRY_OFF").is_ok() {
         let _ = cliclack::log::info(
-            "Notice: GOOSE_TELEMETRY_OFF environment variable is set and will override the configuration here.",
+            "Notice: RABIES_TELEMETRY_OFF environment variable is set and will override the configuration here.",
         );
     }
 
@@ -1628,7 +1632,7 @@ pub fn configure_tool_output_dialog() -> anyhow::Result<()> {
 
     if std::env::var("GOOSE_CLI_MIN_PRIORITY").is_ok() {
         let _ = cliclack::log::info(
-            "Notice: GOOSE_CLI_MIN_PRIORITY environment variable is set and will override the configuration here.",
+            "Notice: RABIES_CLI_MIN_PRIORITY environment variable is set and will override the configuration here.",
         );
     }
     let tool_log_level = cliclack::select("Which tool output would you like to show?")
@@ -1661,7 +1665,7 @@ pub fn configure_keyring_dialog() -> anyhow::Result<()> {
 
     if std::env::var("GOOSE_DISABLE_KEYRING").is_ok() {
         let _ = cliclack::log::info(
-            "Notice: GOOSE_DISABLE_KEYRING environment variable is set and will override the configuration here.",
+            "Notice: RABIES_DISABLE_KEYRING environment variable is set and will override the configuration here.",
         );
     }
 
@@ -1698,8 +1702,9 @@ pub fn configure_keyring_dialog() -> anyhow::Result<()> {
             // Set to empty string to enable keyring (absence or empty = enabled)
             config.set_param("GOOSE_DISABLE_KEYRING", Value::String("".to_string()))?;
             cliclack::outro("Secret storage set to system keyring (secure)")?;
-            let _ =
-                cliclack::log::info("You may need to restart goose for this change to take effect");
+            let _ = cliclack::log::info(
+                "You may need to restart rabies for this change to take effect",
+            );
         }
         "file" => {
             // Set the disable flag to use file storage
@@ -1708,8 +1713,9 @@ pub fn configure_keyring_dialog() -> anyhow::Result<()> {
                 "Secret storage set to file ({}). Keep this file secure!",
                 secrets_path.display(),
             ))?;
-            let _ =
-                cliclack::log::info("You may need to restart goose for this change to take effect");
+            let _ = cliclack::log::info(
+                "You may need to restart rabies for this change to take effect",
+            );
         }
         _ => unreachable!(),
     };
@@ -1933,7 +1939,7 @@ fn configure_recipe_dialog() -> anyhow::Result<()> {
         .ok()
         .or_else(|| config.get_param(key_name).unwrap_or(None));
     let mut recipe_repo_input = cliclack::input(
-        "Enter your goose recipe GitHub repo (owner/repo): eg: my_org/goose-recipes",
+        "Enter your rabies recipe GitHub repo (owner/repo): eg: my_org/rabies-recipes",
     )
     .required(false);
     if let Some(recipe_repo) = default_recipe_repo {
@@ -1973,7 +1979,7 @@ pub fn configure_max_turns_dialog() -> anyhow::Result<()> {
     config.set_param("GOOSE_MAX_TURNS", max_turns)?;
 
     cliclack::outro(format!(
-        "Set maximum turns to {} - goose will ask for input after {} consecutive actions",
+        "Set maximum turns to {} - Lyssa will ask for input after {} consecutive actions",
         max_turns, max_turns
     ))?;
 
@@ -1998,8 +2004,8 @@ pub async fn handle_openrouter_auth() -> anyhow::Result<()> {
     println!("\nConfiguring OpenRouter...");
     configure_openrouter(config, api_key)?;
 
-    println!("✓ OpenRouter configuration complete");
-    println!("✓ Models configured successfully");
+    println!("{CHECK} OpenRouter configuration complete");
+    println!("{CHECK} Models configured successfully");
 
     // Test configuration - get the model that was configured
     println!("\nTesting configuration...");
@@ -2008,7 +2014,7 @@ pub async fn handle_openrouter_auth() -> anyhow::Result<()> {
         match goose::model_config::model_config_from_user_config("openrouter", &configured_model) {
             Ok(config) => config,
             Err(e) => {
-                eprintln!("⚠️  Invalid model configuration: {}", e);
+                eprintln!("{WARN} Invalid model configuration: {}", e);
                 eprintln!("Your settings have been saved. Please check your model configuration.");
                 return Ok(());
             }
@@ -2027,7 +2033,7 @@ pub async fn handle_openrouter_auth() -> anyhow::Result<()> {
 
             match test_result {
                 Ok(_) => {
-                    println!("✓ Configuration test passed!");
+                    println!("{CHECK} Configuration test passed!");
 
                     // Enable the developer extension by default if not already enabled
                     let entries = get_all_extensions();
@@ -2046,13 +2052,13 @@ pub async fn handle_openrouter_auth() -> anyhow::Result<()> {
                                 available_tools: Vec::new(),
                             },
                         });
-                        println!("✓ Developer extension enabled");
+                        println!("{CHECK} Developer extension enabled");
                     }
 
-                    cliclack::outro("OpenRouter setup complete! You can now use goose.")?;
+                    cliclack::outro("OpenRouter setup complete! You can now use rabies.")?;
                 }
                 Err(e) => {
-                    eprintln!("⚠️  Configuration test failed: {}", e);
+                    eprintln!("{WARN} Configuration test failed: {}", e);
                     eprintln!(
                         "Your settings have been saved, but there may be an issue with the connection."
                     );
@@ -2060,7 +2066,7 @@ pub async fn handle_openrouter_auth() -> anyhow::Result<()> {
             }
         }
         Err(e) => {
-            eprintln!("⚠️  Failed to create provider for testing: {}", e);
+            eprintln!("{WARN} Failed to create provider for testing: {}", e);
             eprintln!("Your settings have been saved. Please check your configuration.");
         }
     }
@@ -2078,15 +2084,15 @@ pub async fn handle_tetrate_auth() -> anyhow::Result<()> {
     println!("\nConfiguring Tetrate Agent Router Service...");
     configure_tetrate(config, api_key)?;
 
-    println!("✓ Tetrate Agent Router Service configuration complete");
-    println!("✓ Models configured successfully");
+    println!("{CHECK} Tetrate Agent Router Service configuration complete");
+    println!("{CHECK} Models configured successfully");
 
     // Test configuration
     println!("\nTesting configuration...");
     let configured_model: String = config.get_goose_model()?;
     if let Err(e) = goose::model_config::model_config_from_user_config("tetrate", &configured_model)
     {
-        eprintln!("⚠️  Invalid model configuration: {}", e);
+        eprintln!("{WARN} Invalid model configuration: {}", e);
         eprintln!("Your settings have been saved. Please check your model configuration.");
         return Ok(());
     }
@@ -2097,7 +2103,7 @@ pub async fn handle_tetrate_auth() -> anyhow::Result<()> {
 
             match test_result {
                 Ok(_) => {
-                    println!("✓ Configuration test passed!");
+                    println!("{CHECK} Configuration test passed!");
 
                     let entries = get_all_extensions();
                     let has_developer = entries
@@ -2115,15 +2121,15 @@ pub async fn handle_tetrate_auth() -> anyhow::Result<()> {
                                 available_tools: Vec::new(),
                             },
                         });
-                        println!("✓ Developer extension enabled");
+                        println!("{CHECK} Developer extension enabled");
                     }
 
                     cliclack::outro(
-                        "Tetrate Agent Router Service setup complete! You can now use goose.",
+                        "Tetrate Agent Router Service setup complete! You can now use rabies.",
                     )?;
                 }
                 Err(e) => {
-                    eprintln!("⚠️  Configuration test failed: {}", e);
+                    eprintln!("{WARN} Configuration test failed: {}", e);
                     eprintln!(
                         "Your settings have been saved, but there may be an issue with the connection."
                     );
@@ -2131,7 +2137,7 @@ pub async fn handle_tetrate_auth() -> anyhow::Result<()> {
             }
         }
         Err(e) => {
-            eprintln!("⚠️  Failed to create provider for testing: {}", e);
+            eprintln!("{WARN} Failed to create provider for testing: {}", e);
             eprintln!("Your settings have been saved. Please check your configuration.");
         }
     }
@@ -2233,7 +2239,7 @@ fn add_provider() -> anyhow::Result<()> {
     let mut auth: Option<AuthConfig> = None;
 
     if requires_auth {
-        let auth_mode = cliclack::select("How should goose obtain credentials for this provider?")
+        let auth_mode = cliclack::select("How should rabies obtain credentials for this provider?")
             .item("static", "Static API key", "Enter a fixed API key now")
             .item(
                 "command",

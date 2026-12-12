@@ -2,6 +2,10 @@ use goose::agents::subagent_execution_tool::lib::TaskStatus;
 use goose::agents::subagent_execution_tool::notification_events::{
     TaskExecutionNotificationEvent, TaskInfo,
 };
+use goose::glyphs::{
+    CHART, CHAT, CHECK, CLIPBOARD, CROSS, FILE, HOURGLASS, PENCIL, PLAY, TARGET, TIMER,
+    TRENDING_UP, WARN,
+};
 use goose::utils::safe_truncate;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,12 +85,12 @@ fn format_tasks_update_from_event(event: &TaskExecutionNotificationEvent) -> Str
         let mut display = String::new();
 
         if !INITIAL_SHOWN.swap(true, Ordering::SeqCst) {
-            display.push_str("🎯 Task Execution Dashboard\n");
+            display.push_str(&format!("{TARGET} Task Execution Dashboard\n"));
             display.push_str("═══════════════════════════\n\n");
         }
 
         display.push_str(&format!(
-            "📊 Progress: {} total | ⏳ {} pending | 🏃 {} running | ✅ {} completed | ❌ {} failed\n\n",
+            "{CHART} Progress: {} total | {HOURGLASS} {} pending | {PLAY} {} running | {CHECK} {} completed | {CROSS} {} failed\n\n",
             stats.total, stats.pending, stats.running, stats.completed, stats.failed
         ));
 
@@ -114,12 +118,15 @@ fn format_tasks_complete_from_event(event: &TaskExecutionNotificationEvent) -> S
         summary.push_str("═══════════════════════\n");
 
         summary.push_str(&format!("Total Tasks: {}\n", stats.total));
-        summary.push_str(&format!("✅ Completed: {}\n", stats.completed));
-        summary.push_str(&format!("❌ Failed: {}\n", stats.failed));
-        summary.push_str(&format!("📈 Success Rate: {:.1}%\n", stats.success_rate));
+        summary.push_str(&format!("{CHECK} Completed: {}\n", stats.completed));
+        summary.push_str(&format!("{CROSS} Failed: {}\n", stats.failed));
+        summary.push_str(&format!(
+            "{TRENDING_UP} Success Rate: {:.1}%\n",
+            stats.success_rate
+        ));
 
         if !failed_tasks.is_empty() {
-            summary.push_str("\n❌ Failed Tasks:\n");
+            summary.push_str(&format!("\n{CROSS} Failed Tasks:\n"));
             for task in failed_tasks {
                 summary.push_str(&format!("   • {}\n", task.name));
                 if let Some(error) = &task.error {
@@ -128,7 +135,7 @@ fn format_tasks_complete_from_event(event: &TaskExecutionNotificationEvent) -> S
             }
         }
 
-        summary.push_str("\n📝 Generating summary...\n");
+        summary.push_str(&format!("\n{PENCIL} Generating summary...\n"));
         summary
     } else {
         String::new()
@@ -139,10 +146,10 @@ fn format_task_display(task: &TaskInfo) -> String {
     let mut task_display = String::new();
 
     let status_icon = match task.status {
-        TaskStatus::Pending => "⏳",
-        TaskStatus::Running => "🏃",
-        TaskStatus::Completed => "✅",
-        TaskStatus::Failed => "❌",
+        TaskStatus::Pending => HOURGLASS,
+        TaskStatus::Running => PLAY,
+        TaskStatus::Completed => CHECK,
+        TaskStatus::Failed => CROSS,
     };
 
     task_display.push_str(&format!(
@@ -151,17 +158,20 @@ fn format_task_display(task: &TaskInfo) -> String {
     ));
 
     if !task.task_metadata.is_empty() {
-        task_display.push_str(&format!("   📋 Parameters: {}\n", task.task_metadata));
+        task_display.push_str(&format!(
+            "   {CLIPBOARD} Parameters: {}\n",
+            task.task_metadata
+        ));
     }
 
     if let Some(duration_secs) = task.duration_secs {
-        task_display.push_str(&format!("   ⏱️  {:.1}s\n", duration_secs));
+        task_display.push_str(&format!("   {TIMER} {:.1}s\n", duration_secs));
     }
 
     if matches!(task.status, TaskStatus::Running) && !task.current_output.trim().is_empty() {
         let processed_output = process_output_for_display(&task.current_output);
         if !processed_output.is_empty() {
-            task_display.push_str(&format!("   💬 {}\n", processed_output));
+            task_display.push_str(&format!("   {CHAT} {}\n", processed_output));
         }
     }
 
@@ -169,7 +179,7 @@ fn format_task_display(task: &TaskInfo) -> String {
         if let Some(result_data) = &task.result_data {
             let result_preview = format_result_data_for_display(result_data);
             if !result_preview.is_empty() {
-                task_display.push_str(&format!("   📄 {}\n", result_preview));
+                task_display.push_str(&format!("   {FILE} {}\n", result_preview));
             }
         }
     }
@@ -177,7 +187,7 @@ fn format_task_display(task: &TaskInfo) -> String {
     if matches!(task.status, TaskStatus::Failed) {
         if let Some(error) = &task.error {
             let error_preview = safe_truncate(error, 80);
-            task_display.push_str(&format!("   ⚠️  {}\n", error_preview.replace('\n', " ")));
+            task_display.push_str(&format!("   {WARN} {}\n", error_preview.replace('\n', " ")));
         }
     }
 

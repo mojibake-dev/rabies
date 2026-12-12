@@ -1330,16 +1330,16 @@ impl SessionStorage {
                 Ok(session) => match Self::import_legacy_session(pool, &session).await {
                     Ok(_) => {
                         imported_count += 1;
-                        info!("  ✓ Imported: {}", session_name);
+                        info!("  Imported: {}", session_name);
                     }
                     Err(e) => {
                         failed_count += 1;
-                        info!("  ✗ Failed to import {}: {}", session_name, e);
+                        info!("  Failed to import {}: {}", session_name, e);
                     }
                 },
                 Err(e) => {
                     failed_count += 1;
-                    info!("  ✗ Failed to load {}: {}", session_name, e);
+                    info!("  Failed to load {}: {}", session_name, e);
                 }
             }
         }
@@ -1436,7 +1436,7 @@ impl SessionStorage {
                 info!("  Applying migration v{}...", version);
                 Self::apply_migration(&mut tx, version).await?;
                 Self::update_schema_version(&mut tx, version).await?;
-                info!("  ✓ Migration v{} complete", version);
+                info!("  Migration v{} complete", version);
             }
 
             info!("All migrations complete");

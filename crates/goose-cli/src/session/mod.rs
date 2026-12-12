@@ -681,7 +681,8 @@ impl CliSession {
             println!(
                 "{}",
                 console::style(format!(
-                    "  ✉ inbox open at {} (pi-send --pid {})",
+                    "  {} inbox open at {} (pi-send --pid {})",
+                    goose::glyphs::MAIL,
                     inbox.path().display(),
                     std::process::id()
                 ))
@@ -865,7 +866,7 @@ impl CliSession {
                     None => {
                         output::render_error(
                             "No editor found. Set one with:\n  \
-                                 goose configure set goose_prompt_editor \"vim\"\n  \
+                                 export RABIES_PROMPT_EDITOR=vim\n  \
                                  or set $VISUAL or $EDITOR in your shell.",
                         );
                     }
@@ -905,7 +906,10 @@ impl CliSession {
 
         let elapsed = start_time.elapsed();
         let elapsed_str = format_elapsed_time(elapsed);
-        println!("{}", console::style(format!("  ⏱ {}", elapsed_str)).dim());
+        println!(
+            "{}",
+            console::style(format!("  {} {}", goose::glyphs::TIMER, elapsed_str)).dim()
+        );
         Ok(())
     }
 
@@ -952,17 +956,19 @@ impl CliSession {
         if enabled {
             println!(
                 "{}",
-                console::style(
-                    "✓ Full tool output enabled - tool parameters will no longer be truncated"
-                )
+                console::style(format!(
+                    "{} Full tool output enabled - tool parameters will no longer be truncated",
+                    goose::glyphs::CHECK
+                ))
                 .green()
             );
         } else {
             println!(
                 "{}",
-                console::style(
-                    "✓ Full tool output disabled - tool parameters will be truncated to fit terminal width"
-                )
+                console::style(format!(
+                    "{} Full tool output disabled - tool parameters will be truncated to fit terminal width",
+                    goose::glyphs::CHECK
+                ))
                 .dim()
             );
         }
@@ -1045,7 +1051,7 @@ impl CliSession {
             .update_goose_mode(mode, &self.session_id)
             .await?;
         config.set_goose_mode(mode)?;
-        output::goose_mode_message(&format!("Goose mode set to '{mode}'"));
+        output::goose_mode_message(&format!("rabies mode set to '{mode}'"));
         Ok(())
     }
 
@@ -1173,7 +1179,7 @@ impl CliSession {
             Err(e) => {
                 output::render_error(&format!(
                     "Cannot switch to provider '{}': {}\n\
-                         Set credentials via `goose configure` or the appropriate environment variable.\n\
+                         Set credentials via `rabies configure` or the appropriate environment variable.\n\
                          Session continues with current provider '{}'.",
                     target_provider_name, e, current_provider_name
                 ));
@@ -2463,7 +2469,7 @@ fn prompt_tool_confirmation(request: &ToolConfirmationRequest) -> Result<Permiss
     let prompt = if request.prompt.is_some() {
         "Do you allow this tool call?".to_string()
     } else {
-        "Goose would like to call the above tool, do you allow?".to_string()
+        "Lyssa would like to call the above tool, do you allow?".to_string()
     };
 
     let permission_result = if request.prompt.is_none() {
@@ -2803,13 +2809,13 @@ fn format_logging_notification(
 
                 let formatted = match notification_type {
                     Some("subagent_created") | Some("completed") | Some("terminated") => {
-                        format!("🤖 {}", msg)
+                        format!("{} {}", goose::glyphs::ROBOT, msg)
                     }
                     Some("tool_usage") | Some("tool_completed") | Some("tool_error") => {
-                        format!("🔧 {}", msg)
+                        format!("{} {}", goose::glyphs::WRENCH, msg)
                     }
                     Some("message_processing") | Some("turn_progress") => {
-                        format!("💭 {}", msg)
+                        format!("{} {}", goose::glyphs::THOUGHT, msg)
                     }
                     Some("response_generated") => {
                         let config = Config::global();
@@ -2820,12 +2826,16 @@ fn format_logging_notification(
 
                         if min_priority > 0.1 && !debug {
                             if let Some(response_content) = msg.strip_prefix("Responded: ") {
-                                format!("🤖 Responded: {}", safe_truncate(response_content, 100))
+                                format!(
+                                    "{} Responded: {}",
+                                    goose::glyphs::ROBOT,
+                                    safe_truncate(response_content, 100)
+                                )
                             } else {
-                                format!("🤖 {}", msg)
+                                format!("{} {}", goose::glyphs::ROBOT, msg)
                             }
                         } else {
-                            format!("🤖 {}", msg)
+                            format!("{} {}", goose::glyphs::ROBOT, msg)
                         }
                     }
                     _ => msg.to_string(),

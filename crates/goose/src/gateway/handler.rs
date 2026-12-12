@@ -145,7 +145,7 @@ impl GatewayHandler {
                             .send_message(
                                 &message.user,
                                 OutgoingMessage::Text {
-                                    body: "⚠️ That code is for a different gateway.".into(),
+                                    body: "That code is for a different gateway.".into(),
                                 },
                             )
                             .await?;
@@ -481,7 +481,7 @@ impl GatewayHandler {
                 .send_message(
                     &message.user,
                     OutgoingMessage::Text {
-                        body: format!("⚠️ Failed to configure provider: {e}"),
+                        body: format!("Failed to configure provider: {e}"),
                     },
                 )
                 .await?;
@@ -522,7 +522,7 @@ impl GatewayHandler {
                     .send_message(
                         &message.user,
                         OutgoingMessage::Text {
-                            body: format!("⚠️ Failed to start agent: {e}"),
+                            body: format!("Failed to start agent: {e}"),
                         },
                     )
                     .await?;
@@ -647,7 +647,7 @@ impl GatewayHandler {
                                         let args_display = serde_json::to_string_pretty(arguments)
                                             .unwrap_or_default();
                                         let mut approval_text = format!(
-                                            "🔐 Approval required\n\nTool: {tool_name}\nArguments:\n{args_display}"
+                                            "Approval required\n\nTool: {tool_name}\nArguments:\n{args_display}"
                                         );
                                         if let Some(p) = prompt {
                                             approval_text.push_str(&format!("\n\n{p}"));
@@ -758,7 +758,7 @@ impl GatewayHandler {
                         .send_message(
                             &message.user,
                             OutgoingMessage::Text {
-                                body: format!("⚠️ Agent error: {e}"),
+                                body: format!("Agent error: {e}"),
                             },
                         )
                         .await?;
