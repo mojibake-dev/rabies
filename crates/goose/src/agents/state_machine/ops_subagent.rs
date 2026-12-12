@@ -90,7 +90,7 @@ fn delegated_subagent_ids(content: &[MessageContent]) -> impl Iterator<Item = &s
     })
 }
 
-pub(super) fn readable_output(output: &str) -> String {
+pub(crate) fn readable_output(output: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(output) {
         Ok(serde_json::Value::Object(fields)) if fields.len() == 1 => fields
             .get("summary")

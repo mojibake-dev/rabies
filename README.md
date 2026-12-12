@@ -21,6 +21,9 @@ extensions, recipes and the rest. This file covers only what lysogen changes.
   - Writes are limited to the working directory, the temp directories, tool caches
     and any paths you add. Dotfiles, keys and launch agents can't be written.
   - In plan mode there is no writing and no network.
+  - It may write the repository's git metadata, so commits work, but not the files
+    git runs code from or follows elsewhere: config, hooks, the `.git` entry and the
+    worktree pointers. Changes there never show in `git diff`.
   - In every mode the shell can neither read nor connect to other agents' sessions
     or inbox sockets. It also can't reach `authd` (admin password prompts), Launch
     Services or Apple Events.
@@ -48,6 +51,15 @@ extensions, recipes and the rest. This file covers only what lysogen changes.
   the stage before it. No model turn decides what runs next, and the parent hears
   back once, after the last stage. Subagents may delegate one level further down.
   The `/ultra` and `/deep-research` skills are built on it.
+- **Worktree isolation.** `isolation: "worktree"` on `delegate`, or on an
+  `orchestrate` stage, gives each subagent its own git worktree. The worktree lives at
+  `.lysogen/worktrees/<id>`, on a new branch `lysogen/<id>` made from `HEAD`, so
+  parallel subagents can edit the same files.
+  - When a subagent finishes, its leftover changes are committed to its branch and
+    the worktree is removed, along with any build output inside it.
+  - The result names the branch to merge. A branch with no changes is deleted.
+  - Resuming the subagent checks the branch out again.
+  - `orchestrate` reports list every branch the plan left.
 - **Web tools.** `web_search` queries a SearXNG instance. `web_fetch` returns a page
   as markdown.
 - **Peer messaging.**
@@ -121,6 +133,16 @@ more than 20,000 files.
   [arXiv:2404.13076](https://arxiv.org/abs/2404.13076)). Setting
   `GOOSE_GOAL_MODEL` to a different model avoids that bias. LLM judging in general
   is covered by Zheng et al., [arXiv:2306.05685](https://arxiv.org/abs/2306.05685).
+- **Worktrees** follow Claude Code's layout
+  ([worktrees](https://code.claude.com/docs/en/worktrees)), but end differently.
+  Claude Code keeps a worktree that holds work. lysogen commits that work to the
+  branch and removes the worktree, so the branch is the one handoff, and build
+  output doesn't pile up on disk. Each worktree is a plain
+  [`git worktree`](https://git-scm.com/docs/git-worktree).
+- **Git metadata in the sandbox.** Codex keeps all of `.git` read-only
+  ([source](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/permissions.rs)),
+  which rules out commits. lysogen guards only what git executes or follows: config,
+  hooks, the `.git` entry, and `commondir` and `gitdir`.
 - **Checkpoints** use a shadow git repository, as
   [Gemini CLI](https://www.geminicli.com/docs/cli/checkpointing) and Cline do. Each
   session has its own index and ref in one repository per project, and a restore
@@ -134,10 +156,10 @@ more than 20,000 files.
 
 ## Not done yet
 
-- Git worktree isolation for subagents.
 - Workflow scripts with loops and resume; background agents and shells; `/loop`.
 - LSP and notebook tools.
-- A Linux sandbox, a network allowlist and a deny-by-default profile.
+- A Linux sandbox, a network allowlist and a deny-by-default profile. Submodules'
+  `.git` files in the work tree aren't guarded yet.
 - `/goal`:
   - the model can't propose goals itself;
   - there are no retries after errors;

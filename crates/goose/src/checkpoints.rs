@@ -15,9 +15,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use tokio::process::Command;
 
+use crate::git;
+
 /// Excluded on top of the project's own ignore files: dependency and build directories
-/// that would make every snapshot huge in a project without a `.gitignore`.
-const DEFAULT_EXCLUDES: &str = "node_modules/\ntarget/\n.venv/\nvenv/\n__pycache__/\n.DS_Store\n";
+/// that would make every snapshot huge in a project without a `.gitignore`, and the
+/// subagent worktrees under `.lysogen/`, whose work lives on their own branches.
+const DEFAULT_EXCLUDES: &str =
+    "node_modules/\ntarget/\n.venv/\nvenv/\n__pycache__/\n.DS_Store\n/.lysogen/\n";
 /// A first snapshot that would hold more files than this is refused.
 pub const MAX_FILES: usize = 20_000;
 
@@ -56,16 +60,7 @@ impl ShadowRepo {
         }
         let key = blake3::hash(work_tree.as_os_str().as_encoded_bytes()).to_hex();
         let git_dir = store.join(key.as_str().chars().take(16).collect::<String>());
-        let session: String = session_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let session = git::safe_name(session_id);
         Ok(Self {
             index: git_dir.join(format!("index-{session}")),
             reference: format!("refs/sessions/{session}"),
@@ -75,73 +70,39 @@ impl ShadowRepo {
     }
 
     fn git(&self) -> Command {
-        let mut command = Command::new("git");
+        let mut command = git::command();
         command
             .arg("--git-dir")
             .arg(&self.git_dir)
             .arg("--work-tree")
             .arg(&self.work_tree)
-            // Nothing from the user's git setup may run here or change what is stored.
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.autocrlf=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "gc.auto=0",
-            ])
+            // Nothing in the project's files may change what is stored.
+            .args(["-c", "core.autocrlf=false", "-c", "gc.auto=0"])
             .env("GIT_INDEX_FILE", &self.index)
             .env("GIT_AUTHOR_NAME", "lysogen")
             .env("GIT_AUTHOR_EMAIL", "lysogen@localhost")
             .env("GIT_COMMITTER_NAME", "lysogen")
             .env("GIT_COMMITTER_EMAIL", "lysogen@localhost")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_OBJECT_DIRECTORY")
-            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-            .current_dir(&self.work_tree)
-            .kill_on_drop(true);
+            .current_dir(&self.work_tree);
         command
     }
 
     async fn run(&self, args: &[&str]) -> Result<String> {
-        let output = self
-            .git()
-            .args(args)
-            .output()
-            .await
-            .context("could not run git")?;
-        if !output.status.success() {
-            bail!(
-                "git {} failed: {}",
-                args.first().unwrap_or(&""),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        git::output(self.git(), args).await
     }
 
     async fn ensure_init(&self) -> Result<()> {
-        if self.git_dir.join("HEAD").exists() {
-            return Ok(());
+        let exclude = self.git_dir.join("info").join("exclude");
+        if !self.git_dir.join("HEAD").exists() {
+            std::fs::create_dir_all(&self.git_dir)?;
+            let dir = self.git_dir.to_string_lossy().into_owned();
+            git::output(git::command(), &["init", "-q", "--bare", &dir]).await?;
         }
-        std::fs::create_dir_all(&self.git_dir)?;
-        let output = Command::new("git")
-            .args(["init", "-q", "--bare"])
-            .arg(&self.git_dir)
-            .output()
-            .await
-            .context("could not run git")?;
-        if !output.status.success() {
-            bail!(
-                "git init failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+        // Rewritten when the defaults change, so older stores pick up new excludes.
+        if std::fs::read_to_string(&exclude).ok().as_deref() != Some(DEFAULT_EXCLUDES) {
+            std::fs::create_dir_all(self.git_dir.join("info"))?;
+            std::fs::write(&exclude, DEFAULT_EXCLUDES)?;
         }
-        std::fs::create_dir_all(self.git_dir.join("info"))?;
-        std::fs::write(self.git_dir.join("info").join("exclude"), DEFAULT_EXCLUDES)?;
         Ok(())
     }
 

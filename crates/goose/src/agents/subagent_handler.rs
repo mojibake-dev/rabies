@@ -1,11 +1,12 @@
 use crate::{
     agents::{
-        state_machine::messages_since_kickoff, AgentEvent, SessionConfig, StateMachineServices,
+        state_machine::{messages_since_kickoff, readable_output},
+        AgentEvent, SessionConfig, StateMachineServices,
     },
     conversation::message::{ActionRequiredData, Message, MessageContent},
     prompt_template::render_template,
     session::extension_data::{EnabledExtensionsState, ExtensionState},
-    session::{Session, SessionManager, SessionType},
+    session::{Session, SessionManager, SessionType, WorktreeState},
 };
 use anyhow::{anyhow, Result};
 use futures::stream::BoxStream;
@@ -115,6 +116,14 @@ impl ForegroundSubagentRunner {
             .parent_session_id
             .as_deref()
             .ok_or_else(|| anyhow!("Subagent {} has no parent", subagent.id))?;
+        if let Some(worktree) = WorktreeState::of(subagent) {
+            worktree
+                .ensure()
+                .await
+                .map_err(|e| anyhow!("its worktree could not be set up: {e}"))?;
+            // A directory git does not track is not in a fresh checkout.
+            std::fs::create_dir_all(&subagent.working_dir)?;
+        }
         let session_config = prepare_subagent(&self.services, subagent).await?;
         let mut events = self
             .services
@@ -144,12 +153,24 @@ impl ForegroundSubagentRunner {
         let ending = SubagentEnding {
             services: Arc::clone(&self.services),
             subagent_id: subagent.id.clone(),
+            worktree: WorktreeState::of(&subagent),
             ended: false,
         };
         let run_result = self.run_to_end(&subagent, cancel.clone(), &to_parent).await;
-        ending.end().await;
-        let stopped = cancel.is_cancelled();
-        let subagent = match self.session_manager().get_session(&subagent.id, true).await {
+        let note = ending.end().await;
+        let outcome = self
+            .outcome(&subagent.id, cancel.is_cancelled(), run_result)
+            .await;
+        with_note(outcome, note)
+    }
+
+    async fn outcome(
+        &self,
+        subagent_id: &str,
+        stopped: bool,
+        run_result: Result<()>,
+    ) -> SubagentOutcome {
+        let subagent = match self.session_manager().get_session(subagent_id, true).await {
             Ok(subagent) => subagent,
             Err(error) => return SubagentOutcome::Failed(error.to_string()),
         };
@@ -186,18 +207,35 @@ fn spawn_run(
     })
 }
 
+/// Where a subagent's work went, after the outcome it reports (lysogen worktrees).
+fn with_note(outcome: SubagentOutcome, note: Option<String>) -> SubagentOutcome {
+    let Some(note) = note else {
+        return outcome;
+    };
+    match outcome {
+        SubagentOutcome::Completed(output) => {
+            SubagentOutcome::Completed(format!("{}\n\n{note}", readable_output(&output)))
+        }
+        SubagentOutcome::Failed(reason) => SubagentOutcome::Failed(format!("{reason}\n\n{note}")),
+        SubagentOutcome::Cancelled => SubagentOutcome::Cancelled,
+    }
+}
+
 /// Aborting the parent's turn drops a running subagent's task, so the session is also ended
 /// from `Drop`.
 struct SubagentEnding {
     services: Arc<StateMachineServices>,
     subagent_id: String,
+    worktree: Option<WorktreeState>,
     ended: bool,
 }
 
 impl SubagentEnding {
-    async fn end(mut self) {
-        end_subagent(&self.services, &self.subagent_id).await;
+    /// Ends the session and settles its worktree; returns where its work is.
+    async fn end(mut self) -> Option<String> {
+        let note = end_subagent(&self.services, &self.subagent_id, self.worktree.as_ref()).await;
         self.ended = true;
+        note
     }
 }
 
@@ -211,15 +249,26 @@ impl Drop for SubagentEnding {
         };
         let services = Arc::clone(&self.services);
         let subagent_id = std::mem::take(&mut self.subagent_id);
-        runtime.spawn(async move { end_subagent(&services, &subagent_id).await });
+        let worktree = self.worktree.take();
+        runtime.spawn(async move {
+            end_subagent(&services, &subagent_id, worktree.as_ref()).await;
+        });
     }
 }
 
-async fn end_subagent(services: &StateMachineServices, subagent_id: &str) {
+async fn end_subagent(
+    services: &StateMachineServices,
+    subagent_id: &str,
+    worktree: Option<&WorktreeState>,
+) -> Option<String> {
     services.release_session(subagent_id).await;
     services
         .emit_hook(crate::hooks::HookEvent::SessionEnd, subagent_id)
         .await;
+    match worktree {
+        Some(worktree) => Some(worktree.settle().await),
+        None => None,
+    }
 }
 
 fn forwarded(

@@ -21,7 +21,7 @@ directories, read the README or entry points. Do not start doing the task yourse
   audits, claims about the code:
   `find (tasks) -> verify (each: "try to disprove this; say CONFIRMED or REFUTED and why") -> report (tasks: ["keep only what was confirmed"])`
 - **Change, then review.** Edits across many files:
-  `change (tasks: one per file group) -> review (each: "review this change for bugs") -> report`
+  `change (tasks: one per file group, isolation: "worktree") -> review (each: "review this branch for bugs") -> report`
 
 Three stages is usually enough. Prefer fewer, sharper tasks over many vague ones.
 
@@ -31,8 +31,11 @@ A subagent knows only its task, the shared `context`, and the outputs handed to 
 It has not seen this conversation. Every task must name its files or area, the
 question, and what to return. Put facts every subagent needs in `context` once.
 
-Subagents cannot coordinate. When tasks write files, give each task its own files
-and say so in the task; no two tasks may touch the same file.
+Subagents cannot coordinate. When tasks write files, give the stage
+`isolation: "worktree"`: each subagent then works on its own branch, and the report
+lists the branches. Without it, give each task its own files and say so in the task;
+no two tasks may touch the same file. Worktrees start from the last commit, so commit
+first if the subagents need uncommitted changes.
 
 ## 4. Mind the budget
 
@@ -44,6 +47,8 @@ Subagents may delegate one level further themselves; do not plan on it.
 ## 5. Report
 
 When the pipeline's report arrives, check it against anything you can cheaply
-confirm, then answer the user. Lead with the result. Say plainly which subagents
+confirm, then answer the user. If it lists branches, merge the ones that hold up
+(`git merge lysogen/<id>`), resolve conflicts, and run the tests; tell the user which
+you merged and which you left. Lead with the result. Say plainly which subagents
 failed or were skipped and what that leaves unknown. Do not pad the answer with
 the pipeline's mechanics.

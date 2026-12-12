@@ -174,6 +174,29 @@ impl CheckpointState {
     }
 }
 
+/// lysogen: the git worktree a subagent runs in (see [`crate::worktrees`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorktreeState {
+    /// The top of the checkout the worktree was made from.
+    pub repo: std::path::PathBuf,
+    /// The worktree, which exists only while the subagent runs.
+    pub path: std::path::PathBuf,
+    pub branch: String,
+    /// The commit the branch was made from.
+    pub base: String,
+}
+
+impl ExtensionState for WorktreeState {
+    const EXTENSION_NAME: &'static str = "worktree";
+    const VERSION: &'static str = "v0";
+}
+
+impl WorktreeState {
+    pub fn of(session: &Session) -> Option<Self> {
+        Self::from_extension_data(&session.extension_data)
+    }
+}
+
 /// Plan mode (lysogen): the mode a session was in before it entered plan mode, so
 /// approving a plan returns there instead of guessing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

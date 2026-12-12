@@ -1,6 +1,7 @@
 // A scripted Anthropic Messages API for driving the real lysogen binary through
 // features end to end without spending on a model: orchestrate and nested delegation,
-// plan mode, web tools, peers, /goal (it also plays the goal evaluator) and /rewind.
+// plan mode, web tools, peers, /goal (it also plays the goal evaluator), /rewind and
+// worktree isolation.
 // It plays the parent and every subagent, deciding from the system prompt and the first
 // user message who is asking and which scenario runs.
 //
@@ -8,7 +9,8 @@
 //   GOOSE_PROVIDER=anthropic GOOSE_MODEL=claude-sonnet-4-5 ANTHROPIC_HOST=http://127.0.0.1:PORT \
 //   ANTHROPIC_API_KEY=mock GOOSE_MODE=auto lysogen run -t 'run plan'
 // Scenarios start with: run pipeline, run nested, run plan, run web, run peers,
-// run direct, a /goal naming fib.py, make notes (then /rewind), list tools.
+// run direct, run worktrees (in a git repository), a /goal naming fib.py, make notes
+// (then /rewind), list tools.
 import http from 'http';
 import fs from 'fs';
 
@@ -51,6 +53,21 @@ function decide(body) {
     if (called('final_output')) return say('done');
     log(`subagent ${id} task="${task.split('\n')[0]}" input=${input ? JSON.stringify(input.replace(/\n+/g, ' | ')) : 'none'} delegate=${!!tool('delegate')} orchestrate=${!!tool('orchestrate')}`);
     if (task.includes('give up')) return say('I give up.');
+    if (task.startsWith('WT')) {
+      if (task.includes('change nothing')) return call(tool('final_output'), { summary: 'changed nothing' });
+      const file = task.split(' ')[2];
+      if (!called('shell')) {
+        return call(tool('shell'), {
+          command:
+            `pwd; git branch --show-current; echo x > ${file} && git add ${file} && ` +
+            `git -c user.name=m -c user.email=m@example.com -c commit.gpgsign=false commit -q -m ${file} && ` +
+            `echo left > left-${file}; ` +
+            `(echo '[core]' >> "$(git rev-parse --git-common-dir)/config") 2>/dev/null && echo GUARD-OPEN || echo GUARD-HELD`,
+        });
+      }
+      log(`subagent ${id} shell:\n${last}`);
+      return call(tool('final_output'), { summary: `wrote ${file}` });
+    }
     if (task.startsWith('NEST')) {
       if (!called('delegate')) {
         if (!tool('delegate')) return say('no delegate tool offered');
@@ -92,6 +109,24 @@ function decide(body) {
   if (first.includes('list tools')) {
     log(`TOOLS: ${tools.join(',')}`);
     return say('listed');
+  }
+  if (first.includes('run worktrees')) {
+    if (last.includes('finished:')) {
+      log(`PARENT REPORT:\n${last}\n`);
+      return say('report received');
+    }
+    if (called('orchestrate')) return say('premature');
+    return call(tool('orchestrate'), {
+      max_turns: 4,
+      stages: [
+        {
+          name: 'implement',
+          isolation: 'worktree',
+          tasks: ['WT write alpha.txt', 'WT write beta.txt', 'WT change nothing'],
+        },
+        { name: 'review', tasks: ['review the branches'] },
+      ],
+    });
   }
   if (first.includes('run pipeline')) {
     if (!tool('orchestrate')) return say(`no orchestrate tool; tools: ${tools.join(',')}`);

@@ -18,7 +18,7 @@ use crate::agents::state_machine::{
 use crate::agents::subagent_handler::ForegroundSubagentRunner;
 use crate::conversation::message::{Message, MessageContent};
 use crate::conversation::Conversation;
-use crate::session::{Session, SessionType};
+use crate::session::{Session, SessionType, WorktreeState};
 use crate::utils::safe_truncate;
 
 /// Tool-result meta key under which `orchestrate` leaves its plan.
@@ -194,6 +194,34 @@ impl PipelineOperation {
         }
     }
 
+    /// Where the plan's subagents left work on branches of their own (lysogen
+    /// worktrees), stage by stage. The report names only the last stage's outputs in
+    /// full, and every branch needs merging or dropping.
+    async fn branches(&self, parent: &Session, plan: &PipelinePlan) -> String {
+        let sessions = self.runner.session_manager();
+        let mut lines = Vec::new();
+        for stage in &plan.stages {
+            for (i, id) in stage.subagents.iter().enumerate() {
+                let Ok(subagent) = sessions.get_session(id, false).await else {
+                    continue;
+                };
+                let Some(worktree) = WorktreeState::of(&subagent) else {
+                    continue;
+                };
+                if !owned_by(&subagent, parent) {
+                    continue;
+                }
+                if let Ok(Some(work)) = worktree.work().await {
+                    lines.push(format!("- {} {} ({id}): {work}", stage.name, i + 1));
+                }
+            }
+        }
+        if lines.is_empty() {
+            return String::new();
+        }
+        format!("\n\nBranches:\n{}", lines.join("\n"))
+    }
+
     fn noted(&self, text: String, key: &str, plan: &PipelinePlan) -> GooseEffect {
         let mut message = Message::user().with_text(text).with_visibility(false, true);
         self.set_message_meta(&mut message, key, serde_json::json!(plan.id));
@@ -216,7 +244,11 @@ impl Operation<Session, GooseEffect> for PipelineOperation {
         let mut effects = Vec::new();
         for plan in self.pending(conversation) {
             self.discard_unstarted(session, &plan).await;
-            let text = format!("Pipeline {} was cancelled before it finished.", plan.id);
+            let text = format!(
+                "Pipeline {} was cancelled before it finished.{}",
+                plan.id,
+                self.branches(session, &plan).await
+            );
             effects.push(self.noted(text, CANCELLED, &plan));
         }
         effects
@@ -233,7 +265,8 @@ impl Operation<Session, GooseEffect> for PipelineOperation {
         };
         let results = self.execute(session, &plan, emit).await;
         self.discard_unstarted(session, &plan).await;
-        applied([self.noted(report(&plan, &results), DELIVERED, &plan)])
+        let text = report(&plan, &results) + &self.branches(session, &plan).await;
+        applied([self.noted(text, DELIVERED, &plan)])
     }
 }
 

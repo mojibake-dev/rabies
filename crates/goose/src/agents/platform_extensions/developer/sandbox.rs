@@ -14,6 +14,15 @@
 //! Services) or script other apps (Apple Events). A `/goal` run on GLM-5.3 that met a
 //! root-owned path tried all of these before it was stopped.
 //!
+//! Under `Workspace`, the shell may also write its repository's git metadata, so `git
+//! commit` works, including in a linked worktree whose git directory lives elsewhere.
+//! The files git runs code from or follows to other git files stay unwritable: config,
+//! hooks, the `.git` entry itself, and the `commondir` and `gitdir` pointers. Changes
+//! there never show in `git diff`, and the user's own git would act on them outside the
+//! sandbox. Codex goes further and keeps all of `.git` read-only
+//! (<https://github.com/openai/codex/blob/main/codex-rs/protocol/src/permissions.rs>),
+//! which rules out commits.
+//!
 //! Paths reach the profile as `-D` parameters and are only named in it, never
 //! spliced into profile text, so no path ever needs escaping.
 
@@ -98,6 +107,15 @@ fn writable(working_dir: Option<&Path>) -> Vec<PathBuf> {
     {
         paths.push(dir);
     }
+    // Not for a repository at home or root, such as a dotfiles repository, which any
+    // directory under it would otherwise open up.
+    let home = dirs::home_dir().and_then(|home| home.canonicalize().ok());
+    if let Some(git) = paths.first().and_then(|dir| git_metadata(dir)) {
+        if git.top != Path::new("/") && Some(&git.top) != home.as_ref() {
+            paths.push(git.git_dir);
+            paths.push(git.common);
+        }
+    }
     if let Some(home) = dirs::home_dir() {
         paths.extend(CACHES.iter().map(|cache| home.join(cache)));
     }
@@ -161,9 +179,114 @@ fn private(working_dir: Option<&Path>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The Seatbelt profile for `policy`, naming `writable` paths `W0`, `W1`, ... and
-/// `private` paths `P0`, `P1`, ...
-fn profile(policy: SandboxPolicy, writable: usize, private: usize) -> Option<String> {
+/// The git metadata a shell in `dir` reaches, found the way git finds it
+/// (gitrepository-layout(5)): the `.git` entry of the checkout `dir` is in, the git
+/// directory it is or names, and the common directory a linked worktree shares with the
+/// main checkout (`commondir`).
+struct GitMetadata {
+    top: PathBuf,
+    entry: PathBuf,
+    git_dir: PathBuf,
+    common: PathBuf,
+}
+
+fn git_metadata(dir: &Path) -> Option<GitMetadata> {
+    let dir = dir.canonicalize().ok()?;
+    for top in dir.ancestors() {
+        let entry = top.join(".git");
+        let Ok(meta) = std::fs::metadata(&entry) else {
+            continue;
+        };
+        let git_dir = if meta.is_dir() {
+            entry.clone()
+        } else {
+            let text = std::fs::read_to_string(&entry).ok()?;
+            top.join(text.trim().strip_prefix("gitdir:")?.trim())
+        };
+        let git_dir = git_dir.canonicalize().ok()?;
+        let common = match std::fs::read_to_string(git_dir.join("commondir")) {
+            Ok(text) => git_dir.join(text.trim()).canonicalize().ok()?,
+            Err(_) => git_dir.clone(),
+        };
+        return Some(GitMetadata {
+            top: top.to_path_buf(),
+            entry,
+            git_dir,
+            common,
+        });
+    }
+    None
+}
+
+/// The git files a `Workspace` shell may not write although they sit in a writable
+/// place (see the module docs): whole trees, then single entries. A submodule's git
+/// directory under `modules/` gets the same treatment as the repository's own.
+fn guarded(working_dir: Option<&Path>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let Some(git) = working_dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .and_then(|dir| git_metadata(&dir))
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut git_dirs = vec![git.common.clone()];
+    let mut pending = vec![git.common.join("modules")];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten().filter(|e| e.path().is_dir()) {
+            let path = entry.path();
+            if path.join("config").exists() {
+                pending.push(path.join("modules"));
+                git_dirs.push(path);
+            } else if git_dirs.len() < 256 {
+                // A submodule named `a/b` lives in `modules/a/b`.
+                pending.push(path);
+            }
+        }
+    }
+    let mut pointers = vec![git.git_dir.clone()];
+    if let Ok(entries) = std::fs::read_dir(git.common.join("worktrees")) {
+        pointers.extend(entries.flatten().map(|entry| entry.path()));
+    }
+
+    let mut trees = Vec::new();
+    for dir in &git_dirs {
+        trees.push(dir.join("config"));
+        trees.push(dir.join("hooks"));
+    }
+    let mut entries = vec![git.entry, git.common.clone()];
+    for dir in &pointers {
+        trees.push(dir.join("config"));
+        trees.push(dir.join("config.worktree"));
+        entries.push(dir.join("commondir"));
+        entries.push(dir.join("gitdir"));
+    }
+    entries.push(git.common.join("commondir"));
+    trees.sort();
+    trees.dedup();
+    entries.sort();
+    entries.dedup();
+    (trees, entries)
+}
+
+/// Everything a profile names, each list passed as numbered parameters.
+#[derive(Default)]
+struct Places {
+    /// `W0`, `W1`, ...
+    writable: Vec<PathBuf>,
+    /// `P0`, ...: neither read nor dialed.
+    private: Vec<PathBuf>,
+    /// `G0`, ...: not written, nor anything beneath them.
+    guarded: Vec<PathBuf>,
+    /// `E0`, ...: the entry itself not written (created, renamed, removed).
+    guarded_entries: Vec<PathBuf>,
+}
+
+/// The Seatbelt profile for `policy` over `places`.
+fn profile(policy: SandboxPolicy, places: &Places) -> Option<String> {
+    let (writable, private) = (places.writable.len(), places.private.len());
     // Every policy may write the per-user temp and cache directories ($TMPDIR lives
     // under /private/var/folders) and devices. /private/tmp is shared and is where a
     // project could live, so only `Workspace` gets it.
@@ -184,17 +307,28 @@ fn profile(policy: SandboxPolicy, writable: usize, private: usize) -> Option<Str
                 text.push_str(&format!("  (subpath (param \"W{i}\"))\n"));
             }
             text.push_str(")\n");
+            // After the allows, so it wins over them. Never an empty deny either.
+            if !places.guarded.is_empty() || !places.guarded_entries.is_empty() {
+                text.push_str("(deny file-write*\n");
+                for i in 0..places.guarded.len() {
+                    text.push_str(&format!("  (subpath (param \"G{i}\"))\n"));
+                }
+                for i in 0..places.guarded_entries.len() {
+                    text.push_str(&format!("  (literal (param \"E{i}\"))\n"));
+                }
+                text.push_str(")\n");
+            }
         }
         SandboxPolicy::ReadOnly => text.push_str("(deny network*)\n"),
     }
     if private > 0 {
-        let places: String = (0..private)
+        let hidden: String = (0..private)
             .map(|i| format!("  (subpath (param \"P{i}\"))\n"))
             .collect();
         let sockets: String = (0..private)
             .map(|i| format!("  (remote unix-socket (subpath (param \"P{i}\")))\n"))
             .collect();
-        text.push_str(&format!("(deny file-read*\n{places})\n"));
+        text.push_str(&format!("(deny file-read*\n{hidden})\n"));
         text.push_str(&format!("(deny network-outbound\n{sockets})\n"));
     }
     text.push_str(ESCAPES);
@@ -208,26 +342,29 @@ pub fn sandboxed(
     shell: &str,
     working_dir: Option<&Path>,
 ) -> Option<tokio::process::Command> {
-    let paths = match policy {
-        SandboxPolicy::Workspace => writable(working_dir),
-        _ => Vec::new(),
+    let mut places = Places {
+        private: private(working_dir),
+        ..Places::default()
     };
-    command(policy, shell, &paths, &private(working_dir))
+    if policy == SandboxPolicy::Workspace {
+        places.writable = writable(working_dir);
+        (places.guarded, places.guarded_entries) = guarded(working_dir);
+    }
+    command(policy, shell, &places)
 }
 
-fn command(
-    policy: SandboxPolicy,
-    shell: &str,
-    writable: &[PathBuf],
-    private: &[PathBuf],
-) -> Option<tokio::process::Command> {
-    let profile = profile(policy, writable.len(), private.len())?;
+fn command(policy: SandboxPolicy, shell: &str, places: &Places) -> Option<tokio::process::Command> {
+    let profile = profile(policy, places)?;
     let mut command = tokio::process::Command::new(SANDBOX_EXEC);
-    for (i, path) in writable.iter().enumerate() {
-        command.arg("-D").arg(format!("W{i}={}", path.display()));
-    }
-    for (i, path) in private.iter().enumerate() {
-        command.arg("-D").arg(format!("P{i}={}", path.display()));
+    for (prefix, paths) in [
+        ("W", &places.writable),
+        ("P", &places.private),
+        ("G", &places.guarded),
+        ("E", &places.guarded_entries),
+    ] {
+        for (i, path) in paths.iter().enumerate() {
+            command.arg("-D").arg(format!("{prefix}{i}={}", path.display()));
+        }
     }
     command.arg("-p").arg(profile).arg(shell);
     Some(command)
@@ -237,27 +374,39 @@ fn command(
 mod tests {
     use super::*;
 
+    fn counted(writable: usize, private: usize, guarded: usize) -> Places {
+        let some = |n: usize| vec![PathBuf::from("/x"); n];
+        Places {
+            writable: some(writable),
+            private: some(private),
+            guarded: some(guarded),
+            guarded_entries: some(guarded),
+        }
+    }
+
     #[test]
-    fn no_profile_ever_allows_every_write() {
+    fn no_profile_ever_allows_or_denies_every_write() {
         for policy in [SandboxPolicy::Workspace, SandboxPolicy::ReadOnly] {
-            for writable in [0, 2] {
-                let text = profile(policy, writable, 1).unwrap();
+            for n in [0, 2] {
+                let text = profile(policy, &counted(n, 1, n)).unwrap();
                 assert!(!text.contains("(allow file-write*)"), "{text}");
                 assert!(!text.contains("(deny file-read*)"), "{text}");
+                assert_eq!(text.matches("(deny file-write*)").count(), 1, "{text}");
                 assert!(text.contains("com.apple.authd"), "{text}");
                 assert!(text.contains("(remote unix-socket (subpath (param \"P0\")))"));
             }
         }
-        assert!(profile(SandboxPolicy::Off, 3, 3).is_none());
-        let read_only = profile(SandboxPolicy::ReadOnly, 0, 0).unwrap();
+        assert!(profile(SandboxPolicy::Off, &counted(3, 3, 3)).is_none());
+        let read_only = profile(SandboxPolicy::ReadOnly, &counted(0, 0, 0)).unwrap();
         assert!(read_only.contains("(deny network*)"));
         assert!(
             !read_only.contains("/private/tmp"),
             "a project may live in /tmp"
         );
-        assert!(profile(SandboxPolicy::Workspace, 0, 0)
-            .unwrap()
-            .contains("/private/tmp"));
+        let workspace = profile(SandboxPolicy::Workspace, &counted(0, 0, 1)).unwrap();
+        assert!(workspace.contains("/private/tmp"));
+        let guard = workspace.find("(literal (param \"E0\"))").unwrap();
+        assert!(guard > workspace.rfind("(allow file-write*").unwrap(), "{workspace}");
     }
 
     #[test]
@@ -356,13 +505,13 @@ mod tests {
                 let work = work.path().to_path_buf();
                 let private = private.clone();
                 async move {
-                    let mut command = command(
-                        SandboxPolicy::Workspace,
-                        "/bin/sh",
-                        std::slice::from_ref(&work),
-                        &private,
-                    )
-                    .unwrap();
+                    let places = Places {
+                        writable: vec![work.clone()],
+                        private,
+                        ..Places::default()
+                    };
+                    let mut command =
+                        command(SandboxPolicy::Workspace, "/bin/sh", &places).unwrap();
                     command
                         .args(["-c", &script])
                         .current_dir(&work)
@@ -390,6 +539,65 @@ mod tests {
             assert!(!dial_private, "another agent's inbox must stay closed");
             assert!(dial_other, "other sockets still work");
             assert!(!admin, "the authorization service must be out of reach");
+        }
+
+        /// The shell commits in the main checkout and in a linked worktree whose git
+        /// directory lies outside it, but cannot touch what git runs code from or
+        /// follows to other git files.
+        #[tokio::test]
+        async fn git_metadata_is_writable_except_what_git_acts_on() {
+            if !available() {
+                return;
+            }
+            let Some(repo) = outside("git") else {
+                return;
+            };
+            let id = "export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com \
+                      GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com; \
+                      git() { command git -c commit.gpgsign=false \"$@\"; };";
+            let setup = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    "{id} git init -q && echo a > a.txt && git add a.txt && \
+                     git commit -q -m one && \
+                     git worktree add -q -b wt .lysogen/worktrees/w"
+                ))
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success();
+            let worktree = repo.join(".lysogen/worktrees/w");
+            let main_commits = runs(
+                SandboxPolicy::Workspace,
+                &repo,
+                &format!("{id} echo b > b.txt && git add b.txt && git commit -q -m two"),
+            )
+            .await;
+            let worktree_commits = runs(
+                SandboxPolicy::Workspace,
+                &worktree,
+                &format!("{id} echo c > c.txt && git add c.txt && git commit -q -m three"),
+            )
+            .await;
+            let mut tampered = Vec::new();
+            for (dir, script) in [
+                (&repo, "echo '[core]' >> .git/config"),
+                (&repo, "touch .git/hooks/post-checkout"),
+                (&repo, "mv .git .git-moved"),
+                (&repo, "echo elsewhere > .git/commondir"),
+                (&worktree, "echo 'gitdir: /private/tmp' > .git"),
+                (&worktree, "echo '[core]' >> ../../../.git/config"),
+                (&worktree, "echo elsewhere > ../../../.git/worktrees/w/commondir"),
+            ] {
+                if runs(SandboxPolicy::Workspace, dir, script).await {
+                    tampered.push(script);
+                }
+            }
+            std::fs::remove_dir_all(&repo).unwrap();
+            assert!(setup);
+            assert!(main_commits, "a commit in the main checkout must work");
+            assert!(worktree_commits, "a commit in a linked worktree must work");
+            assert!(tampered.is_empty(), "these got through: {tampered:?}");
         }
 
         #[tokio::test]

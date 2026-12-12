@@ -15,6 +15,7 @@ use crate::session::extension_data::{EnabledExtensionsState, ExtensionData, Exte
 use crate::session::{Session, SessionType};
 use crate::sources::parse_frontmatter;
 use crate::utils::safe_truncate;
+use crate::worktrees::Checkout;
 use anyhow::Result;
 use async_trait::async_trait;
 use goose_acp_types::custom_requests::{SourceEntry, SourceType};
@@ -65,6 +66,8 @@ pub struct DelegateParams {
     pub context: Option<String>,
     pub working_dir: Option<String>,
     pub resume: Option<String>,
+    /// lysogen: `worktree` runs the subagent in its own git worktree.
+    pub isolation: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +85,8 @@ pub struct StageParams {
     pub name: String,
     pub tasks: Option<Vec<String>>,
     pub each: Option<String>,
+    /// lysogen: `worktree` gives each subagent of the stage its own git worktree.
+    pub isolation: Option<String>,
 }
 
 const DEFAULT_RESUME_INSTRUCTIONS: &str = "Continue the task from where you left off.";
@@ -422,6 +427,22 @@ impl Drop for PlanSetup {
     }
 }
 
+const ISOLATION_DESCRIPTION: &str = "`worktree` runs each subagent in its own git worktree on a \
+     new branch made from HEAD, so parallel subagents can edit the same files. Uncommitted \
+     changes in your checkout are not in it. When the subagent finishes, its work is committed \
+     to the branch and the result names the branch to merge. Ignored in plan mode.";
+
+/// Whether `params` ask for a worktree (lysogen).
+fn isolated(params: &DelegateParams) -> Result<bool, String> {
+    match params.isolation.as_deref() {
+        None | Some("none") => Ok(false),
+        Some("worktree") => Ok(true),
+        Some(other) => Err(format!(
+            "'isolation' is `none` or `worktree`, not `{other}`"
+        )),
+    }
+}
+
 fn max_delegation_depth() -> usize {
     Config::global()
         .get_param::<usize>("GOOSE_MAX_DELEGATION_DEPTH")
@@ -437,6 +458,7 @@ mod orchestrate_tests {
             name: name.to_string(),
             tasks: tasks.map(|t| t.iter().map(|s| s.to_string()).collect()),
             each: each.map(str::to_string),
+            isolation: None,
         }
     }
 
@@ -665,6 +687,11 @@ impl SummonClient {
                 "resume": {
                     "type": "string",
                     "description": "Subagent ID of an earlier delegate to continue. Only `instructions` can be combined with it."
+                },
+                "isolation": {
+                    "type": "string",
+                    "enum": ["none", "worktree"],
+                    "description": ISOLATION_DESCRIPTION
                 }
             }
         });
@@ -682,7 +709,8 @@ impl SummonClient {
              - Delegates cannot coordinate. Same-file work = conflicts.\n\
              - You get a delegate's result back once it finishes.\n\n\
              Research (read-only): delegates explore and report back.\n\
-             Work (writes): partition files strictly - no two delegates touch the same file."
+             Work (writes): partition files strictly - no two delegates touch the same file - \
+             or give each one `isolation: \"worktree\"`."
                 .to_string(),
             schema.as_object().unwrap().clone(),
         )
@@ -714,6 +742,11 @@ impl SummonClient {
                             "each": {
                                 "type": "string",
                                 "description": "Instructions for one subagent per output of the previous stage, each given only its own output. Not allowed on the first stage."
+                            },
+                            "isolation": {
+                                "type": "string",
+                                "enum": ["none", "worktree"],
+                                "description": ISOLATION_DESCRIPTION
                             }
                         }
                     }
@@ -748,7 +781,9 @@ impl SummonClient {
                  - Fan out, then merge: research (tasks) -> report (tasks: [\"merge into one answer\"])\n\
                  - Find, then verify: find (tasks) -> verify (each: \"try to disprove this\") -> report (tasks: [\"keep what survived\"])\n\n\
                  At most {MAX_PIPELINE_SUBAGENTS} subagents per plan. Subagents cannot coordinate: \
-                 partition files so no two write the same one. Use `delegate` for a single task."
+                 partition files so no two write the same one, or give a writing stage \
+                 `isolation: \"worktree\"` and merge the branches it reports. Use `delegate` for a \
+                 single task."
             ),
             schema.as_object().unwrap().clone(),
         )
@@ -1157,6 +1192,7 @@ impl SummonClient {
                     provider: params.provider.clone(),
                     model: params.model.clone(),
                     max_turns: params.max_turns,
+                    isolation: stage.isolation.clone(),
                     ..Default::default()
                 };
                 self.validate_delegate_params(&delegate)?;
@@ -1310,6 +1346,18 @@ impl SummonClient {
             .to_extension_data(&mut extension_data)
             .map_err(|e| format!("Failed to save delegate extensions: {e}"))?;
 
+        // Plan mode changes nothing, and adding a worktree would; a planning subagent
+        // reads the parent's checkout instead.
+        let checkout = if isolated(params)? && parent.goose_mode != GooseMode::Plan {
+            Some(
+                Checkout::of(&subagent_config.working_dir)
+                    .await
+                    .map_err(|e| format!("No worktree for this subagent: {e}"))?,
+            )
+        } else {
+            None
+        };
+
         let child = self
             .create_subagent_session(
                 &subagent_config.working_dir,
@@ -1317,13 +1365,21 @@ impl SummonClient {
                 "Delegated task".to_string(),
             )
             .await?;
-        let task = recipe
+        let mut task = recipe
             .prompt
             .clone()
             .unwrap_or_else(|| "Begin.".to_string());
-        self.context
-            .session_manager
-            .update(&child.id)
+        let mut update = self.context.session_manager.update(&child.id);
+        if let Some(checkout) = checkout {
+            let (worktree, working_dir) = checkout.worktree(&child.id);
+            task = format!("{task}\n\n{}", worktree.brief());
+            recipe.prompt = Some(task.clone());
+            worktree
+                .to_extension_data(&mut extension_data)
+                .map_err(|e| format!("Failed to save the subagent's worktree: {e}"))?;
+            update = update.working_dir(working_dir);
+        }
+        update
             .recipe(Some(recipe))
             .provider_name(&subagent_config.provider_name)
             .model_config(subagent_config.model_config)
@@ -1345,6 +1401,7 @@ impl SummonClient {
             ("context", params.context.is_some()),
             ("working_dir", params.working_dir.is_some()),
             ("max_turns", params.max_turns.is_some()),
+            ("isolation", params.isolation.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, set)| set.then_some(name))
@@ -1374,6 +1431,7 @@ impl SummonClient {
             }
         }
 
+        isolated(params)?;
         Ok(())
     }
 
@@ -1934,6 +1992,89 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// lysogen: `isolation: "worktree"` records a worktree at the same place in a new
+    /// checkout and tells the subagent; nothing is checked out until it runs.
+    #[tokio::test]
+    #[serial]
+    async fn delegate_with_worktree_isolation_gets_its_own_checkout() {
+        let repo = TempDir::new().unwrap();
+        let store = TempDir::new().unwrap();
+        fs::create_dir(repo.path().join("child")).unwrap();
+        fs::write(repo.path().join("child/a.txt"), "a").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "-A"],
+            vec!["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one"],
+        ] {
+            crate::git::run(repo.path(), &args).await.unwrap();
+        }
+        let manager = Arc::new(crate::session::SessionManager::new(
+            store.path().to_path_buf(),
+        ));
+        let client =
+            SummonClient::new(create_test_context_with_session_manager(manager.clone())).unwrap();
+        let delegate = |mode: GooseMode, dir: PathBuf| {
+            let manager = manager.clone();
+            let client = &client;
+            async move {
+                let parent = manager
+                    .create_session(dir.clone(), "Parent".into(), SessionType::User, mode)
+                    .await
+                    .unwrap();
+                manager
+                    .update(&parent.id)
+                    .provider_name("openai")
+                    .model_config(oi_kit_providers::model::ModelConfig::new("test-model"))
+                    .apply()
+                    .await
+                    .unwrap();
+                let args = serde_json::json!({
+                    "instructions": "Edit a.txt",
+                    "provider": "openai",
+                    "model": "test-model",
+                    "extensions": [],
+                    "working_dir": "child",
+                    "isolation": "worktree"
+                });
+                let _env =
+                    env_lock::lock_env([("OPENAI_HOST", None), ("OPENAI_BASE_URL", Some("http://"))]);
+                let result = client
+                    .handle_delegate(&parent.id, &dir, args.as_object().cloned())
+                    .await?;
+                let id = result.meta.as_ref().unwrap().0["subagent_session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                Ok::<_, String>(manager.get_session(&id, true).await.unwrap())
+            }
+        };
+
+        let top = repo.path().canonicalize().unwrap();
+        let child = delegate(GooseMode::Auto, repo.path().to_path_buf()).await.unwrap();
+        let worktree = crate::session::WorktreeState::of(&child).unwrap();
+        assert_eq!(worktree.repo, top);
+        assert_eq!(worktree.branch, format!("lysogen/{}", child.id));
+        assert_eq!(
+            child.working_dir,
+            top.join(".lysogen/worktrees").join(&child.id).join("child")
+        );
+        assert!(!worktree.path.exists(), "made when the subagent runs");
+        assert!(child.conversation.unwrap().iter().any(|message| {
+            message.as_concat_text().contains("your own git worktree")
+        }));
+
+        let planning = delegate(GooseMode::Plan, repo.path().to_path_buf()).await.unwrap();
+        assert!(crate::session::WorktreeState::of(&planning).is_none());
+        assert_eq!(planning.working_dir, top.join("child"));
+
+        let plain = TempDir::new().unwrap();
+        fs::create_dir(plain.path().join("child")).unwrap();
+        let error = delegate(GooseMode::Auto, plain.path().to_path_buf())
+            .await
+            .unwrap_err();
+        assert!(error.contains("not in a git repository"), "{error}");
     }
 
     #[tokio::test]
