@@ -96,7 +96,7 @@ impl Theme {
 
 thread_local! {
     static CURRENT_THEME: RefCell<Theme> = RefCell::new(
-        std::env::var("GOOSE_CLI_THEME").ok()
+        goose::config::env_var("GOOSE_CLI_THEME").ok()
             .map(|val| Theme::from_config_str(&val))
             .unwrap_or_else(||
                 Config::global().get_param::<String>("GOOSE_CLI_THEME").ok()
@@ -585,7 +585,7 @@ pub fn goose_mode_message(text: &str) {
 /// Any value of the environment variable turns thinking output on, which is what the
 /// documentation promises; the configured boolean is read only when it is not set.
 fn thinking_enabled(config: &Config) -> bool {
-    std::env::var_os("GOOSE_CLI_SHOW_THINKING").is_some()
+    goose::config::env_var_os("GOOSE_CLI_SHOW_THINKING").is_some()
         || config
             .get_param::<bool>("GOOSE_CLI_SHOW_THINKING")
             .unwrap_or(false)

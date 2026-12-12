@@ -364,7 +364,7 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
             }
         }
         s if s == CMD_SUMMARIZE_DEPRECATED => {
-            println!("{}", console::style("⚠️  Note: /summarize has been renamed to /compact and will be removed in a future release.").yellow());
+            println!("{}", console::style(format!("{} Note: /summarize has been renamed to /compact and will be removed in a future release.", goose::glyphs::WARN)).yellow());
             Some(InputResult::Compact)
         }
         "/r" => Some(InputResult::ToggleFullToolOutput),

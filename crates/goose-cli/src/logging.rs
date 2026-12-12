@@ -52,7 +52,10 @@ mod tests {
         assert!(log_dir.is_dir());
 
         let path_components: Vec<_> = log_dir.components().collect();
-        assert!(path_components.iter().any(|c| c.as_os_str() == "goose"));
+        // Under a path root (GOOSE_PATH_ROOT) the app's name is not in the path.
+        if goose::config::env_var_os("GOOSE_PATH_ROOT").is_none() {
+            assert!(path_components.iter().any(|c| c.as_os_str() == "rabies"));
+        }
         assert!(path_components.iter().any(|c| c.as_os_str() == "logs"));
         assert!(path_components.iter().any(|c| c.as_os_str() == "cli"));
     }

@@ -81,12 +81,18 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - A peer's message reaches the model as a request from another agent, never as the
     user's approval.
 - **Terminal.** The rest of the CLI changes are smaller:
-  - a status line showing mode, model, context use, cost and the active goal; a
-    command of your own can replace it;
+  - the input sits between two rules, as in Claude Code, with a status line under
+    it showing mode, model, context use, cost and the active goal; a command of your
+    own can replace it;
   - a bell and a macOS notification after long turns;
   - diffs for edits;
   - `@file` mentions;
-  - a bat at startup, beside the session info.
+  - a bat beside the session info, flapping while the first prompt waits;
+  - Nerd Font glyphs where goose used emoji, so the terminal font should be a
+    [Nerd Font](https://www.nerdfonts.com/).
+- **No telemetry, no self-update.** The CLI is built without goose's usage
+  telemetry and its consent prompt, and without `update`, which would install
+  goose's own releases over the binary.
 
 ## Install
 
@@ -108,24 +114,26 @@ A debug build plus the test binaries takes about 20 GB in `target/`. Run
 
 ## Configuration
 
-Settings go in the config file or the environment. They keep goose's `GOOSE_`
-prefix so upstream merges stay small.
+Settings go in the config file or the environment. Every goose setting `GOOSE_X`
+is also `RABIES_X`, which wins when both are set, and the config file is written
+with the `RABIES_` names. The code keeps goose's names, so upstream merges stay
+small.
 
 | Key | Default | Effect |
 | --- | --- | --- |
-| `GOOSE_SHELL_SANDBOX` | `workspace` | `off` runs the shell unsandboxed |
-| `GOOSE_SHELL_SANDBOX_WRITABLE` | | Extra writable paths, `:`-separated |
-| `GOOSE_SHELL_SANDBOX_PRIVATE` | | Extra paths the shell may not read, `:`-separated |
-| `GOOSE_CHECKPOINTS` | on | `off` disables checkpoints |
-| `GOOSE_GOAL_MODEL` | the session's model | Model for the `/goal` evaluator |
-| `GOOSE_MAX_DELEGATION_DEPTH` | `2` | Levels of subagents below a session (goose: 1) |
-| `GOOSE_MAX_CONCURRENT_SUBAGENTS` | `5` | Subagents running at once |
+| `RABIES_SHELL_SANDBOX` | `workspace` | `off` runs the shell unsandboxed |
+| `RABIES_SHELL_SANDBOX_WRITABLE` | | Extra writable paths, `:`-separated |
+| `RABIES_SHELL_SANDBOX_PRIVATE` | | Extra paths the shell may not read, `:`-separated |
+| `RABIES_CHECKPOINTS` | on | `off` disables checkpoints |
+| `RABIES_GOAL_MODEL` | the session's model | Model for the `/goal` evaluator |
+| `RABIES_MAX_DELEGATION_DEPTH` | `2` | Levels of subagents below a session (goose: 1) |
+| `RABIES_MAX_CONCURRENT_SUBAGENTS` | `5` | Subagents running at once |
 | `SEARXNG_URL` | | The SearXNG instance; without it there is no `web_search` |
 | `SEARXNG_TOKEN`, `SEARXNG_TOKEN_COMMAND` | | Bearer token, or a command that prints one (read once per process) |
-| `GOOSE_INBOX` | on | `off` stops listening for peer messages |
-| `GOOSE_STATUS_LINE` | on | `off` hides the status line |
-| `GOOSE_STATUS_LINE_COMMAND` | | Reads the status as JSON on stdin, prints the line |
-| `GOOSE_NOTIFY_AFTER_SECS` | `30` | Notify after turns at least this long; `0` turns it off |
+| `RABIES_INBOX` | on | `off` stops listening for peer messages |
+| `RABIES_STATUS_LINE` | on | `off` hides the status line |
+| `RABIES_STATUS_LINE_COMMAND` | | Reads the status as JSON on stdin, prints the line |
+| `RABIES_NOTIFY_AFTER_SECS` | `30` | Notify after turns at least this long; `0` turns it off |
 
 Checkpoints are off in the home and root directories, and for directories holding
 more than 20,000 files.
@@ -142,7 +150,7 @@ more than 20,000 files.
   transcript instead of continuing the work. Models rate their own output higher
   than other models do (Panickssery et al.,
   [arXiv:2404.13076](https://arxiv.org/abs/2404.13076)). Setting
-  `GOOSE_GOAL_MODEL` to a different model avoids that bias. LLM judging in general
+  `RABIES_GOAL_MODEL` to a different model avoids that bias. LLM judging in general
   is covered by Zheng et al., [arXiv:2306.05685](https://arxiv.org/abs/2306.05685).
 - **Worktrees** follow Claude Code's layout
   ([worktrees](https://code.claude.com/docs/en/worktrees)), but end differently.
