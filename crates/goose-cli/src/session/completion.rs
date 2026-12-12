@@ -518,37 +518,29 @@ impl Helper for GooseCompleter {}
 
 // Implement required traits with default implementations
 impl Hinter for GooseCompleter {
-    type Hint = String;
+    type Hint = super::rabies_ui::Footer;
 
+    /// rabies: the hint is the lower half of the input box (see [`super::rabies_ui::footer`]),
+    /// shown while typing too, with a notice after an interrupt.
     fn hint(&self, line: &str, _pos: usize, _ctx: &Context<'_>) -> Option<Self::Hint> {
+        super::bat_art::watch_input(line);
+        if !line.is_empty()
+            && self.completion_cache.read().unwrap().hint_status != HintStatus::Default
+        {
+            self.completion_cache.write().unwrap().hint_status = HintStatus::Default;
+        }
         let cache = self.completion_cache.read().unwrap();
-
-        if !line.is_empty() && cache.hint_status != HintStatus::Default {
-            drop(cache);
-            let mut cache_write = self.completion_cache.write().unwrap();
-            cache_write.hint_status = HintStatus::Default;
-            return None;
-        }
-
-        if !line.is_empty() {
-            return None;
-        }
-
-        match cache.hint_status {
-            HintStatus::Interrupted => {
-                Some("Interrupted, what should goose work on instead?".to_string())
-            }
-            HintStatus::MaybeExit => {
-                Some("Press Ctrl+C again to exit, or type new instructions to continue".to_string())
-            }
-            HintStatus::Default => {
-                let newline_key = super::input::get_newline_key().to_ascii_uppercase();
-                let mode = super::rabies_ui::mode_label(cache.mode);
-                Some(format!(
-                    "{mode} mode (Shift+Tab) · Enter to send · Ctrl+{newline_key} newline"
-                ))
-            }
-        }
+        let notice = match cache.hint_status {
+            HintStatus::Interrupted => Some("Interrupted. What should Lyssa work on instead?"),
+            HintStatus::MaybeExit => Some("Ctrl+C again to exit, or type to continue"),
+            HintStatus::Default => None,
+        };
+        Some(super::rabies_ui::footer(
+            &cache.status,
+            cache.mode,
+            notice,
+            super::input::get_newline_key(),
+        ))
     }
 }
 
@@ -565,9 +557,8 @@ impl Highlighter for GooseCompleter {
     }
 
     fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
-        // Style the hint text with a dim color
-        let styled = console::Style::new().dim().apply_to(hint).to_string();
-        Cow::Owned(styled)
+        // The footer comes styled.
+        Cow::Borrowed(hint)
     }
 
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {

@@ -1,6 +1,6 @@
 //! rabies's terminal UX, kept in one module so upstream merges stay small: mode labels
-//! and colors for Shift+Tab, the status line, the done notification, edit diffs and
-//! @file mentions.
+//! and colors for Shift+Tab, the input box and the status line under it, the done
+//! notification, edit diffs and @file mentions.
 
 use console::{style, Color};
 use goose::config::{Config, GooseMode};
@@ -110,7 +110,8 @@ pub fn git_branch(start: &Path) -> Option<String> {
     None
 }
 
-pub fn render_default(info: &StatusInfo) -> String {
+/// The status line after the mode: the model, the goal, context, cost and branch.
+fn status_details(info: &StatusInfo) -> String {
     let mut details = Vec::new();
     if let Some(percent) = info.context_percent() {
         details.push(format!("ctx {percent}%"));
@@ -121,11 +122,7 @@ pub fn render_default(info: &StatusInfo) -> String {
     if let Some(branch) = git_branch(&info.cwd) {
         details.push(branch);
     }
-    let mut line = format!(
-        "  {} · {}",
-        paint_mode(mode_label(info.mode), info.mode),
-        style(&info.model).cyan()
-    );
+    let mut line = format!(" · {}", style(&info.model).cyan());
     if info.goal.is_some() {
         line.push_str(&format!(" · {}", style("\u{25CE} goal").magenta()));
     }
@@ -139,24 +136,106 @@ pub fn render_default(info: &StatusInfo) -> String {
     line
 }
 
-/// The line shown above each prompt. `GOOSE_STATUS_LINE=off` hides it.
-/// `GOOSE_STATUS_LINE_COMMAND` names a command that reads [`StatusInfo::to_json`] on
+/// What the row under the input box shows.
+#[derive(Clone, Debug, Default)]
+pub enum Status {
+    /// `RABIES_STATUS_LINE=off`: the mode alone.
+    #[default]
+    Off,
+    /// The built-in line after the mode, which is drawn live so Shift+Tab shows at once.
+    Default(String),
+    /// A line printed by `RABIES_STATUS_LINE_COMMAND`.
+    Command(String),
+}
+
+/// The status line under each prompt. `RABIES_STATUS_LINE=off` hides it.
+/// `RABIES_STATUS_LINE_COMMAND` names a command that reads [`StatusInfo::to_json`] on
 /// stdin and prints the line; the built-in line is the fallback when it fails or takes
 /// longer than a second.
-pub async fn status_line(info: &StatusInfo) -> Option<String> {
+pub async fn status_line(info: &StatusInfo) -> Status {
     let config = Config::global();
     let setting = config
         .get_param::<String>("GOOSE_STATUS_LINE")
         .unwrap_or_default();
     if matches!(setting.trim(), "off" | "false" | "0") {
-        return None;
+        return Status::Off;
     }
     if let Ok(command) = config.get_param::<String>("GOOSE_STATUS_LINE_COMMAND") {
         if let Some(line) = run_status_command(&command, info).await {
-            return Some(line);
+            return Status::Command(line);
         }
     }
-    Some(render_default(info))
+    Status::Default(status_details(info))
+}
+
+// ---------------------------------------------------------------- input box
+
+/// A dim rule across the terminal, above and below the input, as Claude Code draws it.
+fn rule(cols: usize) -> String {
+    style("\u{2500}".repeat(cols)).dim().to_string()
+}
+
+fn terminal_cols() -> usize {
+    usize::from(console::Term::stdout().size().1).max(20)
+}
+
+/// The rule above the input. The one below comes with the [`Footer`].
+pub fn print_input_top() {
+    println!();
+    println!("{}", rule(terminal_cols()));
+}
+
+/// The lower half of the input box, drawn by rustyline as the input's hint: the rule,
+/// then the status on the left and the keys, or a notice, on the right. It can't be
+/// completed into the input, and rustyline erases it when the input is sent.
+pub struct Footer(String);
+
+impl rustyline::hint::Hint for Footer {
+    fn display(&self) -> &str {
+        &self.0
+    }
+
+    fn completion(&self) -> Option<&str> {
+        None
+    }
+}
+
+pub fn footer(status: &Status, mode: GooseMode, notice: Option<&str>, newline_key: char) -> Footer {
+    let cols = terminal_cols();
+    let left = match status {
+        Status::Command(line) => line.clone(),
+        Status::Default(details) => format!("  {}{details}", paint_mode(mode_label(mode), mode)),
+        Status::Off => format!("  {}", paint_mode(mode_label(mode), mode)),
+    };
+    let right = match notice {
+        Some(notice) => style(notice).yellow().to_string(),
+        None => style(format!(
+            "shift+tab mode \u{00B7} ctrl+{newline_key} newline"
+        ))
+        .dim()
+        .to_string(),
+    };
+    // One column short of the edge, so the row never wraps.
+    let row = beside(&left, &right, cols - 1, notice.is_some());
+    Footer(format!("\n{}\n{row}", rule(cols)))
+}
+
+/// `left` and `right` on one row of `width` columns, `right` flush right. When both don't
+/// fit, the one that matters more stays, cut to fit.
+fn beside(left: &str, right: &str, width: usize, right_matters: bool) -> String {
+    let (l, r) = (
+        console::measure_text_width(left),
+        console::measure_text_width(right),
+    );
+    if l + 2 + r <= width {
+        return format!("{left}{}{right}", " ".repeat(width - l - r));
+    }
+    let kept = if right_matters {
+        format!("  {right}")
+    } else {
+        left.to_string()
+    };
+    console::truncate_str(&kept, width, "\u{2026}").into_owned()
 }
 
 async fn run_status_command(command: &str, info: &StatusInfo) -> Option<String> {
@@ -396,6 +475,31 @@ mod tests {
     }
 
     #[test]
+    fn the_footer_is_a_rule_and_one_row_that_never_wraps() {
+        let status = Status::Default(" \u{00B7} glm".into());
+        let Footer(text) = footer(&status, GooseMode::SmartApprove, None, 'j');
+        let lines: Vec<String> = text
+            .split('\n')
+            .map(|line| console::strip_ansi_codes(line).into_owned())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "");
+        let cols = terminal_cols();
+        assert_eq!(lines[1].chars().count(), cols);
+        assert!(console::measure_text_width(&lines[2]) < cols);
+        assert!(lines[2].starts_with("  smart_approve \u{00B7} glm"));
+        assert!(lines[2].ends_with("ctrl+j newline"));
+        use rustyline::hint::Hint;
+        assert_eq!(Footer(text).completion(), None);
+
+        let long = "x".repeat(400);
+        let row = beside(&long, "notice", 60, true);
+        assert_eq!(console::strip_ansi_codes(&row), "  notice");
+        let row = beside(&long, "keys", 60, false);
+        assert_eq!(console::measure_text_width(&row), 60);
+    }
+
+    #[test]
     fn status_json_speaks_the_claude_code_shape() {
         let info = StatusInfo {
             session_id: "s1".into(),
@@ -410,7 +514,9 @@ mod tests {
         };
         let value = info.to_json();
         assert_eq!(value["goal"], "tests pass");
-        assert!(console::strip_ansi_codes(&render_default(&info)).contains("\u{25CE} goal"));
+        let details = console::strip_ansi_codes(&status_details(&info)).into_owned();
+        assert!(details.contains("\u{25CE} goal"), "{details}");
+        assert!(details.starts_with(" \u{00B7} z-ai"), "{details}");
         assert_eq!(value["model"]["display_name"], "z-ai/glm-5.3");
         assert_eq!(value["workspace"]["current_dir"], "/tmp/x");
         assert_eq!(value["mode"], "plan");

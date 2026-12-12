@@ -294,6 +294,8 @@ pub struct CompletionCache {
     pub mode: GooseMode,
     /// Set by Shift+Tab; the new mode is applied when the input returns.
     pub mode_changed: bool,
+    /// The status row under the input box.
+    pub status: rabies_ui::Status,
 }
 
 impl CompletionCache {
@@ -308,6 +310,7 @@ impl CompletionCache {
             hint_status: HintStatus::Default,
             mode: GooseMode::Auto,
             mode_changed: false,
+            status: rabies_ui::Status::Off,
         }
     }
 }
@@ -715,7 +718,11 @@ impl CliSession {
 
             output::run_status_hook("waiting");
             program_status::report_idle();
-            let input = input::get_input(&mut editor, Some(&conversation_strings))?;
+            // The input row, the footer's rule and its status row.
+            bat_art::keep_flapping(3);
+            let input = input::get_input(&mut editor, Some(&conversation_strings));
+            bat_art::settle();
+            let input = input?;
             self.apply_cycled_mode().await?;
             // Peer messages ride with the next message, or go alone on an empty Enter.
             #[cfg(unix)]
@@ -981,8 +988,9 @@ impl CliSession {
         self.handle_goose_mode(rabies_ui::mode_label(mode)).await
     }
 
-    /// rabies's status line above the prompt, or upstream's context meter when the
-    /// status line is turned off. Also starts Shift+Tab from the session's mode.
+    /// The top of the input box, and the status line its footer shows (or upstream's
+    /// context meter above it when the status line is off). Also starts Shift+Tab from
+    /// the session's mode.
     pub async fn display_status_line(&self) -> Result<()> {
         let provider = self.services.provider(&self.session_id).await?;
         let model_config = self
@@ -1015,18 +1023,19 @@ impl CliSession {
                 .as_ref()
                 .and_then(|s| goose::session::GoalState::of(s).goal),
         };
+        let status = rabies_ui::status_line(&info).await;
+        let off = matches!(status, rabies_ui::Status::Off);
         {
             let mut cache = self.completion_cache.write().unwrap();
             cache.mode = info.mode;
             cache.mode_changed = false;
+            cache.status = status;
         }
-        match rabies_ui::status_line(&info).await {
-            Some(line) => {
-                println!("{line}");
-                Ok(())
-            }
-            None => self.display_context_usage().await,
+        if off {
+            self.display_context_usage().await?;
         }
+        rabies_ui::print_input_top();
+        Ok(())
     }
 
     async fn handle_goose_mode(&self, mode: &str) -> Result<()> {
