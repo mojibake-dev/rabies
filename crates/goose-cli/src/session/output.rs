@@ -1571,10 +1571,7 @@ pub fn display_session_info(
         style("Lyssa is ready").white().to_string(),
     ];
     println!();
-    for (i, row) in bat_art::rows().iter().enumerate() {
-        let beside = info.get(i).map_or("", String::as_str);
-        println!("{}", format!("  {row}   {beside}").trim_end());
-    }
+    bat_art::show(&info);
 }
 
 fn set_terminal_title() {
