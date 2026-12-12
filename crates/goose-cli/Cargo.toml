@@ -103,18 +103,18 @@ winapi = { workspace = true, features = [
 libc = { version = "0.2.182", default-features = false, features = ["std"] }
 
 [features]
+# rabies: no "telemetry" (goose's PostHog usage data and its consent prompt are compiled
+# out) and no "update" (it would download goose's own releases over this binary).
 default = [
     "legacy-charsets",
     "code-mode",
     "tree-sitter",
     "local-inference",
     "aws-providers",
-    "telemetry",
     "otel",
     "rustls-tls",
     "live-voice",
     "system-keyring",
-    "update",
     "bundled-mcp",
     "scheduler",
     "platform-apps",
@@ -148,7 +148,6 @@ portable-default = [
     "tree-sitter",
     "live-voice",
     "aws-providers",
-    "telemetry",
     "otel",
     "bundled-mcp",
     "scheduler",

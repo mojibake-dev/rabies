@@ -20,7 +20,7 @@ const POSTHOG_CAPTURE_URL: &str = "https://us.i.posthog.com/capture/";
 pub const TELEMETRY_ENABLED_KEY: &str = "GOOSE_TELEMETRY_ENABLED";
 
 static TELEMETRY_DISABLED_BY_ENV: Lazy<AtomicBool> = Lazy::new(|| {
-    std::env::var("GOOSE_TELEMETRY_OFF")
+    crate::config::env_var("GOOSE_TELEMETRY_OFF")
         .map(|v| v == "1" || v.to_lowercase() == "true")
         .unwrap_or(false)
         .into()
@@ -209,7 +209,7 @@ fn detect_install_method() -> String {
         }
     }
 
-    if std::env::var("GOOSE_DESKTOP").is_ok() {
+    if crate::config::env_var("GOOSE_DESKTOP").is_ok() {
         return "desktop".to_string();
     }
 

@@ -87,7 +87,7 @@ async fn complete_automatic_authorization(
     authorization_url: &str,
     redirect_uri: &str,
 ) -> Result<Option<String>, anyhow::Error> {
-    if std::env::var_os("GOOSE_OAUTH_AUTOMATIC_CALLBACK").is_none() {
+    if crate::config::env_var_os("GOOSE_OAUTH_AUTOMATIC_CALLBACK").is_none() {
         return Ok(None);
     }
 
@@ -146,14 +146,14 @@ pub use crate::agents::extension_runtime::StaticOAuthClientConfig;
 /// driver).
 fn env_static_oauth_client() -> Option<StaticOAuthClientConfig> {
     Some(StaticOAuthClientConfig {
-        client_id: std::env::var("GOOSE_MCP_OAUTH_CLIENT_ID").ok()?,
-        client_secret: std::env::var("GOOSE_MCP_OAUTH_CLIENT_SECRET").ok(),
+        client_id: crate::config::env_var("GOOSE_MCP_OAUTH_CLIENT_ID").ok()?,
+        client_secret: crate::config::env_var("GOOSE_MCP_OAUTH_CLIENT_SECRET").ok(),
         scopes: Vec::new(),
     })
 }
 
 fn client_metadata_url() -> String {
-    std::env::var("GOOSE_MCP_OAUTH_CLIENT_METADATA_URL")
+    crate::config::env_var("GOOSE_MCP_OAUTH_CLIENT_METADATA_URL")
         .unwrap_or_else(|_| CLIENT_METADATA_URL.to_string())
 }
 
@@ -425,7 +425,7 @@ pub async fn oauth_flow_with_challenge(
         .route("/oauth_callback", get(handler))
         .with_state(app_state);
 
-    let port = std::env::var("GOOSE_OAUTH_CALLBACK_PORT")
+    let port = crate::config::env_var("GOOSE_OAUTH_CALLBACK_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(0);

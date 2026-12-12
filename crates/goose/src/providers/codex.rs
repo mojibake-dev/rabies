@@ -122,7 +122,7 @@ impl CodexProvider {
         std::fs::create_dir_all(&image_dir).ok();
         let (prompt, temp_files) = prepare_input(system, messages, &image_dir)?;
 
-        if std::env::var("GOOSE_CODEX_DEBUG").is_ok() {
+        if crate::config::env_var("GOOSE_CODEX_DEBUG").is_ok() {
             let reasoning_effort =
                 Self::map_thinking_effort(&model.model_name, model.thinking_effort());
             println!("=== CODEX PROVIDER DEBUG ===");

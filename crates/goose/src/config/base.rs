@@ -173,7 +173,7 @@ fn system_config_path() -> PathBuf {
 }
 
 fn additional_config_paths_from_env() -> Vec<PathBuf> {
-    env::var_os("GOOSE_ADDITIONAL_CONFIG_FILES")
+    super::names::env_var_os("GOOSE_ADDITIONAL_CONFIG_FILES")
         .map(|value| env::split_paths(&value).collect())
         .unwrap_or_default()
 }
@@ -216,7 +216,7 @@ impl Default for Config {
             generation: AtomicU64::new(0),
         };
 
-        let keyring_disabled = env::var("GOOSE_DISABLE_KEYRING").is_ok()
+        let keyring_disabled = super::names::env_var("GOOSE_DISABLE_KEYRING").is_ok()
             || no_secrets_config
                 .get_param::<serde_yaml::Value>("GOOSE_DISABLE_KEYRING")
                 .is_ok_and(|v| keyring_disabled_value(&v));
@@ -306,8 +306,34 @@ macro_rules! config_value {
     };
 }
 
+/// Parses a config file. `RABIES_X` keys are read as `GOOSE_X`, and win over a `GOOSE_X`
+/// in the same file (rabies; see [`super::names`]).
 fn parse_yaml_content(content: &str) -> Result<Mapping, ConfigError> {
-    serde_yaml::from_str(content).map_err(|e| e.into())
+    let mut values: Mapping = serde_yaml::from_str(content)?;
+    let renamed: Vec<(serde_yaml::Value, String)> = values
+        .keys()
+        .filter_map(|key| Some((key.clone(), super::names::goose_name(key.as_str()?)?)))
+        .collect();
+    for (key, internal) in renamed {
+        if let Some(value) = values.shift_remove(&key) {
+            values.insert(serde_yaml::Value::String(internal), value);
+        }
+    }
+    Ok(values)
+}
+
+/// The config as it is written: `GOOSE_X` keys under their `RABIES_X` names (rabies).
+fn with_rabies_names(values: &Mapping) -> Mapping {
+    values
+        .iter()
+        .map(|(key, value)| {
+            let key = key
+                .as_str()
+                .and_then(super::names::rabies_name)
+                .map_or_else(|| key.clone(), serde_yaml::Value::String);
+            (key, value.clone())
+        })
+        .collect()
 }
 
 fn keyring_disabled_value(value: &serde_yaml::Value) -> bool {
@@ -433,8 +459,8 @@ impl Config {
     /// to manage multiple configuration files.
     pub fn new<P: AsRef<Path>>(config_path: P, service: &str) -> Result<Self, ConfigError> {
         let config_path = config_path.as_ref().to_path_buf();
-        let keyring_disabled =
-            env::var("GOOSE_DISABLE_KEYRING").is_ok() || keyring_disabled_in_config(&config_path);
+        let keyring_disabled = super::names::env_var("GOOSE_DISABLE_KEYRING").is_ok()
+            || keyring_disabled_in_config(&config_path);
         let config_dir = config_path
             .parent()
             .map(Path::to_path_buf)
@@ -640,7 +666,7 @@ impl Config {
         let target_path = self.config_write_target_path()?;
 
         // Convert to YAML for storage
-        let yaml_value = serde_yaml::to_string(values)?;
+        let yaml_value = serde_yaml::to_string(&with_rabies_names(values))?;
 
         if let Some(parent) = target_path.parent() {
             std::fs::create_dir_all(parent)
@@ -772,7 +798,7 @@ impl Config {
     /// - There is an error reading the config file
     pub fn get_param<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<T, ConfigError> {
         let env_key = key.to_uppercase();
-        if let Ok(val) = env::var(&env_key) {
+        if let Ok(val) = super::names::env_var(&env_key) {
             let value = Self::parse_env_value(&val)?;
             return Ok(serde_json::from_value(value)?);
         }
@@ -801,7 +827,7 @@ impl Config {
         key: &str,
     ) -> Result<T, ConfigError> {
         let env_key = key.to_uppercase();
-        match env::var(&env_key) {
+        match super::names::env_var(&env_key) {
             Ok(value) => Ok(serde_json::from_value(Self::parse_env_value(&value)?)?),
             Err(env::VarError::NotPresent) => {
                 let value = self
@@ -822,7 +848,7 @@ impl Config {
     ) -> Result<Vec<T>, ConfigError> {
         let mut source_values = Vec::new();
         let env_key = key.to_uppercase();
-        if let Some(value) = env::var_os(&env_key) {
+        if let Some(value) = super::names::env_var_os(&env_key) {
             let value = value.into_string().map_err(|_| {
                 ConfigError::DeserializeError(format!(
                     "environment variable {env_key} is not valid UTF-8"
@@ -957,7 +983,7 @@ impl Config {
     pub fn get_secret<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<T, ConfigError> {
         // First check environment variables (convert to uppercase)
         let env_key = key.to_uppercase();
-        if let Ok(val) = env::var(&env_key) {
+        if let Ok(val) = super::names::env_var(&env_key) {
             let value = Self::parse_env_value(&val)?;
             return Ok(serde_json::from_value(value)?);
         }
@@ -976,7 +1002,7 @@ impl Config {
         &self,
         key: &str,
     ) -> Result<T, ConfigError> {
-        if let Ok(val) = env::var(key.to_uppercase()) {
+        if let Ok(val) = super::names::env_var(&key.to_uppercase()) {
             return Ok(serde_json::from_value(Self::parse_env_value(&val)?)?);
         }
         let value = self
@@ -992,10 +1018,11 @@ impl Config {
         primary: &str,
         maybe_secret: &[&str],
     ) -> Result<HashMap<String, String>, ConfigError> {
-        let use_env = env::var(primary.to_uppercase()).is_ok();
+        let use_env = super::names::env_var(&primary.to_uppercase()).is_ok();
         let get_value = |key: &str| -> Result<String, ConfigError> {
             if use_env {
-                env::var(key.to_uppercase()).map_err(|_| ConfigError::NotFound(key.to_string()))
+                super::names::env_var(&key.to_uppercase())
+                    .map_err(|_| ConfigError::NotFound(key.to_string()))
             } else {
                 self.get_secret(key)
             }

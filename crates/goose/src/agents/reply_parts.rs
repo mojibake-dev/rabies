@@ -372,7 +372,7 @@ pub(crate) async fn stream_response_from_provider(
                             attempts, retry_config.max_retries, error
                         );
 
-                        let skip_backoff = std::env::var("GOOSE_PROVIDER_SKIP_BACKOFF")
+                        let skip_backoff = crate::config::env_var("GOOSE_PROVIDER_SKIP_BACKOFF")
                             .unwrap_or_default()
                             .parse::<bool>()
                             .unwrap_or(false);

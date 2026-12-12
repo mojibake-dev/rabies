@@ -107,7 +107,7 @@ fn unix_shell_command_args(command_line: &str) -> [&str; 2] {
 /// function for the flag mapping.
 #[cfg(windows)]
 fn windows_shell() -> String {
-    std::env::var("GOOSE_SHELL").unwrap_or_else(|_| "cmd".to_string())
+    crate::config::env_var("GOOSE_SHELL").unwrap_or_else(|_| "cmd".to_string())
 }
 
 /// Short, human-readable name of a shell path (the file stem), used both to
@@ -152,7 +152,7 @@ pub fn shell_display_name() -> String {
 /// `GOOSE_SHELL`.
 #[cfg(not(windows))]
 fn unix_shell() -> String {
-    if let Ok(shell) = std::env::var("GOOSE_SHELL") {
+    if let Ok(shell) = crate::config::env_var("GOOSE_SHELL") {
         return shell;
     }
     if which::which("bash").is_ok() {
@@ -507,7 +507,7 @@ impl CaptureBuffer {
 }
 
 fn capture_limit_bytes() -> usize {
-    std::env::var("GOOSE_SHELL_CAPTURE_LIMIT_BYTES")
+    crate::config::env_var("GOOSE_SHELL_CAPTURE_LIMIT_BYTES")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(DEFAULT_CAPTURE_LIMIT_BYTES)

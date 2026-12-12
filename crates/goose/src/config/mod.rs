@@ -4,6 +4,7 @@ mod experiments;
 pub mod extension_install;
 pub mod extensions;
 mod migrations;
+pub mod names;
 pub mod paths;
 pub mod permission;
 pub mod providers;
@@ -21,6 +22,7 @@ pub use extensions::{
     get_extension_by_name, get_warnings, is_extension_enabled, remove_extension,
     resolve_extensions_for_new_session, set_extension, set_extension_enabled, ExtensionEntry,
 };
+pub use names::{env_var, env_var_os, rabies_name};
 pub use oi_kit_providers::goose_mode::GooseMode;
 pub use permission::PermissionManager;
 pub use signup_openrouter::configure_openrouter;

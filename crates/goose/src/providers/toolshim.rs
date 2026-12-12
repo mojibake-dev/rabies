@@ -1141,7 +1141,7 @@ Otherwise, if no JSON tool requests are provided, use the no-op tool:
         let format_schema = OllamaInterpreter::tool_structured_output_format_schema();
 
         // Determine which model to use for interpretation (from env var or default)
-        let interpreter_model = std::env::var("GOOSE_TOOLSHIM_OLLAMA_MODEL")
+        let interpreter_model = crate::config::env_var("GOOSE_TOOLSHIM_OLLAMA_MODEL")
             .unwrap_or_else(|_| DEFAULT_INTERPRETER_MODEL_OLLAMA.to_string());
 
         // Make a call to ollama with structured output

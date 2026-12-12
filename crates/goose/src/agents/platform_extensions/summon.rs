@@ -289,7 +289,7 @@ pub fn discover_filesystem_sources(working_dir: &Path) -> Vec<SourceEntry> {
         working_dir.join(".agents/recipes"),
     ];
 
-    let global_recipe_dirs: Vec<PathBuf> = std::env::var("GOOSE_RECIPE_PATH")
+    let global_recipe_dirs: Vec<PathBuf> = crate::config::env_var("GOOSE_RECIPE_PATH")
         .ok()
         .into_iter()
         .flat_map(|p| {
@@ -1698,8 +1698,8 @@ impl SummonClient {
         provider_name: &str,
         provider_default_model: Option<&str>,
     ) -> Result<oi_kit_providers::model::ModelConfig, anyhow::Error> {
-        let env_model = std::env::var("GOOSE_SUBAGENT_MODEL").ok();
-        let env_provider = std::env::var("GOOSE_SUBAGENT_PROVIDER").ok();
+        let env_model = crate::config::env_var("GOOSE_SUBAGENT_MODEL").ok();
+        let env_provider = crate::config::env_var("GOOSE_SUBAGENT_PROVIDER").ok();
         let recipe_settings = recipe.settings.as_ref();
         let configured = Config::global().all_values().ok();
         let configured_provider = configured
@@ -1790,7 +1790,7 @@ impl SummonClient {
         recipe: &Recipe,
         session: &crate::session::Session,
     ) -> Result<(String, oi_kit_providers::model::ModelConfig)> {
-        let env_provider = std::env::var("GOOSE_SUBAGENT_PROVIDER").ok();
+        let env_provider = crate::config::env_var("GOOSE_SUBAGENT_PROVIDER").ok();
         let provider_name = recipe
             .settings
             .as_ref()

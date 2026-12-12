@@ -15,7 +15,7 @@ pub fn preview(extension: &TransportConfig) -> String {
 /// Installs external extensions that the caller has already confirmed.
 pub async fn install(config: &Config, extensions: &[TransportConfig]) -> Result<()> {
     ensure!(!extensions.is_empty(), "no MCP extensions selected");
-    let policy = match std::env::var_os("GOOSE_ALLOWLIST") {
+    let policy = match crate::config::env_var_os("GOOSE_ALLOWLIST") {
         Some(location) => {
             Some(Allowlist::fetch(location.to_str().context("invalid GOOSE_ALLOWLIST URL")?).await?)
         }
