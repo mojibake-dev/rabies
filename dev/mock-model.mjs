@@ -10,7 +10,7 @@
 //   ANTHROPIC_API_KEY=mock GOOSE_MODE=auto lysogen run -t 'run plan'
 // Scenarios start with: run pipeline, run nested, run plan, run web, run peers,
 // run direct, run worktrees (in a git repository), a /goal naming fib.py, make notes
-// (then /rewind), list tools.
+// (then /rewind), list tools, show context FILE.
 import http from 'http';
 import fs from 'fs';
 
@@ -105,6 +105,17 @@ function decide(body) {
   if (first.includes('make notes')) {
     if (!called('write')) return call(tool('write'), { path: 'notes.txt', content: 'written by the agent' });
     return say('notes written.');
+  }
+  if (first.includes('show context')) {
+    // Logs the system prompt, then reads the named file and logs the result, with any
+    // hints that file's path brought in.
+    if (!called('shell')) {
+      log(`SYSTEM:\n${system}\n`);
+      const file = (first.match(/show context (\S+)/) || [])[1] || 'README.md';
+      return call(tool('shell'), { command: `head -3 ${file}` });
+    }
+    log(`TOOL RESULT:\n${last}\n`);
+    return say('context shown');
   }
   if (first.includes('list tools')) {
     log(`TOOLS: ${tools.join(',')}`);

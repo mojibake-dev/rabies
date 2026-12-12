@@ -1,3 +1,4 @@
+pub(crate) mod claude;
 mod import_files;
 pub mod load_hints;
 

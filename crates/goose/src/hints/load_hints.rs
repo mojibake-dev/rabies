@@ -5,6 +5,7 @@ use std::{
 };
 
 use crate::config::paths::Paths;
+use crate::hints::claude;
 use crate::hints::import_files::read_referenced_files;
 
 pub const GOOSE_HINTS_FILENAME: &str = ".goosehints";
@@ -46,31 +47,40 @@ pub fn hint_files_for_tool_call(
     }
 
     let hints_filenames = get_context_filenames();
-    let global: HashSet<PathBuf> = global_hint_paths(&hints_filenames)
+    let global: HashSet<PathBuf> = global_files(&hints_filenames)
         .into_iter()
-        .filter_map(|path| path.canonicalize().ok())
+        .filter_map(|(path, _)| path.canonicalize().ok())
         .collect();
+    let scoped = scoped_rules(&working_dir, &hints_filenames);
 
     let mut files = Vec::new();
     for token in tokens {
-        let Some(directory) = working_dir
-            .join(token)
+        let touched = working_dir.join(token);
+        let Some(directory) = touched
             .parent()
             .and_then(|directory| directory.canonicalize().ok())
         else {
             continue;
         };
+        if let Some(name) = touched.file_name() {
+            let touched = directory.join(name);
+            for rule in scoped.iter().filter(|rule| rule.applies_to(&touched)) {
+                if !files.contains(&rule.path) {
+                    files.push(rule.path.clone());
+                }
+            }
+        }
         let mut directories: Vec<&Path> = directory
             .ancestors()
             .take_while(|dir| dir.starts_with(&working_dir) && *dir != working_dir)
             .collect();
         directories.reverse();
         for directory in directories {
-            for hints_filename in &hints_filenames {
-                let Ok(file) = directory.join(hints_filename).canonicalize() else {
+            for file in directory_files(directory, &hints_filenames) {
+                let Ok(file) = file.canonicalize() else {
                     continue;
                 };
-                if file.is_file() && !global.contains(&file) && !files.contains(&file) {
+                if !global.contains(&file) && !files.contains(&file) {
                     files.push(file);
                 }
             }
@@ -87,9 +97,12 @@ pub fn read_subdirectory_hints(files: &[PathBuf], working_dir: &Path) -> String 
         .filter_map(|file| {
             let hints =
                 read_referenced_files(file, import_boundary, &mut HashSet::new(), 0, &gitignore);
-            let directory = file.parent()?;
-            (!hints.is_empty())
-                .then(|| format!("### Subdirectory Hints ({})\n{hints}", directory.display()))
+            let heading = if claude::is_rule(file) {
+                format!("### Rule ({})", file.display())
+            } else {
+                format!("### Subdirectory Hints ({})", file.parent()?.display())
+            };
+            (!hints.is_empty()).then(|| format!("{heading}\n{hints}"))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -165,25 +178,20 @@ pub fn load_hint_files(
     let mut global_hints_contents = Vec::with_capacity(hints_filenames.len());
     let mut local_hints_contents = Vec::with_capacity(hints_filenames.len());
 
-    let global_hints_paths = global_hint_paths(hints_filenames);
-
-    for global_hints_path in &global_hints_paths {
-        if global_hints_path.is_file() {
-            let mut visited = HashSet::new();
-            let hints_dir = global_hints_path.parent().unwrap();
-            let global_ignore_patterns = GitignoreBuilder::new(hints_dir)
-                .build()
-                .unwrap_or_else(|_| Gitignore::empty());
-            let expanded_content = read_referenced_files(
-                global_hints_path,
-                hints_dir,
-                &mut visited,
-                0,
-                &global_ignore_patterns,
-            );
-            if !expanded_content.is_empty() {
-                global_hints_contents.push(expanded_content);
-            }
+    for (global_hints_path, hints_dir) in &global_files(hints_filenames) {
+        let mut visited = HashSet::new();
+        let global_ignore_patterns = GitignoreBuilder::new(hints_dir)
+            .build()
+            .unwrap_or_else(|_| Gitignore::empty());
+        let expanded_content = read_referenced_files(
+            global_hints_path,
+            hints_dir,
+            &mut visited,
+            0,
+            &global_ignore_patterns,
+        );
+        if !expanded_content.is_empty() {
+            global_hints_contents.push(expanded_content);
         }
     }
     let git_root = find_git_root(cwd);
@@ -192,20 +200,17 @@ pub fn load_hint_files(
     let import_boundary = git_root.unwrap_or(cwd);
 
     for directory in &local_directories {
-        for hints_filename in hints_filenames {
-            let hints_path = directory.join(hints_filename);
-            if hints_path.is_file() {
-                let mut visited = HashSet::new();
-                let expanded_content = read_referenced_files(
-                    &hints_path,
-                    import_boundary,
-                    &mut visited,
-                    0,
-                    ignore_patterns,
-                );
-                if !expanded_content.is_empty() {
-                    local_hints_contents.push(expanded_content);
-                }
+        for hints_path in directory_files(directory, hints_filenames) {
+            let mut visited = HashSet::new();
+            let expanded_content = read_referenced_files(
+                &hints_path,
+                import_boundary,
+                &mut visited,
+                0,
+                ignore_patterns,
+            );
+            if !expanded_content.is_empty() {
+                local_hints_contents.push(expanded_content);
             }
         }
     }
@@ -227,6 +232,81 @@ pub fn load_hint_files(
     }
 
     hints
+}
+
+/// The files to read in `directory`: lysogen's own, or when it has none, Claude Code's
+/// files and its rules that always apply (lysogen).
+fn directory_files(directory: &Path, hints_filenames: &[String]) -> Vec<PathBuf> {
+    let own: Vec<PathBuf> = hints_filenames
+        .iter()
+        .map(|name| directory.join(name))
+        .filter(|path| path.is_file())
+        .collect();
+    if !own.is_empty() {
+        return own;
+    }
+    let mut files = claude::directory_files(directory);
+    files.extend(
+        claude::rules(&directory.join(".claude").join("rules"), directory)
+            .into_iter()
+            .filter(claude::Rule::always)
+            .map(|rule| rule.path),
+    );
+    files
+}
+
+/// The user-level files to read, each with the directory its imports must stay in:
+/// lysogen's own, or when there are none, Claude Code's (lysogen).
+fn global_files(hints_filenames: &[String]) -> Vec<(PathBuf, PathBuf)> {
+    let own: Vec<(PathBuf, PathBuf)> = global_hint_paths(hints_filenames)
+        .into_iter()
+        .filter(|path| path.is_file())
+        .filter_map(|path| Some((path.clone(), path.parent()?.to_path_buf())))
+        .collect();
+    if !own.is_empty() {
+        return own;
+    }
+    let home = Paths::claude_home_dir();
+    claude::user_file()
+        .into_iter()
+        .chain(
+            claude::rules(&claude::user_rules_dir(), &home)
+                .into_iter()
+                .filter(claude::Rule::always)
+                .map(|rule| rule.path),
+        )
+        .map(|path| (path, home.clone()))
+        .collect()
+}
+
+/// The Claude Code rules scoped to paths that apply here, for the files tool calls touch:
+/// the user's, globbed from the project's root, and those of each directory from the
+/// project's root down to `working_dir` that has none of lysogen's files (lysogen).
+fn scoped_rules(working_dir: &Path, hints_filenames: &[String]) -> Vec<claude::Rule> {
+    let git_root = find_git_root(working_dir);
+    let mut rules = Vec::new();
+    if global_hint_paths(hints_filenames)
+        .iter()
+        .all(|path| !path.is_file())
+    {
+        rules.extend(claude::rules(
+            &claude::user_rules_dir(),
+            git_root.unwrap_or(working_dir),
+        ));
+    }
+    for directory in get_local_directories(git_root, working_dir) {
+        if hints_filenames
+            .iter()
+            .all(|name| !directory.join(name).is_file())
+        {
+            rules.extend(claude::rules(
+                &directory.join(".claude").join("rules"),
+                &directory,
+            ));
+        }
+    }
+    rules.retain(|rule| !rule.always());
+    rules
 }
 
 fn global_hint_paths(hints_filenames: &[String]) -> Vec<PathBuf> {
@@ -804,6 +884,115 @@ End of hints"#;
         let (_temp_dir, project) = project_with_hints(&[]);
 
         assert!(hint_files(serde_json::json!({ "path": "future/file.rs" }), &project).is_empty());
+    }
+    /// A project that only has Claude Code's files, under a fresh path root so the user's
+    /// own files never leak in.
+    fn claude_project() -> (TempDir, PathBuf) {
+        let temp_dir = TempDir::new().unwrap();
+        let project = temp_dir.path().join("project");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::create_dir_all(project.join(".claude/rules")).unwrap();
+        fs::create_dir_all(project.join("server/src")).unwrap();
+        fs::write(project.join("CLAUDE.md"), "claude top").unwrap();
+        fs::write(project.join(".claude/CLAUDE.md"), "claude dotdir").unwrap();
+        fs::write(project.join("CLAUDE.local.md"), "claude local").unwrap();
+        fs::write(project.join(".claude/rules/always.md"), "rule always").unwrap();
+        fs::write(
+            project.join(".claude/rules/server.md"),
+            "---\npaths:\n  - \"server/**\"\n---\nrule server",
+        )
+        .unwrap();
+        fs::write(project.join("server/CLAUDE.md"), "claude server dir").unwrap();
+        let project = project.canonicalize().unwrap();
+        (temp_dir, project)
+    }
+
+    fn default_names() -> Vec<String> {
+        vec![
+            GOOSE_HINTS_FILENAME.to_string(),
+            AGENTS_MD_FILENAME.to_string(),
+        ]
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn claude_files_stand_in_where_lysogen_has_none() {
+        let (temp_dir, project) = claude_project();
+        let _root =
+            env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_dir.path().to_str().unwrap()))]);
+        let hints = load_hint_files(&project, &default_names(), &create_dummy_gitignore());
+        let order: Vec<_> = ["claude top", "claude dotdir", "claude local", "rule always"]
+            .iter()
+            .map(|text| {
+                hints
+                    .find(text)
+                    .unwrap_or_else(|| panic!("{text} in {hints}"))
+            })
+            .collect();
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{hints}");
+        assert!(!hints.contains("rule server"), "{hints}");
+
+        // A rule scoped to paths arrives with the first tool call that touches one.
+        let touched = hint_files(
+            serde_json::json!({ "path": "server/src/main.cpp" }),
+            &project,
+        );
+        assert_eq!(
+            touched,
+            [
+                project.join(".claude/rules/server.md"),
+                project.join("server/CLAUDE.md")
+            ]
+        );
+        assert!(hint_files(serde_json::json!({ "path": "client/main.cpp" }), &project).is_empty());
+        let shown = read_subdirectory_hints(&touched[..1], &project);
+        assert!(shown.starts_with("### Rule ("), "{shown}");
+
+        // AGENTS.md wins: Claude Code's files there are not read at all.
+        fs::write(project.join(AGENTS_MD_FILENAME), "agents").unwrap();
+        let hints = load_hint_files(&project, &default_names(), &create_dummy_gitignore());
+        assert!(hints.contains("agents"));
+        assert!(
+            !hints.contains("claude") && !hints.contains("rule"),
+            "{hints}"
+        );
+        assert!(
+            hint_files(
+                serde_json::json!({ "path": "server/src/main.cpp" }),
+                &project
+            ) == [project.join("server/CLAUDE.md")]
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_users_claude_file_stands_in_for_global_hints() {
+        let root = TempDir::new().unwrap();
+        let _root = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(root.path().to_str().unwrap()))]);
+        fs::create_dir_all(root.path().join(".claude/rules")).unwrap();
+        fs::write(root.path().join(".claude/CLAUDE.md"), "user claude").unwrap();
+        fs::write(root.path().join(".claude/rules/mine.md"), "user rule").unwrap();
+        let project = TempDir::new().unwrap();
+
+        let hints = load_hint_files(project.path(), &default_names(), &create_dummy_gitignore());
+        assert!(hints.contains("### Global Hints"), "{hints}");
+        assert!(
+            hints.contains("user claude") && hints.contains("user rule"),
+            "{hints}"
+        );
+
+        fs::create_dir_all(root.path().join("config")).unwrap();
+        fs::write(
+            root.path().join("config").join(GOOSE_HINTS_FILENAME),
+            "own global",
+        )
+        .unwrap();
+        let hints = load_hint_files(project.path(), &default_names(), &create_dummy_gitignore());
+        assert!(hints.contains("own global"));
+        assert!(
+            !hints.contains("user claude") && !hints.contains("user rule"),
+            "{hints}"
+        );
     }
 }
 

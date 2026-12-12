@@ -45,7 +45,17 @@ extensions, recipes and the rest. This file covers only what lysogen changes.
 
   The snapshot is of the directory, not of lysogen's own edits, so changes made
   through the shell come back too. The project's `.git` and its ignored files are
-  left alone.
+  left alone. A nested repository, such as a submodule, gets a snapshot of its own,
+  and a restore covers it too.
+- **Claude Code's instruction files as a fallback.** Where lysogen finds no
+  `.goosehints` or `AGENTS.md`, it reads the files Claude Code would read in the
+  same place:
+  - `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md` in each directory;
+  - `~/.claude/CLAUDE.md` for the user;
+  - the rules in `.claude/rules/` and `~/.claude/rules/`.
+
+  A rule with `paths:` frontmatter is read once a tool call touches a file its
+  globs match. A project with an `AGENTS.md` gets only that.
 - **`orchestrate`.** This subagent tool runs a fixed pipeline. Stages run in order,
   and the subagents within a stage run in parallel. Each stage gets the outputs of
   the stage before it. No model turn decides what runs next, and the parent hears
@@ -146,7 +156,14 @@ more than 20,000 files.
 - **Checkpoints** use a shadow git repository, as
   [Gemini CLI](https://www.geminicli.com/docs/cli/checkpointing) and Cline do. Each
   session has its own index and ref in one repository per project, and a restore
-  is `git read-tree -u --reset`.
+  is `git read-tree -u --reset`. Git stores a submodule only as the commit it has
+  checked out ([gitsubmodules](https://git-scm.com/docs/gitsubmodules)), so each
+  nested repository is snapshotted into a shadow repository of its own, and the
+  checkpoint's commit message names those snapshots.
+- **Instruction files** fall back the way Codex's `project_doc_fallback_filenames`
+  does ([AGENTS.md](https://learn.chatgpt.com/docs/agent-configuration/agents-md)):
+  each place follows one convention, lysogen's own first. What Claude Code reads
+  follows its [memory docs](https://code.claude.com/docs/en/memory).
 - **`orchestrate`** is a workflow in the sense of Anthropic's
   [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents).
   The code fixes the order of steps, not a model.
@@ -164,9 +181,11 @@ more than 20,000 files.
   - the model can't propose goals itself;
   - there are no retries after errors;
   - the evaluator's tokens aren't counted in cost.
-- Checkpoints:
-  - deleting a session doesn't prune its snapshots;
-  - a nested git repository is saved as a pointer, not its contents.
+- Checkpoints: deleting a session doesn't prune its snapshots.
+- Worktree isolation doesn't populate submodules. Git doesn't recommend several
+  checkouts of a superproject
+  ([git-worktree](https://git-scm.com/docs/git-worktree#_bugs)), so a worktree of a
+  repository with submodules has them empty.
 - Headless runs (`lysogen run`) have no inbox, so they can't receive replies.
 
 lysogen changes the core library and the CLI. The desktop app in `ui/` is goose's,

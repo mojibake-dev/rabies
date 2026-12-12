@@ -9,10 +9,18 @@
 //! so sessions in one project share objects without colliding. The project's own `.git`
 //! is never touched, its `.gitignore` files are honored, and ignored files (build output,
 //! dependencies) are neither saved nor restored.
+//!
+//! Git records a repository nested in the directory, a submodule for one, only as the
+//! commit it has checked out (<https://git-scm.com/docs/gitsubmodules>), so its files are
+//! snapshotted into a shadow repository of their own. The checkpoint's commit message
+//! names those snapshots, one `Lysogen-Nested: <commit> <path>` line each, and a restore
+//! puts them back too.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use futures::future::BoxFuture;
 use tokio::process::Command;
 
 use crate::git;
@@ -24,8 +32,14 @@ const DEFAULT_EXCLUDES: &str =
     "node_modules/\ntarget/\n.venv/\nvenv/\n__pycache__/\n.DS_Store\n/.lysogen/\n";
 /// A first snapshot that would hold more files than this is refused.
 pub const MAX_FILES: usize = 20_000;
+/// The commit-message line naming a nested repository's snapshot.
+const NESTED: &str = "Lysogen-Nested";
+/// The line naming a nested repository that could not be snapshotted, and why.
+const SKIPPED: &str = "Lysogen-Nested-Skipped";
 
 pub struct ShadowRepo {
+    store: PathBuf,
+    session_id: String,
     git_dir: PathBuf,
     work_tree: PathBuf,
     index: PathBuf,
@@ -62,6 +76,8 @@ impl ShadowRepo {
         let git_dir = store.join(key.as_str().chars().take(16).collect::<String>());
         let session = git::safe_name(session_id);
         Ok(Self {
+            store: store.to_path_buf(),
+            session_id: session_id.to_string(),
             index: git_dir.join(format!("index-{session}")),
             reference: format!("refs/sessions/{session}"),
             git_dir,
@@ -106,8 +122,14 @@ impl ShadowRepo {
         Ok(())
     }
 
-    /// Snapshot the working tree as a commit on this session's ref and return it.
-    pub async fn snapshot(&self, label: &str) -> Result<String> {
+    /// Snapshot the working tree as a commit on this session's ref and return it. Nested
+    /// repositories are snapshotted into their own shadow repositories, and named in the
+    /// commit's message.
+    pub fn snapshot<'a>(&'a self, label: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(self.snapshot_once(label))
+    }
+
+    async fn snapshot_once(&self, label: &str) -> Result<String> {
         self.ensure_init().await?;
         if !self.index.exists() {
             let listing = self
@@ -121,14 +143,30 @@ impl ShadowRepo {
                 );
             }
         }
-        self.run(&["add", "--all", "."]).await?;
+        self.run(&["-c", "advice.addEmbeddedRepo=false", "add", "--all", "."])
+            .await?;
         let tree = self.run(&["write-tree"]).await?;
+        let mut message = label.to_string();
+        for path in self.nested_paths().await? {
+            let line = match self.nested(&path) {
+                Ok(repo) => match repo.snapshot(label).await {
+                    Ok(commit) => format!("{NESTED}: {commit} {path}"),
+                    Err(error) => format!("{SKIPPED}: {path}: {}", one_line(&error)),
+                },
+                Err(error) => format!("{SKIPPED}: {path}: {}", one_line(&error)),
+            };
+            if !message.contains("\n\n") {
+                message.push('\n');
+            }
+            message.push('\n');
+            message.push_str(&line);
+        }
         let parent = self
             .run(&["rev-parse", "--verify", "-q", &self.reference])
             .await
             .ok()
             .filter(|parent| !parent.is_empty());
-        let mut args = vec!["commit-tree", tree.as_str(), "-m", label];
+        let mut args = vec!["commit-tree", tree.as_str(), "-m", message.as_str()];
         if let Some(parent) = &parent {
             args.extend(["-p", parent.as_str()]);
         }
@@ -141,15 +179,103 @@ impl ShadowRepo {
     /// files that did not exist at `commit` are removed and the restore can be undone.
     pub async fn restore(&self, commit: &str) -> Result<Restored> {
         let before = self.snapshot("before rewind").await?;
-        self.run(&["read-tree", "-u", "--reset", commit]).await?;
-        let changes = self
-            .run(&["diff", "--name-status", "--no-renames", &before, commit])
-            .await?
-            .lines()
-            .map(str::to_string)
-            .collect();
+        let changes = self.checkout(commit, &before).await?;
         Ok(Restored { before, changes })
     }
+
+    /// Put the working tree and its nested repositories back to `commit`, and list what
+    /// changed from `before`, a snapshot of the state just before.
+    fn checkout<'a>(
+        &'a self,
+        commit: &'a str,
+        before: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            self.run(&["read-tree", "-u", "--reset", commit]).await?;
+            let (target, skipped) = self.nested_snapshots(commit).await?;
+            let (was, _) = self.nested_snapshots(before).await?;
+            let mut changes: Vec<String> = self
+                .run(&["diff", "--name-status", "--no-renames", before, commit])
+                .await?
+                .lines()
+                // A nested repository's own entry is only the commit it had checked out,
+                // which a restore does not move.
+                .filter(|line| {
+                    let path = line.split_once('\t').map_or("", |(_, path)| path);
+                    !target.contains_key(path) && !was.contains_key(path)
+                })
+                .map(str::to_string)
+                .collect();
+            for (path, nested_commit) in &target {
+                let nested = match self.nested(path) {
+                    Ok(repo) => match was.get(path) {
+                        Some(nested_before) => repo.checkout(nested_commit, nested_before).await,
+                        None => repo.restore(nested_commit).await.map(|r| r.changes),
+                    },
+                    Err(error) => Err(error),
+                };
+                match nested {
+                    Ok(lines) => {
+                        changes.extend(lines.iter().map(|line| match line.split_once('\t') {
+                            Some((status, file)) => format!("{status}\t{path}/{file}"),
+                            None => line.clone(),
+                        }))
+                    }
+                    Err(error) => {
+                        changes.push(format!("!\t{path}: not restored: {}", one_line(&error)))
+                    }
+                }
+            }
+            for (path, reason) in skipped {
+                changes.push(format!("!\t{path}: not in this checkpoint: {reason}"));
+            }
+            Ok(changes)
+        })
+    }
+
+    /// The repositories nested in the working tree, by path: what git recorded as gitlinks.
+    async fn nested_paths(&self) -> Result<Vec<String>> {
+        Ok(self
+            .run(&["ls-files", "--stage", "-z"])
+            .await?
+            .split('\0')
+            .filter_map(|entry| {
+                let (meta, path) = entry.split_once('\t')?;
+                meta.starts_with("160000 ").then(|| path.to_string())
+            })
+            .collect())
+    }
+
+    fn nested(&self, path: &str) -> Result<ShadowRepo> {
+        ShadowRepo::new(&self.store, &self.session_id, &self.work_tree.join(path))
+    }
+
+    /// The nested snapshots `commit` names, by path, and the paths it could not snapshot
+    /// with the reason.
+    async fn nested_snapshots(
+        &self,
+        commit: &str,
+    ) -> Result<(BTreeMap<String, String>, Vec<(String, String)>)> {
+        let message = self.run(&["show", "-s", "--format=%B", commit]).await?;
+        let mut snapshots = BTreeMap::new();
+        let mut skipped = Vec::new();
+        for line in message.lines() {
+            if let Some(rest) = line.strip_prefix(&format!("{NESTED}: ")) {
+                if let Some((nested_commit, path)) = rest.split_once(' ') {
+                    snapshots.insert(path.to_string(), nested_commit.to_string());
+                }
+            } else if let Some(rest) = line.strip_prefix(&format!("{SKIPPED}: ")) {
+                if let Some((path, reason)) = rest.split_once(": ") {
+                    skipped.push((path.to_string(), reason.to_string()));
+                }
+            }
+        }
+        Ok((snapshots, skipped))
+    }
+}
+
+fn one_line(error: &anyhow::Error) -> String {
+    format!("{error:#}").replace('\n', " ")
 }
 
 /// `path` with symlinks resolved, even when its tail does not exist yet: the nearest
@@ -277,5 +403,58 @@ mod tests {
             fs::read_to_string(work.path().join("f.txt")).unwrap(),
             "one"
         );
+    }
+
+    #[tokio::test]
+    async fn a_nested_repository_is_saved_and_restored_with_the_checkpoint() {
+        let store = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        let sub = w.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("inner.txt"), "inner").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "-A"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "i",
+            ],
+        ] {
+            git::run(&sub, &args).await.unwrap();
+        }
+        fs::write(w.join("top.txt"), "top").unwrap();
+        let shadow = repo(store.path(), w);
+        let checkpoint = shadow.snapshot("prompt 1").await.unwrap();
+
+        fs::write(w.join("top.txt"), "top edited").unwrap();
+        fs::write(sub.join("inner.txt"), "inner edited").unwrap();
+        fs::write(sub.join("new.txt"), "new").unwrap();
+
+        let restored = shadow.restore(&checkpoint).await.unwrap();
+        assert_eq!(fs::read_to_string(w.join("top.txt")).unwrap(), "top");
+        assert_eq!(fs::read_to_string(sub.join("inner.txt")).unwrap(), "inner");
+        assert!(!sub.join("new.txt").exists());
+        let mut changes = restored.changes.clone();
+        changes.sort();
+        assert_eq!(
+            changes,
+            ["D\tsub/new.txt", "M\tsub/inner.txt", "M\ttop.txt"]
+        );
+        // The nested repository's own git directory is left alone.
+        assert!(git::run(&sub, &["rev-parse", "HEAD"]).await.is_ok());
+
+        shadow.restore(&restored.before).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(sub.join("inner.txt")).unwrap(),
+            "inner edited"
+        );
+        assert!(sub.join("new.txt").exists());
     }
 }

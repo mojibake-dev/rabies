@@ -14,6 +14,7 @@ impl Paths {
                 DirType::Plugins => base.join(".agents").join("plugins"),
                 DirType::Agents => base.join(".agents").join("agents"),
                 DirType::AgentsHome => base.join(".agents"),
+                DirType::ClaudeHome => base.join(".claude"),
             }
         } else {
             // NOTE: "Block" is kept here for backwards compatibility with existing
@@ -33,6 +34,10 @@ impl Paths {
                 DirType::Plugins => strategy.home_dir().join(".agents").join("plugins"),
                 DirType::Agents => strategy.home_dir().join(".agents").join("agents"),
                 DirType::AgentsHome => strategy.home_dir().join(".agents"),
+                DirType::ClaudeHome => std::env::var_os("CLAUDE_CONFIG_DIR")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .unwrap_or_else(|| strategy.home_dir().join(".claude")),
             }
         }
     }
@@ -69,6 +74,12 @@ impl Paths {
         Self::get_dir(DirType::AgentsHome)
     }
 
+    /// lysogen: Claude Code's directory, for its instruction files when lysogen's own are
+    /// missing: `CLAUDE_CONFIG_DIR` as Claude Code reads it, else `~/.claude`.
+    pub fn claude_home_dir() -> PathBuf {
+        Self::get_dir(DirType::ClaudeHome)
+    }
+
     pub fn in_agents_home_dir(subpath: &str) -> PathBuf {
         Self::agents_home_dir().join(subpath)
     }
@@ -93,6 +104,7 @@ enum DirType {
     Plugins,
     Agents,
     AgentsHome,
+    ClaudeHome,
 }
 
 #[cfg(test)]
