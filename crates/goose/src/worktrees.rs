@@ -95,7 +95,15 @@ impl WorktreeState {
         } else {
             git::run(
                 &self.repo,
-                &["worktree", "add", "-q", "-b", &self.branch, &path, &self.base],
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &self.branch,
+                    &path,
+                    &self.base,
+                ],
             )
             .await?;
         }
@@ -159,8 +167,11 @@ impl WorktreeState {
         if commits == 0 {
             return Ok(None);
         }
-        let stat = git::run(&self.repo, &["diff", "--shortstat", &self.base, &self.branch])
-            .await?;
+        let stat = git::run(
+            &self.repo,
+            &["diff", "--shortstat", &self.base, &self.branch],
+        )
+        .await?;
         let b = &self.branch;
         Ok(Some(format!(
             "Its work is on branch `{b}`: {commits} commit{} on top of {}{}. Merge it with \
@@ -187,7 +198,10 @@ impl WorktreeState {
     async fn commit(&self) -> Result<()> {
         let mut command = git::command();
         command.arg("-C").arg(&self.path);
-        if git::run(&self.path, &["config", "user.email"]).await.is_err() {
+        if git::run(&self.path, &["config", "user.email"])
+            .await
+            .is_err()
+        {
             for (key, value) in [
                 ("GIT_AUTHOR_NAME", "lysogen"),
                 ("GIT_AUTHOR_EMAIL", "lysogen@localhost"),
@@ -281,7 +295,11 @@ mod tests {
         assert!(note.contains("2 commits"), "{note}");
         assert!(!worktree.path.exists());
         assert!(!repo.path().join(".lysogen").exists());
-        let files = git_in(repo.path(), &["ls-tree", "-r", "--name-only", &worktree.branch]).await;
+        let files = git_in(
+            repo.path(),
+            &["ls-tree", "-r", "--name-only", &worktree.branch],
+        )
+        .await;
         assert!(files.contains("sub/committed.txt") && files.contains("sub/left.txt"));
         assert_eq!(git_in(repo.path(), &["status", "--porcelain"]).await, "");
 

@@ -432,15 +432,27 @@ const ISOLATION_DESCRIPTION: &str = "`worktree` runs each subagent in its own gi
      changes in your checkout are not in it. When the subagent finishes, its work is committed \
      to the branch and the result names the branch to merge. Ignored in plan mode.";
 
-/// Whether `params` ask for a worktree (lysogen).
+/// Whether `params` ask for a worktree (lysogen). A worktree is a checkout to change, so a
+/// subagent given one with an empty `extensions` list, and so no tools, is refused.
 fn isolated(params: &DelegateParams) -> Result<bool, String> {
-    match params.isolation.as_deref() {
-        None | Some("none") => Ok(false),
-        Some("worktree") => Ok(true),
-        Some(other) => Err(format!(
-            "'isolation' is `none` or `worktree`, not `{other}`"
-        )),
+    let worktree = match params.isolation.as_deref() {
+        None | Some("none") => false,
+        Some("worktree") => true,
+        Some(other) => {
+            return Err(format!(
+                "'isolation' is `none` or `worktree`, not `{other}`"
+            ))
+        }
+    };
+    if worktree && params.extensions.as_ref().is_some_and(Vec::is_empty) {
+        return Err(
+            "'isolation: worktree' gives the subagent a checkout to change, but an \
+                    empty 'extensions' list leaves it no tools to change it with. Omit \
+                    'extensions' to give it yours."
+                .to_string(),
+        );
     }
+    Ok(worktree)
 }
 
 fn max_delegation_depth() -> usize {
@@ -758,7 +770,7 @@ impl SummonClient {
                 "extensions": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Restrict every subagent's extensions by name. Omit to inherit the parent's."
+                    "description": "Restrict every subagent's extensions by name. Omit to inherit the parent's. An empty array leaves subagents no tools, which worktree stages refuse."
                 },
                 "provider": {"type": "string", "description": "Override LLM provider for every subagent."},
                 "model": {"type": "string", "description": "Override model for every subagent."},
@@ -2006,7 +2018,16 @@ mod tests {
         for args in [
             vec!["init", "-q"],
             vec!["add", "-A"],
-            vec!["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "one",
+            ],
         ] {
             crate::git::run(repo.path(), &args).await.unwrap();
         }
@@ -2015,7 +2036,7 @@ mod tests {
         ));
         let client =
             SummonClient::new(create_test_context_with_session_manager(manager.clone())).unwrap();
-        let delegate = |mode: GooseMode, dir: PathBuf| {
+        let delegate = |mode: GooseMode, dir: PathBuf, extensions: serde_json::Value| {
             let manager = manager.clone();
             let client = &client;
             async move {
@@ -2030,16 +2051,20 @@ mod tests {
                     .apply()
                     .await
                     .unwrap();
-                let args = serde_json::json!({
+                let mut args = serde_json::json!({
                     "instructions": "Edit a.txt",
                     "provider": "openai",
                     "model": "test-model",
-                    "extensions": [],
                     "working_dir": "child",
                     "isolation": "worktree"
                 });
-                let _env =
-                    env_lock::lock_env([("OPENAI_HOST", None), ("OPENAI_BASE_URL", Some("http://"))]);
+                if !extensions.is_null() {
+                    args["extensions"] = extensions;
+                }
+                let _env = env_lock::lock_env([
+                    ("OPENAI_HOST", None),
+                    ("OPENAI_BASE_URL", Some("http://")),
+                ]);
                 let result = client
                     .handle_delegate(&parent.id, &dir, args.as_object().cloned())
                     .await?;
@@ -2052,7 +2077,13 @@ mod tests {
         };
 
         let top = repo.path().canonicalize().unwrap();
-        let child = delegate(GooseMode::Auto, repo.path().to_path_buf()).await.unwrap();
+        let child = delegate(
+            GooseMode::Auto,
+            repo.path().to_path_buf(),
+            serde_json::Value::Null,
+        )
+        .await
+        .unwrap();
         let worktree = crate::session::WorktreeState::of(&child).unwrap();
         assert_eq!(worktree.repo, top);
         assert_eq!(worktree.branch, format!("lysogen/{}", child.id));
@@ -2061,20 +2092,42 @@ mod tests {
             top.join(".lysogen/worktrees").join(&child.id).join("child")
         );
         assert!(!worktree.path.exists(), "made when the subagent runs");
-        assert!(child.conversation.unwrap().iter().any(|message| {
-            message.as_concat_text().contains("your own git worktree")
-        }));
+        assert!(child
+            .conversation
+            .unwrap()
+            .iter()
+            .any(|message| { message.as_concat_text().contains("your own git worktree") }));
 
-        let planning = delegate(GooseMode::Plan, repo.path().to_path_buf()).await.unwrap();
+        let planning = delegate(
+            GooseMode::Plan,
+            repo.path().to_path_buf(),
+            serde_json::Value::Null,
+        )
+        .await
+        .unwrap();
         assert!(crate::session::WorktreeState::of(&planning).is_none());
         assert_eq!(planning.working_dir, top.join("child"));
 
         let plain = TempDir::new().unwrap();
         fs::create_dir(plain.path().join("child")).unwrap();
-        let error = delegate(GooseMode::Auto, plain.path().to_path_buf())
-            .await
-            .unwrap_err();
+        let error = delegate(
+            GooseMode::Auto,
+            plain.path().to_path_buf(),
+            serde_json::Value::Null,
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("not in a git repository"), "{error}");
+
+        // A worktree with no tools to change it is refused before anything is made.
+        let error = delegate(
+            GooseMode::Auto,
+            repo.path().to_path_buf(),
+            serde_json::json!([]),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("no tools"), "{error}");
     }
 
     #[tokio::test]

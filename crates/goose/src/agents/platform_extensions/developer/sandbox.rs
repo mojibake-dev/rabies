@@ -363,7 +363,9 @@ fn command(policy: SandboxPolicy, shell: &str, places: &Places) -> Option<tokio:
         ("E", &places.guarded_entries),
     ] {
         for (i, path) in paths.iter().enumerate() {
-            command.arg("-D").arg(format!("{prefix}{i}={}", path.display()));
+            command
+                .arg("-D")
+                .arg(format!("{prefix}{i}={}", path.display()));
         }
     }
     command.arg("-p").arg(profile).arg(shell);
@@ -406,7 +408,10 @@ mod tests {
         let workspace = profile(SandboxPolicy::Workspace, &counted(0, 0, 1)).unwrap();
         assert!(workspace.contains("/private/tmp"));
         let guard = workspace.find("(literal (param \"E0\"))").unwrap();
-        assert!(guard > workspace.rfind("(allow file-write*").unwrap(), "{workspace}");
+        assert!(
+            guard > workspace.rfind("(allow file-write*").unwrap(),
+            "{workspace}"
+        );
     }
 
     #[test]
@@ -587,7 +592,10 @@ mod tests {
                 (&repo, "echo elsewhere > .git/commondir"),
                 (&worktree, "echo 'gitdir: /private/tmp' > .git"),
                 (&worktree, "echo '[core]' >> ../../../.git/config"),
-                (&worktree, "echo elsewhere > ../../../.git/worktrees/w/commondir"),
+                (
+                    &worktree,
+                    "echo elsewhere > ../../../.git/worktrees/w/commondir",
+                ),
             ] {
                 if runs(SandboxPolicy::Workspace, dir, script).await {
                     tampered.push(script);
