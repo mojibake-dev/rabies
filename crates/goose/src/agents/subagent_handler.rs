@@ -207,7 +207,7 @@ fn spawn_run(
     })
 }
 
-/// Where a subagent's work went, after the outcome it reports (lysogen worktrees).
+/// Where a subagent's work went, after the outcome it reports (rabies worktrees).
 fn with_note(outcome: SubagentOutcome, note: Option<String>) -> SubagentOutcome {
     let Some(note) = note else {
         return outcome;

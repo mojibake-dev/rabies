@@ -1,3 +1,4 @@
+mod bat_art;
 mod builder;
 mod completion;
 pub mod editor;
@@ -5,11 +6,10 @@ mod elicitation;
 #[cfg(unix)]
 mod inbox;
 mod input;
-mod lysogen_ui;
 mod output;
 mod paste;
 mod program_status;
-mod strand;
+mod rabies_ui;
 pub mod streaming_buffer;
 mod task_execution_display;
 mod thinking;
@@ -658,7 +658,7 @@ impl CliSession {
         let history_manager = HistoryManager::new();
         history_manager.load(&mut editor);
 
-        // lysogen: peers can message this session; arrivals print above the prompt.
+        // rabies: peers can message this session; arrivals print above the prompt.
         #[cfg(unix)]
         let inbox = {
             use rustyline::ExternalPrinter as _;
@@ -891,7 +891,7 @@ impl CliSession {
     ) -> Result<()> {
         history.save(editor);
         let cwd = std::env::current_dir().unwrap_or_default();
-        self.push_message(lysogen_ui::message_with_mentions(content, &cwd));
+        self.push_message(rabies_ui::message_with_mentions(content, &cwd));
 
         let _provider = self.services.provider(&self.session_id).await?;
 
@@ -978,10 +978,10 @@ impl CliSession {
             cache.mode_changed = false;
             cache.mode
         };
-        self.handle_goose_mode(lysogen_ui::mode_label(mode)).await
+        self.handle_goose_mode(rabies_ui::mode_label(mode)).await
     }
 
-    /// lysogen's status line above the prompt, or upstream's context meter when the
+    /// rabies's status line above the prompt, or upstream's context meter when the
     /// status line is turned off. Also starts Shift+Tab from the session's mode.
     pub async fn display_status_line(&self) -> Result<()> {
         let provider = self.services.provider(&self.session_id).await?;
@@ -993,7 +993,7 @@ impl CliSession {
             goose::context_limit::get_context_limit(provider.as_ref(), &model_config.model_name)
                 .await?;
         let session = self.get_session().await.ok();
-        let info = lysogen_ui::StatusInfo {
+        let info = rabies_ui::StatusInfo {
             session_id: self.session_id.clone(),
             mode: session.as_ref().map_or(GooseMode::Auto, |s| s.goose_mode),
             provider: session
@@ -1020,7 +1020,7 @@ impl CliSession {
             cache.mode = info.mode;
             cache.mode_changed = false;
         }
-        match lysogen_ui::status_line(&info).await {
+        match rabies_ui::status_line(&info).await {
             Some(line) => {
                 println!("{line}");
                 Ok(())
@@ -1522,7 +1522,7 @@ impl CliSession {
         let mut prompted_credits_urls: HashSet<String> = HashSet::new();
         let mut has_prompted_elicitation = false;
         let mut thinking_header_shown = false;
-        // lysogen: the message streamed last, and whether it ended mid-line (text and tool
+        // rabies: the message streamed last, and whether it ended mid-line (text and tool
         // output stream without a trailing newline), so the next message starts on its own.
         let mut streamed: (Option<String>, bool) = (None, false);
         let mut output_limit = OutputTokenLimitTracker::default();
@@ -1843,7 +1843,7 @@ impl CliSession {
 
         if interactive {
             output::emit_attention_bell();
-            lysogen_ui::notify_done(
+            rabies_ui::notify_done(
                 run_started.elapsed(),
                 if failed {
                     "Failed"

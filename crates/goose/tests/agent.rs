@@ -1679,7 +1679,7 @@ mod tests {
                 _tools: &[Tool],
             ) -> Result<MessageStream, ProviderError> {
                 let count = self.call_count.fetch_add(1, Ordering::SeqCst);
-                // lysogen: the goal evaluator is a separate call; it judges the goal met.
+                // rabies: the goal evaluator is a separate call; it judges the goal met.
                 let text = if system_prompt.contains("goal evaluator") {
                     r#"{"verdict":"met","reason":"the sky is blue"}"#.to_string()
                 } else {

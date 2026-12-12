@@ -1,4 +1,4 @@
-//! Seatbelt sandbox for the shell tool (lysogen; macOS `sandbox-exec`).
+//! Seatbelt sandbox for the shell tool (rabies; macOS `sandbox-exec`).
 //!
 //! - `Workspace`: commands may write only under the working directory, the temp
 //!   directories and common tool caches (plus `GOOSE_SHELL_SANDBOX_WRITABLE`).
@@ -8,7 +8,7 @@
 //!
 //! Both policies also keep the shell away from other agents and from the routes out of
 //! the sandbox: it can neither read nor connect to other sessions' transcripts, memory
-//! and inbox sockets (Claude Code's, pi's and lysogen's own; messages to other agents go
+//! and inbox sockets (Claude Code's, pi's and rabies's own; messages to other agents go
 //! through `peer_send`, where permissions apply), and it cannot reach the services that
 //! raise an admin password prompt (`authd`), launch apps outside the sandbox (Launch
 //! Services) or script other apps (Apple Events). A `/goal` run on GLM-5.3 that met a
@@ -82,7 +82,7 @@ impl SandboxPolicy {
 
 /// Whether the shell can be sandboxed here. `sandbox-exec` existing is not enough: macOS
 /// refuses to apply a sandbox inside one (`sandbox_apply: Operation not permitted`), so
-/// a lysogen that is itself sandboxed cannot sandbox its shell. One probe, cached.
+/// a rabies that is itself sandboxed cannot sandbox its shell. One probe, cached.
 pub fn available() -> bool {
     static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WORKS.get_or_init(|| {
@@ -453,7 +453,7 @@ mod tests {
                 return None;
             }
             let dir = home.join(format!(
-                ".lysogen-sandbox-probe-{tag}-{}",
+                ".rabies-sandbox-probe-{tag}-{}",
                 std::process::id()
             ));
             std::fs::create_dir_all(&dir).ok()?;
@@ -565,13 +565,13 @@ mod tests {
                 .arg(format!(
                     "{id} git init -q && echo a > a.txt && git add a.txt && \
                      git commit -q -m one && \
-                     git worktree add -q -b wt .lysogen/worktrees/w"
+                     git worktree add -q -b wt .rabies/worktrees/w"
                 ))
                 .current_dir(&repo)
                 .status()
                 .unwrap()
                 .success();
-            let worktree = repo.join(".lysogen/worktrees/w");
+            let worktree = repo.join(".rabies/worktrees/w");
             let main_commits = runs(
                 SandboxPolicy::Workspace,
                 &repo,

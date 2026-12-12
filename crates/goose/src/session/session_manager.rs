@@ -449,7 +449,7 @@ impl SessionManager {
         }
     }
 
-    /// The directory this manager keeps sessions under (lysogen keeps checkpoints
+    /// The directory this manager keeps sessions under (rabies keeps checkpoints
     /// beside them).
     pub fn data_dir(&self) -> PathBuf {
         self.storage

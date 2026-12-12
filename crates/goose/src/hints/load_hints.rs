@@ -234,8 +234,8 @@ pub fn load_hint_files(
     hints
 }
 
-/// The files to read in `directory`: lysogen's own, or when it has none, Claude Code's
-/// files and its rules that always apply (lysogen).
+/// The files to read in `directory`: rabies's own, or when it has none, Claude Code's
+/// files and its rules that always apply (rabies).
 fn directory_files(directory: &Path, hints_filenames: &[String]) -> Vec<PathBuf> {
     let own: Vec<PathBuf> = hints_filenames
         .iter()
@@ -256,7 +256,7 @@ fn directory_files(directory: &Path, hints_filenames: &[String]) -> Vec<PathBuf>
 }
 
 /// The user-level files to read, each with the directory its imports must stay in:
-/// lysogen's own, or when there are none, Claude Code's (lysogen).
+/// rabies's own, or when there are none, Claude Code's (rabies).
 fn global_files(hints_filenames: &[String]) -> Vec<(PathBuf, PathBuf)> {
     let own: Vec<(PathBuf, PathBuf)> = global_hint_paths(hints_filenames)
         .into_iter()
@@ -281,7 +281,7 @@ fn global_files(hints_filenames: &[String]) -> Vec<(PathBuf, PathBuf)> {
 
 /// The Claude Code rules scoped to paths that apply here, for the files tool calls touch:
 /// the user's, globbed from the project's root, and those of each directory from the
-/// project's root down to `working_dir` that has none of lysogen's files (lysogen).
+/// project's root down to `working_dir` that has none of rabies's files (rabies).
 fn scoped_rules(working_dir: &Path, hints_filenames: &[String]) -> Vec<claude::Rule> {
     let git_root = find_git_root(working_dir);
     let mut rules = Vec::new();
@@ -916,7 +916,7 @@ End of hints"#;
 
     #[test]
     #[serial_test::serial]
-    fn claude_files_stand_in_where_lysogen_has_none() {
+    fn claude_files_stand_in_where_rabies_has_none() {
         let (temp_dir, project) = claude_project();
         let _root =
             env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_dir.path().to_str().unwrap()))]);

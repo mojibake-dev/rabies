@@ -1,10 +1,10 @@
-//! lysogen: checkpoints for `/rewind`. Before each prompt runs, the working directory is
+//! rabies: checkpoints for `/rewind`. Before each prompt runs, the working directory is
 //! snapshotted into a shadow git repository, the approach Gemini CLI and Cline take
 //! (<https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/checkpointing.md>).
-//! Because the snapshot is of the directory, not of lysogen's own edits, changes made
+//! Because the snapshot is of the directory, not of rabies's own edits, changes made
 //! through the shell come back too.
 //!
-//! There is one shadow repository per project, under lysogen's data directory, which the
+//! There is one shadow repository per project, under rabies's data directory, which the
 //! sandboxed shell can neither read nor write. Each session keeps its own index and ref,
 //! so sessions in one project share objects without colliding. The project's own `.git`
 //! is never touched, its `.gitignore` files are honored, and ignored files (build output,
@@ -13,7 +13,7 @@
 //! Git records a repository nested in the directory, a submodule for one, only as the
 //! commit it has checked out (<https://git-scm.com/docs/gitsubmodules>), so its files are
 //! snapshotted into a shadow repository of their own. The checkpoint's commit message
-//! names those snapshots, one `Lysogen-Nested: <commit> <path>` line each, and a restore
+//! names those snapshots, one `Rabies-Nested: <commit> <path>` line each, and a restore
 //! puts them back too.
 
 use std::collections::BTreeMap;
@@ -27,15 +27,15 @@ use crate::git;
 
 /// Excluded on top of the project's own ignore files: dependency and build directories
 /// that would make every snapshot huge in a project without a `.gitignore`, and the
-/// subagent worktrees under `.lysogen/`, whose work lives on their own branches.
+/// subagent worktrees under `.rabies/`, whose work lives on their own branches.
 const DEFAULT_EXCLUDES: &str =
-    "node_modules/\ntarget/\n.venv/\nvenv/\n__pycache__/\n.DS_Store\n/.lysogen/\n";
+    "node_modules/\ntarget/\n.venv/\nvenv/\n__pycache__/\n.DS_Store\n/.rabies/\n";
 /// A first snapshot that would hold more files than this is refused.
 pub const MAX_FILES: usize = 20_000;
 /// The commit-message line naming a nested repository's snapshot.
-const NESTED: &str = "Lysogen-Nested";
+const NESTED: &str = "Rabies-Nested";
 /// The line naming a nested repository that could not be snapshotted, and why.
-const SKIPPED: &str = "Lysogen-Nested-Skipped";
+const SKIPPED: &str = "Rabies-Nested-Skipped";
 
 pub struct ShadowRepo {
     store: PathBuf,
@@ -68,9 +68,9 @@ impl ShadowRepo {
         if work_tree == Path::new("/") || home.as_deref() == Some(work_tree.as_path()) {
             bail!("checkpoints are off in the home and root directories");
         }
-        // A rewind must never roll back lysogen's own data, the session database included.
+        // A rewind must never roll back rabies's own data, the session database included.
         if resolved(store.parent().unwrap_or(store)).starts_with(&work_tree) {
-            bail!("checkpoints are off where lysogen keeps its own data");
+            bail!("checkpoints are off where rabies keeps its own data");
         }
         let key = blake3::hash(work_tree.as_os_str().as_encoded_bytes()).to_hex();
         let git_dir = store.join(key.as_str().chars().take(16).collect::<String>());
@@ -95,10 +95,10 @@ impl ShadowRepo {
             // Nothing in the project's files may change what is stored.
             .args(["-c", "core.autocrlf=false", "-c", "gc.auto=0"])
             .env("GIT_INDEX_FILE", &self.index)
-            .env("GIT_AUTHOR_NAME", "lysogen")
-            .env("GIT_AUTHOR_EMAIL", "lysogen@localhost")
-            .env("GIT_COMMITTER_NAME", "lysogen")
-            .env("GIT_COMMITTER_EMAIL", "lysogen@localhost")
+            .env("GIT_AUTHOR_NAME", "rabies")
+            .env("GIT_AUTHOR_EMAIL", "rabies@localhost")
+            .env("GIT_COMMITTER_NAME", "rabies")
+            .env("GIT_COMMITTER_EMAIL", "rabies@localhost")
             .current_dir(&self.work_tree);
         command
     }
@@ -371,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn a_project_holding_lysogen_data_is_refused() {
+    fn a_project_holding_rabies_data_is_refused() {
         let work = tempfile::tempdir().unwrap();
         let store = work.path().join("data").join("checkpoints");
         assert!(ShadowRepo::new(&store, "s", work.path()).is_err());

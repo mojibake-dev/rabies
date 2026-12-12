@@ -1,4 +1,4 @@
-# lysogen
+# rabies
 
 Project workspace scaffolded by `/incept`.
 

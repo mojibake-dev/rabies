@@ -11,7 +11,7 @@ use rmcp::model::Tool;
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
-/// Plan mode (lysogen): tools annotated read-only run; the shell runs only where it can
+/// Plan mode (rabies): tools annotated read-only run; the shell runs only where it can
 /// be sandboxed read-only; subagent tools run, since their sessions inherit plan mode;
 /// session notes may be written; `present_plan` always asks, since approving it is
 /// approving the plan; everything else is refused. User permission rules are not

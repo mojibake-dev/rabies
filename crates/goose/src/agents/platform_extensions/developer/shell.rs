@@ -300,7 +300,7 @@ impl ShellTool {
         if policy != SandboxPolicy::Off && !sandbox::available() {
             return Self::error_result(
                 "This command must run in the shell sandbox (plan mode is read-only), and \
-                 the sandbox is not available here: either this system has none, or lysogen \
+                 the sandbox is not available here: either this system has none, or rabies \
                  is itself running inside a sandbox, which macOS will not nest.",
                 None,
             );

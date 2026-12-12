@@ -1,4 +1,4 @@
-//! lysogen: a checkpoint before every prompt, and `/rewind` to go back to one.
+//! rabies: a checkpoint before every prompt, and `/rewind` to go back to one.
 //!
 //! - Each user prompt (the kickoff of a turn) snapshots the working directory first
 //!   (see [`crate::checkpoints`]), recorded in the session against that prompt.

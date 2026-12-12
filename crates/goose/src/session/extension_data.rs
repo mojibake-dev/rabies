@@ -102,10 +102,10 @@ impl TodoState {
 pub struct GoalState {
     pub goal: Option<String>,
     pub grind: Option<String>,
-    /// lysogen: how the active goal is going, as the independent evaluator sees it.
+    /// rabies: how the active goal is going, as the independent evaluator sees it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<GoalProgress>,
-    /// lysogen: how the last goal ended, for `/goal` with no goal active.
+    /// rabies: how the last goal ended, for `/goal` with no goal active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_outcome: Option<GoalOutcome>,
 }
@@ -142,7 +142,7 @@ impl GoalState {
     }
 }
 
-/// lysogen: the checkpoint taken before each prompt, for `/rewind`.
+/// rabies: the checkpoint taken before each prompt, for `/rewind`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CheckpointState {
     pub entries: Vec<Checkpoint>,
@@ -174,7 +174,7 @@ impl CheckpointState {
     }
 }
 
-/// lysogen: the git worktree a subagent runs in (see [`crate::worktrees`]).
+/// rabies: the git worktree a subagent runs in (see [`crate::worktrees`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorktreeState {
     /// The top of the checkout the worktree was made from.
@@ -197,7 +197,7 @@ impl WorktreeState {
     }
 }
 
-/// Plan mode (lysogen): the mode a session was in before it entered plan mode, so
+/// Plan mode (rabies): the mode a session was in before it entered plan mode, so
 /// approving a plan returns there instead of guessing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlanState {

@@ -33,7 +33,7 @@ pub enum GooseMode {
     #[strum(message = "Ask only for sensitive tool calls")]
     SmartApprove,
     /// Read-only investigation that ends in a plan the user approves before anything
-    /// changes (lysogen).
+    /// changes (rabies).
     #[strum(message = "Read-only: investigate, then present a plan for approval")]
     Plan,
 }

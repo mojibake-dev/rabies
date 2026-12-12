@@ -1,4 +1,4 @@
-//! lysogen: the independent goal check behind `/goal`. After every turn a separate,
+//! rabies: the independent goal check behind `/goal`. After every turn a separate,
 //! tool-less model call reads the conversation and judges whether the goal's condition
 //! holds, so the model doing the work is not the one deciding it is done. This follows
 //! Claude Code's `/goal` (<https://code.claude.com/docs/en/goal>).
@@ -15,7 +15,7 @@ use crate::providers::base::Provider;
 
 /// The longest condition `/goal` accepts, in characters.
 pub const MAX_CONDITION_CHARS: usize = 4000;
-/// Goal turns in a row without a tool call before lysogen stops looping.
+/// Goal turns in a row without a tool call before rabies stops looping.
 pub const IDLE_TURN_CAP: usize = 3;
 /// How much of the conversation the evaluator reads, newest first, in characters.
 const TRANSCRIPT_BUDGET: usize = 60_000;
@@ -23,7 +23,8 @@ const TEXT_CLIP: usize = 4_000;
 const TOOL_ARGS_CLIP: usize = 600;
 const TOOL_RESULT_CLIP: usize = 3_000;
 
-pub const EVALUATOR_SYSTEM: &str = "You are lysogen's goal evaluator. A coding agent is working \
+pub const EVALUATOR_SYSTEM: &str =
+    "You are the goal evaluator in rabies. A coding agent is working \
 toward a goal its user set. You do not do the work and you cannot run tools: you read the \
 transcript and judge whether the goal's condition holds right now.
 

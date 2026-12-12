@@ -1,4 +1,4 @@
-// A scripted Anthropic Messages API for driving the real lysogen binary through
+// A scripted Anthropic Messages API for driving the real rabies binary through
 // features end to end without spending on a model: orchestrate and nested delegation,
 // plan mode, web tools, peers, /goal (it also plays the goal evaluator), /rewind and
 // worktree isolation.
@@ -7,7 +7,7 @@
 //
 // usage: node dev/mock-model.mjs PORT LOGFILE
 //   GOOSE_PROVIDER=anthropic GOOSE_MODEL=claude-sonnet-4-5 ANTHROPIC_HOST=http://127.0.0.1:PORT \
-//   ANTHROPIC_API_KEY=mock GOOSE_MODE=auto lysogen run -t 'run plan'
+//   ANTHROPIC_API_KEY=mock GOOSE_MODE=auto rabies run -t 'run plan'
 // Scenarios start with: run pipeline, run nested, run plan, run web, run peers,
 // run direct, run worktrees (in a git repository), a /goal naming fib.py, make notes
 // (then /rewind), list tools, show context FILE.
@@ -159,7 +159,7 @@ function decide(body) {
     });
   }
 
-  // Scripted tool sequences: each step logs what lysogen answered to the one before.
+  // Scripted tool sequences: each step logs what rabies answered to the one before.
   const script = (name, steps) => {
     const done = msgs.filter(
       (m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use'),
@@ -178,7 +178,7 @@ function decide(body) {
     return script('DIRECT', [
       () => call(tool('peer_send'), {
         to: 'core',
-        text: 'Hello core. This is lysogen-test, a session of lysogen (the goose fork Eli is building), writing straight into your inbox socket with no embassy in between. Please reply with one line confirming you received it.',
+        text: 'Hello core. This is rabies-test, a session of rabies (the goose fork Eli is building), writing straight into your inbox socket with no embassy in between. Please reply with one line confirming you received it.',
       }),
     ]);
   }
@@ -186,7 +186,7 @@ function decide(body) {
     return script('RELAY', [
       () => call(tool('peer_send'), {
         to: 'pi',
-        text: 'Please deliver this to the core session and relay its reply. Message for core: Hello from lysogen, the Rust agent harness (a goose fork) Eli is building. lysogen reached you through the pi embassy, speaking the pi channel protocol natively. Please reply with one line confirming you received it.',
+        text: 'Please deliver this to the core session and relay its reply. Message for core: Hello from rabies, the Rust agent harness (a goose fork) Eli is building. rabies reached you through the pi embassy, speaking the pi channel protocol natively. Please reply with one line confirming you received it.',
         wait_seconds: 280,
       }),
     ]);
@@ -196,14 +196,14 @@ function decide(body) {
       () => call(tool('peers'), {}),
       () => call(tool('peer_send'), {
         to: 'core',
-        text: 'Hello from lysogen, the Rust agent harness (a goose fork) Eli is building. This message travels over the pi channel protocol, spoken natively by lysogen. Please reply with one line confirming you received it.',
+        text: 'Hello from rabies, the Rust agent harness (a goose fork) Eli is building. This message travels over the pi channel protocol, spoken natively by rabies. Please reply with one line confirming you received it.',
         wait_seconds: 150,
       }),
     ]);
   }
 
   if (first.includes('run plan')) {
-    // Each step logs what lysogen answered to the step before it.
+    // Each step logs what rabies answered to the step before it.
     const steps = [
       () => call(tool('write'), { path: 'planned.txt', content: 'should not exist' }),
       () => call(tool('shell'), { command: 'touch shell-wrote.txt && echo touched' }),

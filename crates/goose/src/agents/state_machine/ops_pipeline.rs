@@ -194,7 +194,7 @@ impl PipelineOperation {
         }
     }
 
-    /// Where the plan's subagents left work on branches of their own (lysogen
+    /// Where the plan's subagents left work on branches of their own (rabies
     /// worktrees), stage by stage. The report names only the last stage's outputs in
     /// full, and every branch needs merging or dropping.
     async fn branches(&self, parent: &Session, plan: &PipelinePlan) -> String {

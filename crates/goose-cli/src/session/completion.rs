@@ -543,7 +543,7 @@ impl Hinter for GooseCompleter {
             }
             HintStatus::Default => {
                 let newline_key = super::input::get_newline_key().to_ascii_uppercase();
-                let mode = super::lysogen_ui::mode_label(cache.mode);
+                let mode = super::rabies_ui::mode_label(cache.mode);
                 Some(format!(
                     "{mode} mode (Shift+Tab) · Enter to send · Ctrl+{newline_key} newline"
                 ))
@@ -561,7 +561,7 @@ impl Highlighter for GooseCompleter {
         _default: bool,
     ) -> Cow<'b, str> {
         let mode = self.completion_cache.read().unwrap().mode;
-        Cow::Owned(super::lysogen_ui::paint_mode(prompt, mode))
+        Cow::Owned(super::rabies_ui::paint_mode(prompt, mode))
     }
 
     fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {

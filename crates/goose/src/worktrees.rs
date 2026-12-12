@@ -1,8 +1,8 @@
-//! lysogen: a git worktree per subagent, for `isolation: "worktree"` on `delegate` and on
+//! rabies: a git worktree per subagent, for `isolation: "worktree"` on `delegate` and on
 //! `orchestrate` stages, so subagents that edit files in parallel never share a checkout.
 //! The layout follows Claude Code's (<https://code.claude.com/docs/en/worktrees>): the
-//! worktree is `.lysogen/worktrees/<id>` at the top of the checkout, on a new branch
-//! `lysogen/<id>` made from that checkout's `HEAD`.
+//! worktree is `.rabies/worktrees/<id>` at the top of the checkout, on a new branch
+//! `rabies/<id>` made from that checkout's `HEAD`.
 //!
 //! A worktree exists only while its subagent runs. When the run ends, whatever is left
 //! uncommitted is committed to the branch and the worktree is removed. The work comes
@@ -19,9 +19,9 @@ use crate::git;
 pub use crate::session::WorktreeState;
 
 /// Where worktrees go, relative to the top of the checkout.
-const DIR: &str = ".lysogen/worktrees";
+const DIR: &str = ".rabies/worktrees";
 /// The line in the repository's `info/exclude` that keeps them out of `git status`.
-const EXCLUDE: &str = "/.lysogen/";
+const EXCLUDE: &str = "/.rabies/";
 
 /// Worktrees are added and removed one at a time, whatever the repository.
 static LOCK: Mutex<()> = Mutex::const_new(());
@@ -61,7 +61,7 @@ impl Checkout {
         let state = WorktreeState {
             repo: self.top.clone(),
             path,
-            branch: format!("lysogen/{name}"),
+            branch: format!("rabies/{name}"),
             base: self.base.clone(),
         };
         (state, working_dir)
@@ -136,7 +136,7 @@ impl WorktreeState {
             }
             let path = self.path.to_string_lossy();
             git::run(&self.repo, &["worktree", "remove", "--force", &path]).await?;
-            // `.lysogen/worktrees` and `.lysogen`, when nothing else is in them.
+            // `.rabies/worktrees` and `.rabies`, when nothing else is in them.
             for dir in self.path.ancestors().skip(1).take(2) {
                 let _ = std::fs::remove_dir(dir);
             }
@@ -194,7 +194,7 @@ impl WorktreeState {
     }
 
     /// Commits the staged leftovers as the user when git knows who that is, else as
-    /// lysogen.
+    /// rabies.
     async fn commit(&self) -> Result<()> {
         let mut command = git::command();
         command.arg("-C").arg(&self.path);
@@ -203,21 +203,21 @@ impl WorktreeState {
             .is_err()
         {
             for (key, value) in [
-                ("GIT_AUTHOR_NAME", "lysogen"),
-                ("GIT_AUTHOR_EMAIL", "lysogen@localhost"),
-                ("GIT_COMMITTER_NAME", "lysogen"),
-                ("GIT_COMMITTER_EMAIL", "lysogen@localhost"),
+                ("GIT_AUTHOR_NAME", "rabies"),
+                ("GIT_AUTHOR_EMAIL", "rabies@localhost"),
+                ("GIT_COMMITTER_NAME", "rabies"),
+                ("GIT_COMMITTER_EMAIL", "rabies@localhost"),
             ] {
                 command.env(key, value);
             }
         }
-        let message = format!("lysogen: work left uncommitted on {}", self.branch);
+        let message = format!("rabies: work left uncommitted on {}", self.branch);
         git::output(command, &["commit", "-q", "--no-verify", "-m", &message]).await?;
         Ok(())
     }
 }
 
-/// Keeps `.lysogen/` out of `git status` in every checkout of the repository at `repo`.
+/// Keeps `.rabies/` out of `git status` in every checkout of the repository at `repo`.
 async fn exclude(repo: &Path) -> Result<()> {
     let common = git::run(
         repo,
@@ -239,7 +239,7 @@ async fn exclude(repo: &Path) -> Result<()> {
     };
     std::fs::write(
         &file,
-        format!("{text}{separator}# lysogen: subagent worktrees\n{EXCLUDE}\n"),
+        format!("{text}{separator}# rabies: subagent worktrees\n{EXCLUDE}\n"),
     )?;
     Ok(())
 }
@@ -278,8 +278,8 @@ mod tests {
         let repo = repo().await;
         let checkout = Checkout::of(&repo.path().join("sub")).await.unwrap();
         let (worktree, working_dir) = checkout.worktree("20261211_3");
-        assert!(working_dir.ends_with(".lysogen/worktrees/20261211_3/sub"));
-        assert_eq!(worktree.branch, "lysogen/20261211_3");
+        assert!(working_dir.ends_with(".rabies/worktrees/20261211_3/sub"));
+        assert_eq!(worktree.branch, "rabies/20261211_3");
 
         worktree.ensure().await.unwrap();
         assert!(working_dir.join("a.txt").exists());
@@ -294,7 +294,7 @@ mod tests {
         let note = worktree.settle().await;
         assert!(note.contains("2 commits"), "{note}");
         assert!(!worktree.path.exists());
-        assert!(!repo.path().join(".lysogen").exists());
+        assert!(!repo.path().join(".rabies").exists());
         let files = git_in(
             repo.path(),
             &["ls-tree", "-r", "--name-only", &worktree.branch],

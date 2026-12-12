@@ -1,4 +1,4 @@
-//! Peer messaging (lysogen): message the other agents on this machine by writing into
+//! Peer messaging (rabies): message the other agents on this machine by writing into
 //! their inbox sockets directly. Every agent here has one, and every message is one
 //! JSON line on a fresh connection.
 //!
@@ -13,7 +13,7 @@
 //! - pi sessions: the pi inbox, `~/.pi/inbox/<pid>.sock`, one line `{"from","text"}`.
 //!
 //! Replies are not read on the connection: the receiver sends them to the reply
-//! address, this lysogen session's own inbox (`~/.pi/inbox/<pid>.sock`, which reads
+//! address, this rabies session's own inbox (`~/.pi/inbox/<pid>.sock`, which reads
 //! both formats), where they show up like any other message.
 //!
 //! A peer's message is a request between agents, never the user's approval.
@@ -82,7 +82,7 @@ fn home_dir(parts: &[&str]) -> Option<PathBuf> {
     Some(path)
 }
 
-/// This lysogen process's own inbox, the address replies come back to, when it is open.
+/// This rabies process's own inbox, the address replies come back to, when it is open.
 pub fn own_inbox() -> Option<PathBuf> {
     home_dir(&[".pi", "inbox", &format!("{}.sock", std::process::id())])
         .filter(|path| path.exists())
@@ -189,7 +189,7 @@ fn claude_inbox(pid: u32) -> Option<PathBuf> {
         .find(|path| path.exists())
 }
 
-/// Live pi sessions (and other lysogen sessions): inbox sockets whose pid still runs.
+/// Live pi sessions (and other rabies sessions): inbox sockets whose pid still runs.
 async fn pi_sessions() -> Vec<u32> {
     let Some(dir) = home_dir(&[".pi", "inbox"]) else {
         return Vec::new();
@@ -211,7 +211,7 @@ async fn pi_sessions() -> Vec<u32> {
             .output()
             .await
             .is_ok_and(|output| output.status.success());
-        // This lysogen session's own inbox is not a peer.
+        // This rabies session's own inbox is not a peer.
         if alive && pid != std::process::id() {
             pids.push(pid);
         }
@@ -267,7 +267,7 @@ impl PeersClient {
             Tool::new(
                 PEERS_TOOL_NAME.to_string(),
                 "List the agents on this machine you can message: Claude Code sessions (by \
-                 name) and pi or lysogen sessions (by pid)."
+                 name) and pi or rabies sessions (by pid)."
                     .to_string(),
                 empty.as_object().unwrap().clone(),
             )
@@ -281,7 +281,7 @@ impl PeersClient {
             Tool::new(
                 PEER_SEND_TOOL_NAME.to_string(),
                 "Message another agent on this machine through its inbox: a Claude Code \
-                 session by name or id, a pi or lysogen session as `pi:<pid>`, or a `uds:` \
+                 session by name or id, a pi or rabies session as `pi:<pid>`, or a `uds:` \
                  address a message came from. Replies arrive in this session's inbox later."
                     .to_string(),
                 schema.as_object().unwrap().clone(),

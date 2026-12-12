@@ -1,4 +1,4 @@
-//! lysogen: how lysogen runs git itself, for checkpoints and subagent worktrees. Nothing
+//! rabies: how rabies runs git itself, for checkpoints and subagent worktrees. Nothing
 //! from the user's or the repository's git setup that runs code may run here: no hooks,
 //! no fsmonitor, and no commit signing, whose prompt would hang a subagent's handoff.
 

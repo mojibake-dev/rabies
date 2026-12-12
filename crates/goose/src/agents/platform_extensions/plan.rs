@@ -1,4 +1,4 @@
-//! Plan mode (lysogen). While a session is in `GooseMode::Plan`, every turn carries a
+//! Plan mode (rabies). While a session is in `GooseMode::Plan`, every turn carries a
 //! reminder that only reading is allowed, and `present_plan` is the way out. The
 //! permission inspector makes `present_plan` always ask: approving the call is
 //! approving the plan, and the session goes back to the mode it was in before

@@ -138,7 +138,7 @@ pub(crate) fn build_state_machine(
     // Compaction precedes everything that reacts to an assistant reply, so it
     // harvests the in-band summary before tool execution, steering, or turn-end
     // logic sees it. Bang-shell turns never reach the model, so they go first.
-    // lysogen: the checkpoint for `/rewind` is taken before anything in the turn can
+    // rabies: the checkpoint for `/rewind` is taken before anything in the turn can
     // change a file, bang-shell commands included.
     let mut operations: Vec<Arc<dyn Operation<Session, GooseEffect> + '_>> = vec![
         Arc::new(CheckpointOperation::new(

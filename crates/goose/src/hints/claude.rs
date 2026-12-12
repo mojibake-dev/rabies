@@ -1,4 +1,4 @@
-//! lysogen: Claude Code's instruction files, read as a fallback. Wherever lysogen looks for
+//! rabies: Claude Code's instruction files, read as a fallback. Wherever rabies looks for
 //! its own context files (`.goosehints`, `AGENTS.md`, or `CONTEXT_FILE_NAMES`) and finds
 //! none, it reads what Claude Code would read in that place instead. This is how Codex
 //! treats `project_doc_fallback_filenames`: each place follows one convention, its own

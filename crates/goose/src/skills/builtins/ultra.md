@@ -48,7 +48,7 @@ Subagents may delegate one level further themselves; do not plan on it.
 
 When the pipeline's report arrives, check it against anything you can cheaply
 confirm, then answer the user. If it lists branches, merge the ones that hold up
-(`git merge lysogen/<id>`), resolve conflicts, run the tests, and delete the merged
-branches (`git branch -d lysogen/<id>`); tell the user which you merged and which you
+(`git merge rabies/<id>`), resolve conflicts, run the tests, and delete the merged
+branches (`git branch -d rabies/<id>`); tell the user which you merged and which you
 left. Lead with the result. Say plainly which subagents failed or were skipped and
 what that leaves unknown. Do not pad the answer with the pipeline's mechanics.

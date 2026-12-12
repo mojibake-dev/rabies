@@ -76,7 +76,7 @@ impl From<ServePlatform> for GoosePlatform {
 }
 
 #[derive(Parser)]
-#[command(name = "lysogen", author, version, display_name = "", about, long_about = None)]
+#[command(name = "rabies", author, version, display_name = "", about, long_about = None)]
 pub struct Cli {
     #[command(subcommand)]
     command: Option<Command>,

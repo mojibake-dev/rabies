@@ -488,7 +488,7 @@ impl TestPipeline {
     }
 
     /// A pipeline on a fresh user session in `working_dir`, sharing this one's API and
-    /// data directory (lysogen: checkpoints only run for user sessions).
+    /// data directory (rabies: checkpoints only run for user sessions).
     pub(super) async fn new_user_session(&self, working_dir: std::path::PathBuf) -> Result<Self> {
         let source_session = self.session().await?;
         let session = self

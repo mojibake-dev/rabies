@@ -126,7 +126,7 @@ impl RetryOperation {
                     });
                     Message::assistant().with_text(format!(
                         "Goal set. After each turn an independent check decides whether this \
-                         holds, and lysogen keeps working until it does (`/goal clear` stops it):\n\n> {condition}"
+                         holds, and Lyssa keeps working until it does (`/goal clear` stops it):\n\n> {condition}"
                     ))
                 }
                 Err(why) => {
@@ -246,7 +246,7 @@ impl RetryOperation {
                 if idle >= goal_check::IDLE_TURN_CAP {
                     let warning = emit.message(notice(format!(
                         "Goal not yet met ({reason}), and the last {idle} goal turns called no \
-                         tools, so lysogen stopped looping. The goal is still set: send a \
+                         tools, so rabies stopped looping. The goal is still set: send a \
                          message to continue, or run /goal clear."
                     )));
                     return yielded_with([GooseEffect::extension_state(&state)?, warning.into()]);

@@ -1,4 +1,4 @@
-//! Native web tools (lysogen): `web_search` against a SearXNG instance and `web_fetch`
+//! Native web tools (rabies): `web_search` against a SearXNG instance and `web_fetch`
 //! for reading a page as markdown.
 //!
 //! Configuration (config file or environment):
@@ -92,7 +92,7 @@ impl WebClient {
                 .to_string(),
             );
         let http = reqwest::Client::builder()
-            .user_agent(concat!("lysogen/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("rabies/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self {

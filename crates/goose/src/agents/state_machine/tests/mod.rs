@@ -537,7 +537,7 @@ async fn goal_loop_stops_when_turns_call_no_tools() -> Result<()> {
 
     pipeline.run(["/goal ship it"]).await?;
 
-    // Three idle turns, each judged, then lysogen hands control back.
+    // Three idle turns, each judged, then rabies hands control back.
     assert_eq!(api.call_count(), 6);
     assert_eq!(pipeline.get_goal().await.as_deref(), Some("ship it"));
     let progress = crate::session::GoalState::of(&pipeline.session().await?)

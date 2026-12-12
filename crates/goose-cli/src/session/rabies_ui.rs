@@ -1,4 +1,4 @@
-//! lysogen's terminal UX, kept in one module so upstream merges stay small: mode labels
+//! rabies's terminal UX, kept in one module so upstream merges stay small: mode labels
 //! and colors for Shift+Tab, the status line, the done notification, edit diffs and
 //! @file mentions.
 
@@ -61,7 +61,7 @@ impl StatusInfo {
 
     /// What a status line command reads on stdin: the fields of Claude Code's
     /// `statusLine` input that apply here, so the same script works for both, plus
-    /// lysogen's mode and context.
+    /// rabies's mode and context.
     pub fn to_json(&self) -> Value {
         json!({
             "session_id": self.session_id,
@@ -219,7 +219,7 @@ pub fn notify_done(elapsed: Duration, outcome: &str) {
                 "-e",
                 "on run argv",
                 "-e",
-                "display notification (item 1 of argv) with title \"lysogen\"",
+                "display notification (item 1 of argv) with title \"rabies\"",
                 "-e",
                 "end run",
                 &message,
@@ -387,11 +387,11 @@ mod tests {
     fn branch_comes_from_head() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
-        std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/lysogen\n").unwrap();
+        std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/rabies\n").unwrap();
         std::fs::create_dir_all(dir.path().join("src/deep")).unwrap();
         assert_eq!(
             git_branch(&dir.path().join("src/deep")).as_deref(),
-            Some("lysogen")
+            Some("rabies")
         );
     }
 

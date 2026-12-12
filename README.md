@@ -1,12 +1,13 @@
-# lysogen
+# rabies
 
 A fork of [goose](https://github.com/aaif-goose/goose), the open source agent from
-the Agentic AI Foundation, with features from Claude Code added to its CLI. It runs any model goose runs. Development and live tests use GLM-5.3 through
-OpenRouter.
+the Agentic AI Foundation, with features from Claude Code added to its CLI. rabies
+is the harness, and the agent in it is called Lyssa. It runs any model goose runs.
+Development and live tests use GLM-5.3 through OpenRouter.
 
 Everything goose does still works the same way. Its
 [documentation](https://goose-docs.ai/docs/quickstart) covers providers,
-extensions, recipes and the rest. This file covers only what lysogen changes.
+extensions, recipes and the rest. This file covers only what rabies changes.
 
 ## What it adds
 
@@ -37,17 +38,17 @@ extensions, recipes and the rest. This file covers only what lysogen changes.
   - The semantics follow
     [Claude Code's `/goal`](https://code.claude.com/docs/en/goal).
 - **Checkpoints and `/rewind`.** Before each prompt, the working directory is
-  snapshotted into a shadow git repository under lysogen's data directory.
+  snapshotted into a shadow git repository under rabies's data directory.
   - `/rewind` lists the checkpoints.
   - `/rewind N` restores files and conversation to before prompt N.
   - `/rewind N code` and `/rewind N chat` restore only one of the two.
   - `/rewind undo` reverses the last rewind.
 
-  The snapshot is of the directory, not of lysogen's own edits, so changes made
+  The snapshot is of the directory, not of rabies's own edits, so changes made
   through the shell come back too. The project's `.git` and its ignored files are
   left alone. A nested repository, such as a submodule, gets a snapshot of its own,
   and a restore covers it too.
-- **Claude Code's instruction files as a fallback.** Where lysogen finds no
+- **Claude Code's instruction files as a fallback.** Where rabies finds no
   `.goosehints` or `AGENTS.md`, it reads the files Claude Code would read in the
   same place:
   - `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md` in each directory;
@@ -63,7 +64,7 @@ extensions, recipes and the rest. This file covers only what lysogen changes.
   The `/ultra` and `/deep-research` skills are built on it.
 - **Worktree isolation.** `isolation: "worktree"` on `delegate`, or on an
   `orchestrate` stage, gives each subagent its own git worktree. The worktree lives at
-  `.lysogen/worktrees/<id>`, on a new branch `lysogen/<id>` made from `HEAD`, so
+  `.rabies/worktrees/<id>`, on a new branch `rabies/<id>` made from `HEAD`, so
   parallel subagents can edit the same files.
   - When a subagent finishes, its leftover changes are committed to its branch and
     the worktree is removed, along with any build output inside it.
@@ -75,7 +76,7 @@ extensions, recipes and the rest. This file covers only what lysogen changes.
 - **Peer messaging.**
   - `peers` lists the Claude Code and pi sessions on this machine.
   - `peer_send` writes into their inbox sockets.
-  - An interactive lysogen session listens on `~/.pi/inbox/<pid>.sock` for replies
+  - An interactive rabies session listens on `~/.pi/inbox/<pid>.sock` for replies
     and new messages.
   - A peer's message reaches the model as a request from another agent, never as the
     user's approval.
@@ -85,22 +86,22 @@ extensions, recipes and the rest. This file covers only what lysogen changes.
   - a bell and a macOS notification after long turns;
   - diffs for edits;
   - `@file` mentions;
-  - a startup strand of DNA seeded from the session id.
+  - a bat at startup, beside the session info.
 
 ## Install
 
 Building needs the Rust toolchain pinned in `rust-toolchain.toml`.
 
 ```sh
-git clone https://github.com/mojibake-dev/lysogen
-cd lysogen
-cargo install --path crates/goose-cli --bin lysogen --locked
-lysogen configure
-lysogen session
+git clone https://github.com/mojibake-dev/rabies
+cd rabies
+cargo install --path crates/goose-cli --bin rabies --locked
+rabies configure
+rabies session
 ```
 
-The binary is `lysogen`. Config lives in `~/.config/lysogen/config.yaml` and
-sessions in `~/.local/share/lysogen`. Both are kept apart from an installed goose.
+The binary is `rabies`. Config lives in `~/.config/rabies/config.yaml` and
+sessions in `~/.local/share/rabies`. Both are kept apart from an installed goose.
 
 A debug build plus the test binaries takes about 20 GB in `target/`. Run
 `cargo clean` when you are done.
@@ -145,13 +146,13 @@ more than 20,000 files.
   is covered by Zheng et al., [arXiv:2306.05685](https://arxiv.org/abs/2306.05685).
 - **Worktrees** follow Claude Code's layout
   ([worktrees](https://code.claude.com/docs/en/worktrees)), but end differently.
-  Claude Code keeps a worktree that holds work. lysogen commits that work to the
+  Claude Code keeps a worktree that holds work. rabies commits that work to the
   branch and removes the worktree, so the branch is the one handoff, and build
   output doesn't pile up on disk. Each worktree is a plain
   [`git worktree`](https://git-scm.com/docs/git-worktree).
 - **Git metadata in the sandbox.** Codex keeps all of `.git` read-only
   ([source](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/permissions.rs)),
-  which rules out commits. lysogen guards only what git executes or follows: config,
+  which rules out commits. rabies guards only what git executes or follows: config,
   hooks, the `.git` entry, and `commondir` and `gitdir`.
 - **Checkpoints** use a shadow git repository, as
   [Gemini CLI](https://www.geminicli.com/docs/cli/checkpointing) and Cline do. Each
@@ -162,7 +163,7 @@ more than 20,000 files.
   checkpoint's commit message names those snapshots.
 - **Instruction files** fall back the way Codex's `project_doc_fallback_filenames`
   does ([AGENTS.md](https://learn.chatgpt.com/docs/agent-configuration/agents-md)):
-  each place follows one convention, lysogen's own first. What Claude Code reads
+  each place follows one convention, rabies's own first. What Claude Code reads
   follows its [memory docs](https://code.claude.com/docs/en/memory).
 - **`orchestrate`** is a workflow in the sense of Anthropic's
   [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents).
@@ -186,17 +187,17 @@ more than 20,000 files.
   checkouts of a superproject
   ([git-worktree](https://git-scm.com/docs/git-worktree#_bugs)), so a worktree of a
   repository with submodules has them empty.
-- Headless runs (`lysogen run`) have no inbox, so they can't receive replies.
+- Headless runs (`rabies run`) have no inbox, so they can't receive replies.
 
-lysogen changes the core library and the CLI. The desktop app in `ui/` is goose's,
+rabies changes the core library and the CLI. The desktop app in `ui/` is goose's,
 and it isn't built or tested here.
 
 ## Upstream
 
 The `upstream` remote is `aaif-goose/goose`. Its history is merged in, not
-squashed, so `git diff upstream/main...master` lists every change lysogen makes
+squashed, so `git diff upstream/main...master` lists every change rabies makes
 to goose, and `git merge upstream/main` takes a newer goose. New code goes in its
-own modules where possible, marked `lysogen` in their headers, to keep merges
+own modules where possible, marked `rabies` in their headers, to keep merges
 small.
 
 `dev/mock-model.mjs` is a scripted stand-in for the Anthropic API. It drives the
@@ -204,5 +205,5 @@ real binary through these features without a paid model.
 
 ## License
 
-Apache-2.0, as goose is. See [LICENSE](LICENSE). lysogen is a modified version of
+Apache-2.0, as goose is. See [LICENSE](LICENSE). rabies is a modified version of
 goose; the [Upstream](#upstream) section shows how to list the changes.

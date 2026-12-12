@@ -23,9 +23,9 @@ impl Paths {
             let strategy = choose_app_strategy(AppStrategyArgs {
                 top_level_domain: "Block".to_string(),
                 author: "Block".to_string(),
-                app_name: "lysogen".to_string(),
+                app_name: "rabies".to_string(),
             })
-            .expect("lysogen requires a home dir");
+            .expect("rabies requires a home dir");
 
             match dir_type {
                 DirType::Config => strategy.config_dir(),
@@ -74,7 +74,7 @@ impl Paths {
         Self::get_dir(DirType::AgentsHome)
     }
 
-    /// lysogen: Claude Code's directory, for its instruction files when lysogen's own are
+    /// rabies: Claude Code's directory, for its instruction files when rabies's own are
     /// missing: `CLAUDE_CONFIG_DIR` as Claude Code reads it, else `~/.claude`.
     pub fn claude_home_dir() -> PathBuf {
         Self::get_dir(DirType::ClaudeHome)

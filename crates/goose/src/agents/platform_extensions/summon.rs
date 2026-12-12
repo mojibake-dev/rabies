@@ -66,7 +66,7 @@ pub struct DelegateParams {
     pub context: Option<String>,
     pub working_dir: Option<String>,
     pub resume: Option<String>,
-    /// lysogen: `worktree` runs the subagent in its own git worktree.
+    /// rabies: `worktree` runs the subagent in its own git worktree.
     pub isolation: Option<String>,
 }
 
@@ -85,7 +85,7 @@ pub struct StageParams {
     pub name: String,
     pub tasks: Option<Vec<String>>,
     pub each: Option<String>,
-    /// lysogen: `worktree` gives each subagent of the stage its own git worktree.
+    /// rabies: `worktree` gives each subagent of the stage its own git worktree.
     pub isolation: Option<String>,
 }
 
@@ -432,7 +432,7 @@ const ISOLATION_DESCRIPTION: &str = "`worktree` runs each subagent in its own gi
      changes in your checkout are not in it. When the subagent finishes, its work is committed \
      to the branch and the result names the branch to merge. Ignored in plan mode.";
 
-/// Whether `params` ask for a worktree (lysogen). A worktree is a checkout to change, so a
+/// Whether `params` ask for a worktree (rabies). A worktree is a checkout to change, so a
 /// subagent given one with an empty `extensions` list, and so no tools, is refused.
 fn isolated(params: &DelegateParams) -> Result<bool, String> {
     let worktree = match params.isolation.as_deref() {
@@ -2006,7 +2006,7 @@ mod tests {
         Ok(())
     }
 
-    /// lysogen: `isolation: "worktree"` records a worktree at the same place in a new
+    /// rabies: `isolation: "worktree"` records a worktree at the same place in a new
     /// checkout and tells the subagent; nothing is checked out until it runs.
     #[tokio::test]
     #[serial]
@@ -2086,10 +2086,10 @@ mod tests {
         .unwrap();
         let worktree = crate::session::WorktreeState::of(&child).unwrap();
         assert_eq!(worktree.repo, top);
-        assert_eq!(worktree.branch, format!("lysogen/{}", child.id));
+        assert_eq!(worktree.branch, format!("rabies/{}", child.id));
         assert_eq!(
             child.working_dir,
-            top.join(".lysogen/worktrees").join(&child.id).join("child")
+            top.join(".rabies/worktrees").join(&child.id).join("child")
         );
         assert!(!worktree.path.exists(), "made when the subagent runs");
         assert!(child
