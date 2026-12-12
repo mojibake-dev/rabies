@@ -2,19 +2,20 @@ use std::collections::HashMap;
 
 use anstream::println;
 use console::style;
+use goose::glyphs::{COG, FILE, INBOX, INFO, SEARCH, WARN};
 use goose::recipe::{Recipe, BUILT_IN_RECIPE_DIR_PARAM};
 
 pub fn print_recipe_explanation(recipe: &Recipe) {
     println!(
         "{} {}",
-        style("🔍 Loading recipe:").bold().green(),
+        style(format!("{SEARCH} Loading recipe:")).bold().green(),
         style(&recipe.title).green()
     );
-    println!("{}", style("📄 Description:").bold());
+    println!("{}", style(format!("{FILE} Description:")).bold());
     println!("   {}", recipe.description);
     if let Some(params) = &recipe.parameters {
         if !params.is_empty() {
-            println!("{}", style("⚙️  Recipe Parameters:").bold());
+            println!("{}", style(format!("{COG} Recipe Parameters:")).bold());
             for param in params {
                 let default_display = match &param.default {
                     Some(val) => format!(" (default: {})", val),
@@ -52,21 +53,23 @@ pub fn print_required_parameters_for_template(
     if !params_for_template.is_empty() {
         println!(
             "{}",
-            style("📥 Parameters used to load this recipe:").bold()
+            style(format!("{INBOX} Parameters used to load this recipe:")).bold()
         );
         print_parameters_with_values(params_for_template)
     }
     if !missing_params.is_empty() {
         println!(
             "{}",
-            style("🔴 Missing parameters in the command line if you want to run the recipe:")
-                .bold()
+            style(format!(
+                "{WARN} Missing parameters in the command line if you want to run the recipe:"
+            ))
+            .bold()
         );
         for param in missing_params.iter() {
             println!("   - {}", param);
         }
         println!(
-            "📩 {}:",
+            "{INFO} {}:",
             style("Please provide the following parameters in the command line if you want to run the recipe:").bold()
         );
         println!("  {}", missing_parameters_command_line(missing_params));

@@ -229,19 +229,30 @@ pub fn hide_thinking() {
 pub fn show_loading_extensions_background() {
     eprintln!(
         "  {}",
-        style("⏳ loading extensions in background...").dim()
+        style(format!(
+            "{} loading extensions in background...",
+            goose::glyphs::HOURGLASS
+        ))
+        .dim()
     );
 }
 
 pub fn show_waiting_for_extensions() {
     eprintln!(
         "  {}",
-        style("⏳ waiting for extensions to finish loading...").dim()
+        style(format!(
+            "{} waiting for extensions to finish loading...",
+            goose::glyphs::HOURGLASS
+        ))
+        .dim()
     );
 }
 
 pub fn show_extensions_ready() {
-    eprintln!("  {}", style("✓ extensions ready").green());
+    eprintln!(
+        "  {}",
+        style(format!("{} extensions ready", goose::glyphs::CHECK)).green()
+    );
 }
 
 pub fn show_extension_failures(failures: &[ExtensionFailure]) {
@@ -249,15 +260,17 @@ pub fn show_extension_failures(failures: &[ExtensionFailure]) {
         eprintln!(
             "{}",
             style(format!(
-                "  ⚠ Failed to start extension '{}' ({}), continuing without it",
-                failure.label, failure.error
+                "  {} Failed to start extension '{}' ({}), continuing without it",
+                goose::glyphs::WARN,
+                failure.label,
+                failure.error
             ))
             .yellow()
         );
         eprintln!(
             "{}",
             style(format!(
-                "    Hint: ask goose to help debug the '{}' extension",
+                "    Hint: ask Lyssa to help debug the '{}' extension",
                 failure.label
             ))
             .dim()
@@ -1585,7 +1598,7 @@ fn set_terminal_title() {
     // Sanitize: strip control characters (ESC, BEL, etc.) to prevent terminal escape injection
     let sanitized: String = dir_name.chars().filter(|c| !c.is_control()).collect();
     // OSC 0 sets the terminal window/tab title
-    print!("\x1b]0;🦇 {}\x07", sanitized);
+    print!("\x1b]0;rabies · {}\x07", sanitized);
     let _ = std::io::stdout().flush();
 }
 

@@ -5,6 +5,7 @@ use goose::recipe::RECIPE_FILE_EXTENSIONS;
 use serde::{Deserialize, Serialize};
 
 use goose::config::paths::Paths;
+use goose::glyphs::{DOWNLOAD, PACKAGE};
 use goose::recipe::read_recipe_file_content::RecipeFile;
 use goose::subprocess::{git_command, SubprocessExt};
 use std::fs;
@@ -35,7 +36,7 @@ pub fn retrieve_recipe_from_github(
     recipe_repo_full_name: &str,
 ) -> Result<RecipeFile> {
     println!(
-        "📦 Looking for recipe \"{}\" in github repo: {}",
+        "{PACKAGE} Looking for recipe \"{}\" in github repo: {}",
         recipe_name, recipe_repo_full_name
     );
     ensure_gh_authenticated()?;
@@ -78,7 +79,7 @@ fn read_recipe_file(download_dir: &Path) -> Result<(String, PathBuf)> {
         if candidate_file_path.exists() {
             let content = fs::read_to_string(&candidate_file_path)?;
             println!(
-                "⬇️  Retrieved recipe file: {}",
+                "{DOWNLOAD} Retrieved recipe file: {}",
                 candidate_file_path
                     .strip_prefix(download_dir)
                     .unwrap()
@@ -305,7 +306,7 @@ fn discover_github_recipes(repo: &str) -> Result<Vec<RecipeInfo>> {
         .args(["api", &format!("repos/{}/contents", repo)])
         .set_no_window()
         .output()
-        .map_err(|e| anyhow!("Failed to fetch repository contents using 'gh api' command (executed when GOOSE_RECIPE_GITHUB_REPO is configured). This requires GitHub CLI (gh) to be installed and authenticated. Error: {}", e))?;
+        .map_err(|e| anyhow!("Failed to fetch repository contents using 'gh api' command (executed when RABIES_RECIPE_GITHUB_REPO is configured). This requires GitHub CLI (gh) to be installed and authenticated. Error: {}", e))?;
 
     if !output.status.success() {
         let error_msg = String::from_utf8_lossy(&output.stderr);

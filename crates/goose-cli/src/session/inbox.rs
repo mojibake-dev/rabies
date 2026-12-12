@@ -270,7 +270,7 @@ pub fn notice(message: &PeerMessage) -> String {
     }
     format!(
         "{} {}: {} {}",
-        console::style("✉").cyan(),
+        console::style(goose::glyphs::MAIL).cyan(),
         console::style(&message.from).bold(),
         preview,
         console::style("(Enter to hand it to the model)").dim()

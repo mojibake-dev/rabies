@@ -157,7 +157,7 @@ pub enum RoamCommand {
     /// Serve this node's agent to accepted peers over ACP.
     ///
     /// Only peers whose key you have accepted (`roam peers accept`) can connect.
-    /// Each connected peer gets goose's full ACP surface — it drives its own
+    /// Each connected peer gets rabies's full ACP surface: it drives its own
     /// sessions (new/list/load/prompt) backed by this node's session store.
     Share {
         /// Builtin extensions to load into the hosted agent.
@@ -217,7 +217,7 @@ pub enum RoamCommand {
     /// remote agent. Point Zed or any other ACP client at it
     /// and the remote agent behaves as if it were running locally.
     ///
-    /// Defaults to stdio (for a client that spawns `goose roam bridge ...` as a
+    /// Defaults to stdio (for a client that spawns `rabies roam bridge ...` as a
     /// subprocess). Use `--listen` to accept a single TCP connection instead.
     Bridge {
         /// A saved peer nickname (see `roam peers`) or a `goose+roam://...` card.
@@ -263,7 +263,7 @@ pub enum PeersCommand {
     },
     /// Accept inbound connections from a peer's key. The target is a saved
     /// nickname or a `goose+roam://...` card (which is also saved to the address
-    /// book). An accepted peer gets goose's full ACP surface.
+    /// book). An accepted peer gets rabies's full ACP surface.
     Accept {
         /// A saved nickname or a `goose+roam://...` card.
         target: String,
@@ -347,8 +347,8 @@ async fn handle_id(qr: bool) -> Result<()> {
     eprintln!("  endpoint id : {}", card.endpoint_id);
     eprintln!("  fingerprint : {}", card.fingerprint());
     eprintln!();
-    eprintln!("the peer adds it with:  goose roam peers add '<card>' <name>");
-    eprintln!("and accepts you with:   goose roam peers accept <name>");
+    eprintln!("the peer adds it with:  rabies roam peers add '<card>' <name>");
+    eprintln!("and accepts you with:   rabies roam peers accept <name>");
     node.shutdown().await?;
     Ok(())
 }
@@ -445,7 +445,7 @@ async fn handle_peers(command: PeersCommand) -> Result<()> {
                 decoded.endpoint_id,
                 decoded.fingerprint()
             );
-            eprintln!("accept connections from it with: goose roam peers accept {name}");
+            eprintln!("accept connections from it with: rabies roam peers accept {name}");
             Ok(())
         }
         PeersCommand::Accept { target, name } => {
@@ -465,7 +465,7 @@ async fn handle_peers(command: PeersCommand) -> Result<()> {
                     let rec = book.get(&target).ok_or_else(|| {
                         anyhow::anyhow!(
                             "no saved peer `{target}` and it is not a card; add it first with \
-                             `goose roam peers add`"
+                             `rabies roam peers add`"
                         )
                     })?;
                     rec.card.clone()
@@ -482,7 +482,7 @@ async fn handle_peers(command: PeersCommand) -> Result<()> {
             )?;
             eprintln!("accepting connections from {}", card.endpoint_id);
             eprintln!("verify the fingerprint out of band: {}", card.fingerprint());
-            eprintln!("a running `goose roam share` picks this up on the next connection");
+            eprintln!("a running `rabies roam share` picks this up on the next connection");
             Ok(())
         }
         PeersCommand::Revoke { target } => {
@@ -520,7 +520,7 @@ async fn handle_peers(command: PeersCommand) -> Result<()> {
                 trust.allowed_keys().into_iter().collect();
             let peers = book.list();
             if peers.is_empty() && accepted.is_empty() {
-                eprintln!("no saved peers; add one with `goose roam peers add '<card>' <name>`");
+                eprintln!("no saved peers; add one with `rabies roam peers add '<card>' <name>`");
                 return Ok(());
             }
             println!("{:<16} {:<8} ENDPOINT ID", "NAME", "ACCEPT");
@@ -634,7 +634,7 @@ pub(crate) fn try_acquire_roam_lock_owner() -> Result<Option<std::fs::File>> {
 
 pub(crate) fn try_acquire_roam_lock() -> Result<std::fs::File> {
     try_acquire_roam_lock_owner()?.ok_or_else(|| {
-        anyhow::anyhow!("another goose process is already running the roaming endpoint")
+        anyhow::anyhow!("another rabies process is already running the roaming endpoint")
     })
 }
 
@@ -672,7 +672,7 @@ async fn handle_share(
     if accepted_count == 0 {
         eprintln!(
             "warning: no peers are accepted yet — no one can connect.\n\
-             Accept a peer's key first: goose roam peers accept <name|card>"
+             Accept a peer's key first: rabies roam peers accept <name|card>"
         );
     }
 
@@ -745,7 +745,7 @@ fn resolve_card(target: &str) -> Result<ConnectionCard> {
     match book.get(target) {
         Some(rec) => Ok(rec.card.clone()),
         None => anyhow::bail!(
-            "no saved peer named `{target}` (and it is not a card); see `goose roam peers`"
+            "no saved peer named `{target}` (and it is not a card); see `rabies roam peers`"
         ),
     }
 }

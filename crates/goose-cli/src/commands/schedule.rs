@@ -1,5 +1,9 @@
 use anyhow::{bail, Context, Result};
 use goose::agents::{StateMachineServices, StateMachineServicesConfig};
+use goose::glyphs::{
+    BOLT, BULB, CALENDAR, CALENDAR_MONTH, CALENDAR_WEEK, CHECK, CLOCK, PAUSE, PENCIL, PLAY, STOP,
+    WARN, WRENCH,
+};
 use goose::scheduler::{
     get_default_scheduled_recipes_dir, get_default_scheduler_storage_path, ScheduledJob, Scheduler,
     SchedulerError,
@@ -20,11 +24,11 @@ fn validate_cron_expression(cron: &str) -> Result<()> {
     match parts.len() {
         5 => {
             // Standard 5-field cron (minute hour day month weekday)
-            println!("✅ Using standard 5-field cron format: {}", cron);
+            println!("{CHECK} Using standard 5-field cron format: {}", cron);
         }
         6 => {
             // 6-field cron with seconds (second minute hour day month weekday)
-            println!("✅ Using 6-field cron format with seconds: {}", cron);
+            println!("{CHECK} Using 6-field cron format with seconds: {}", cron);
         }
         1 if cron.starts_with('@') => {
             // Shorthand expressions like @hourly, @daily, etc.
@@ -38,17 +42,17 @@ fn validate_cron_expression(cron: &str) -> Result<()> {
                 "@hourly",
             ];
             if valid_shorthands.contains(&cron) {
-                println!("✅ Using cron shorthand: {}", cron);
+                println!("{CHECK} Using cron shorthand: {}", cron);
             } else {
                 println!(
-                    "⚠️  Unknown cron shorthand '{}'. Valid options: {}",
+                    "{WARN} Unknown cron shorthand '{}'. Valid options: {}",
                     cron,
                     valid_shorthands.join(", ")
                 );
             }
         }
         _ => {
-            println!("⚠️  Unusual cron format detected: '{}'", cron);
+            println!("{WARN} Unusual cron format detected: '{}'", cron);
             println!("   Common formats:");
             println!("   - 5 fields: '0 * * * *' (minute hour day month weekday)");
             println!("   - 6 fields: '0 0 * * * *' (second minute hour day month weekday)");
@@ -58,7 +62,7 @@ fn validate_cron_expression(cron: &str) -> Result<()> {
 
     // Provide examples for common scheduling needs
     if cron == "* * * * *" {
-        println!("⚠️  This will run every minute! Did you mean:");
+        println!("{WARN} This will run every minute! Did you mean:");
         println!("   - '0 * * * *' for every hour?");
         println!("   - '0 0 * * *' for every day?");
     }
@@ -155,11 +159,11 @@ pub async fn handle_schedule_list() -> Result<()> {
         println!("Scheduled Jobs:");
         for job in jobs {
             let status = if job.currently_running {
-                "🟢 RUNNING"
+                format!("{PLAY} RUNNING")
             } else if job.paused {
-                "⏸️  PAUSED"
+                format!("{PAUSE} PAUSED")
             } else {
-                "⏹️  IDLE"
+                format!("{STOP} IDLE")
             };
 
             println!(
@@ -273,7 +277,7 @@ pub async fn handle_schedule_run_now(schedule_id: String) -> Result<()> {
 pub async fn handle_schedule_services_status() -> Result<()> {
     println!("Service management has been removed as Temporal scheduler is no longer supported.");
     println!(
-        "The built-in scheduler runs within the goose process and requires no external services."
+        "The built-in scheduler runs within the rabies process and requires no external services."
     );
     Ok(())
 }
@@ -281,40 +285,40 @@ pub async fn handle_schedule_services_status() -> Result<()> {
 pub async fn handle_schedule_services_stop() -> Result<()> {
     println!("Service management has been removed as Temporal scheduler is no longer supported.");
     println!(
-        "The built-in scheduler runs within the goose process and requires no external services."
+        "The built-in scheduler runs within the rabies process and requires no external services."
     );
     Ok(())
 }
 
 pub async fn handle_schedule_cron_help() -> Result<()> {
-    println!("📅 Cron Expression Guide for goose Scheduler");
-    println!("===========================================\\n");
+    println!("{CALENDAR} Cron Expression Guide for the rabies Scheduler");
+    println!("================================================\n");
 
-    println!("🕐 HOURLY SCHEDULES (Most Common Request):");
+    println!("{CLOCK} HOURLY SCHEDULES (Most Common Request):");
     println!("  0 * * * *       - Every hour at minute 0 (e.g., 1:00, 2:00, 3:00...)");
     println!("  30 * * * *      - Every hour at minute 30 (e.g., 1:30, 2:30, 3:30...)");
     println!("  0 */2 * * *     - Every 2 hours at minute 0 (e.g., 2:00, 4:00, 6:00...)");
     println!("  0 */3 * * *     - Every 3 hours at minute 0 (e.g., 3:00, 6:00, 9:00...)");
-    println!("  @hourly         - Every hour (same as \"0 * * * *\")\\n");
+    println!("  @hourly         - Every hour (same as \"0 * * * *\")\n");
 
-    println!("📅 DAILY SCHEDULES:");
+    println!("{CALENDAR} DAILY SCHEDULES:");
     println!("  0 9 * * *       - Every day at 9:00 AM");
     println!("  30 14 * * *     - Every day at 2:30 PM");
     println!("  0 0 * * *       - Every day at midnight");
-    println!("  @daily          - Every day at midnight\\n");
+    println!("  @daily          - Every day at midnight\n");
 
-    println!("📆 WEEKLY SCHEDULES:");
+    println!("{CALENDAR_WEEK} WEEKLY SCHEDULES:");
     println!("  0 9 * * 1       - Every Monday at 9:00 AM");
     println!("  0 17 * * 5      - Every Friday at 5:00 PM");
     println!("  0 0 * * 0       - Every Sunday at midnight");
-    println!("  @weekly         - Every Sunday at midnight\\n");
+    println!("  @weekly         - Every Sunday at midnight\n");
 
-    println!("🗓️  MONTHLY SCHEDULES:");
+    println!("{CALENDAR_MONTH} MONTHLY SCHEDULES:");
     println!("  0 9 1 * *       - First day of every month at 9:00 AM");
     println!("  0 0 15 * *      - 15th of every month at midnight");
-    println!("  @monthly        - First day of every month at midnight\\n");
+    println!("  @monthly        - First day of every month at midnight\n");
 
-    println!("📝 CRON FORMAT:");
+    println!("{PENCIL} CRON FORMAT:");
     println!("  Standard 5-field: minute hour day month weekday");
     println!("  ┌───────────── minute (0 - 59)");
     println!("  │ ┌─────────── hour (0 - 23)");
@@ -322,29 +326,29 @@ pub async fn handle_schedule_cron_help() -> Result<()> {
     println!("  │ │ │ ┌─────── month (1 - 12)");
     println!("  │ │ │ │ ┌───── day of week (0 - 7, Sunday = 0 or 7)");
     println!("  │ │ │ │ │");
-    println!("  * * * * *\\n");
+    println!("  * * * * *\n");
 
-    println!("🔧 SPECIAL CHARACTERS:");
+    println!("{WRENCH} SPECIAL CHARACTERS:");
     println!("  *     - Any value (every minute, hour, day, etc.)");
     println!("  */n   - Every nth interval (*/5 = every 5 minutes)");
     println!("  n-m   - Range (1-5 = 1,2,3,4,5)");
-    println!("  n,m   - List (1,3,5 = 1 or 3 or 5)\\n");
+    println!("  n,m   - List (1,3,5 = 1 or 3 or 5)\n");
 
-    println!("⚡ SHORTHAND EXPRESSIONS:");
+    println!("{BOLT} SHORTHAND EXPRESSIONS:");
     println!("  @yearly   - Once a year (0 0 1 1 *)");
     println!("  @monthly  - Once a month (0 0 1 * *)");
     println!("  @weekly   - Once a week (0 0 * * 0)");
     println!("  @daily    - Once a day (0 0 * * *)");
-    println!("  @hourly   - Once an hour (0 * * * *)\\n");
+    println!("  @hourly   - Once an hour (0 * * * *)\n");
 
-    println!("💡 EXAMPLES:");
+    println!("{BULB} EXAMPLES:");
     println!(
-        "  goose schedule add --schedule-id hourly-report --cron \"0 * * * *\" --recipe-source report.yaml"
+        "  rabies schedule add --schedule-id hourly-report --cron \"0 * * * *\" --recipe-source report.yaml"
     );
     println!(
-        "  goose schedule add --schedule-id daily-backup --cron \"@daily\" --recipe-source backup.yaml"
+        "  rabies schedule add --schedule-id daily-backup --cron \"@daily\" --recipe-source backup.yaml"
     );
-    println!("  goose schedule add --schedule-id weekly-summary --cron \"0 9 * * 1\" --recipe-source summary.yaml");
+    println!("  rabies schedule add --schedule-id weekly-summary --cron \"0 9 * * 1\" --recipe-source summary.yaml");
 
     Ok(())
 }

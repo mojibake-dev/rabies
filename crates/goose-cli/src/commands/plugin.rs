@@ -9,7 +9,7 @@ pub fn handle_plugin_install(url: &str, auto_update: bool) -> Result<()> {
 
     println!(
         "{} Installed {} plugin '{}' ({})",
-        style("✓").green(),
+        style(goose::glyphs::CHECK).green(),
         install.format,
         style(&install.name).bold(),
         install.version
@@ -24,7 +24,7 @@ pub fn handle_plugin_update(name: &str) -> Result<()> {
 
     println!(
         "{} Updated {} plugin '{}' ({})",
-        style("✓").green(),
+        style(goose::glyphs::CHECK).green(),
         install.format,
         style(&install.name).bold(),
         install.version

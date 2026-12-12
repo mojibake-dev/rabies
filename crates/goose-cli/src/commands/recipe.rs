@@ -1,5 +1,6 @@
 use anyhow::Result;
 use console::style;
+use goose::glyphs::{CHECK, CROSS};
 use goose::recipe::validate_recipe::validate_recipe_template_from_file;
 use std::collections::HashMap;
 
@@ -13,11 +14,11 @@ pub fn handle_validate(recipe_name: &str) -> Result<()> {
     validate_recipe_template_from_file(&recipe_file).map_err(|err| {
         anyhow::anyhow!(
             "{} recipe file is invalid: {}",
-            style("✗").red().bold(),
+            style(CROSS).red().bold(),
             err
         )
     })?;
-    println!("{} recipe file is valid", style("✓").green().bold());
+    println!("{} recipe file is valid", style(CHECK).green().bold());
     Ok(())
 }
 
@@ -27,7 +28,7 @@ pub fn handle_deeplink(recipe_name: &str, params: &[String]) -> Result<String> {
         Ok((deeplink_url, recipe)) => {
             println!(
                 "{} Generated deeplink for: {}",
-                style("✓").green().bold(),
+                style(CHECK).green().bold(),
                 recipe.title
             );
             println!("{}", deeplink_url);
@@ -36,7 +37,7 @@ pub fn handle_deeplink(recipe_name: &str, params: &[String]) -> Result<String> {
         Err(err) => {
             println!(
                 "{} Failed to encode recipe: {}",
-                style("✗").red().bold(),
+                style(CROSS).red().bold(),
                 err
             );
             Err(err)
@@ -70,7 +71,7 @@ where
                 writeln!(
                     out,
                     "{} Opened recipe '{}' in Goose Desktop",
-                    style("✓").green().bold(),
+                    style(CHECK).green().bold(),
                     recipe.title
                 )?;
                 Ok(())
@@ -79,7 +80,7 @@ where
                 writeln!(
                     out,
                     "{} Failed to open recipe in Goose Desktop: {}",
-                    style("✗").red().bold(),
+                    style(CROSS).red().bold(),
                     err
                 )?;
                 writeln!(out, "Generated deeplink: {}", deeplink_url)?;
@@ -91,7 +92,7 @@ where
             writeln!(
                 out,
                 "{} Failed to encode recipe: {}",
-                style("✗").red().bold(),
+                style(CROSS).red().bold(),
                 err
             )?;
             Err(err)
