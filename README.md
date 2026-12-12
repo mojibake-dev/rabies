@@ -1,91 +1,167 @@
-<div align="center">
+# lysogen
 
-# Open Intelligence Kit (oi-kit) and goose
+A fork of [goose](https://github.com/aaif-goose/goose), the open source agent from
+the Agentic AI Foundation, with features from Claude Code added to its CLI. It runs any model goose runs. Development and live tests use GLM-5.3 through
+OpenRouter.
 
-_Build agents that run anywhere with oi-kit._
+Everything goose does still works the same way. Its
+[documentation](https://goose-docs.ai/docs/quickstart) covers providers,
+extensions, recipes and the rest. This file covers only what lysogen changes.
 
-<p align="center">
-  <a href="https://opensource.org/licenses/Apache-2.0"
-    ><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg"></a>
-  <a href="https://discord.gg/n8R5VaWDAn"
-    ><img src="https://img.shields.io/discord/1287729918100246654?logo=discord&logoColor=white&label=Join+Us&color=blueviolet" alt="Discord"></a>
-  <a href="https://github.com/aaif-goose/goose/actions/workflows/ci.yml"
-     ><img src="https://img.shields.io/github/actions/workflow/status/aaif-goose/goose/ci.yml?branch=main" alt="CI"></a>
-  <a href="https://insights.linuxfoundation.org/project/goose"><img src="https://insights.linuxfoundation.org/api/badge/health-score?project=goose"></a>
-  <a href="https://repology.org/project/goose-cli/versions"><img src="https://repology.org/badge/tiny-repos/goose-cli.svg" alt="Packaging status"></a>
-</p>
+## What it adds
 
-<a href="https://trendshift.io/repositories/25298?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-25298" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/25298" alt="aaif-goose%2Fgoose | Trendshift" width="250" height="55"/></a>
+- **Plan mode.** This is a fourth mode beside `auto`, `approve` and `smart_approve`.
+  The agent may read, search and run the shell read-only. It leaves through
+  `present_plan`, and approving that call approves the plan. The session then goes
+  back to the mode it came from. Shift+Tab at the prompt cycles the modes. With the
+  Claude Code and Codex providers, plan mode maps to their own plan mode and
+  read-only sandbox.
+- **A sandboxed shell (macOS).** Shell commands run under Seatbelt
+  (`sandbox-exec`).
+  - Writes are limited to the working directory, the temp directories, tool caches
+    and any paths you add. Dotfiles, keys and launch agents can't be written.
+  - In plan mode there is no writing and no network.
+  - In every mode the shell can neither read nor connect to other agents' sessions
+    or inbox sockets. It also can't reach `authd` (admin password prompts), Launch
+    Services or Apple Events.
+- **`/goal`.** `/goal <condition>` keeps the agent working across turns. After each
+  turn, a separate evaluator judges the condition met, not met or impossible. The
+  evaluator is a model call with no tools that sees only the transcript.
+  - The evaluator's reason steers the next turn.
+  - The loop stops after three turns without a tool call.
+  - A condition that needs root, a password, someone's approval or a way around the
+    sandbox counts as impossible.
+  - The semantics follow
+    [Claude Code's `/goal`](https://code.claude.com/docs/en/goal).
+- **Checkpoints and `/rewind`.** Before each prompt, the working directory is
+  snapshotted into a shadow git repository under lysogen's data directory.
+  - `/rewind` lists the checkpoints.
+  - `/rewind N` restores files and conversation to before prompt N.
+  - `/rewind N code` and `/rewind N chat` restore only one of the two.
+  - `/rewind undo` reverses the last rewind.
 
-</div>
+  The snapshot is of the directory, not of lysogen's own edits, so changes made
+  through the shell come back too. The project's `.git` and its ignored files are
+  left alone.
+- **`orchestrate`.** This subagent tool runs a fixed pipeline. Stages run in order,
+  and the subagents within a stage run in parallel. Each stage gets the outputs of
+  the stage before it. No model turn decides what runs next, and the parent hears
+  back once, after the last stage. Subagents may delegate one level further down.
+  The `/ultra` and `/deep-research` skills are built on it.
+- **Web tools.** `web_search` queries a SearXNG instance. `web_fetch` returns a page
+  as markdown.
+- **Peer messaging.**
+  - `peers` lists the Claude Code and pi sessions on this machine.
+  - `peer_send` writes into their inbox sockets.
+  - An interactive lysogen session listens on `~/.pi/inbox/<pid>.sock` for replies
+    and new messages.
+  - A peer's message reaches the model as a request from another agent, never as the
+    user's approval.
+- **Terminal.** The rest of the CLI changes are smaller:
+  - a status line showing mode, model, context use, cost and the active goal; a
+    command of your own can replace it;
+  - a bell and a macOS notification after long turns;
+  - diffs for edits;
+  - `@file` mentions;
+  - a startup strand of DNA seeded from the session id.
 
+## Install
 
-[oi-kit](https://goose-docs.ai/docs/oi-kit/) provides the reusable Rust components for building agents. [goose](https://goose-docs.ai/docs/quickstart) is a complete agent built with oi-kit: use its desktop app or CLI, or make it the agent backend for your own application over ACP.
+Building needs the Rust toolchain pinned in `rust-toolchain.toml`.
 
-Both live in this repository. goose is part of the [Agentic AI Foundation (AAIF)](https://aaif.io/) at the Linux Foundation.
-
-## Build with oi-kit
-
-Compose an agent from a state machine, operations, tools, model providers, and context management. Your application owns the interface, policies, and storage.
-
-- **Control how the agent works.** Compose operations for tool execution, approvals, compaction, and your application's own behavior.
-- **Resume from saved state.** Supply your own storage and let the state machine determine what to do next from the persisted conversation.
-- **Run in different environments.** Use the core runtime in native applications, on servers, or in WebAssembly hosts.
-- **Run models in-process.** Load supported local models directly, without Ollama or a separate inference server, with control over model loading and inference.
-
-Rust exposes the full agent runtime. Python and Kotlin bindings currently cover model providers, streaming, and conversation compaction. oi-kit is in alpha; use the documentation version that matches your dependencies.
-
-- [Getting Started](https://goose-docs.ai/docs/oi-kit/hello-world) — build a small Rust agent with tools, streaming, and a saved conversation.
-- [Demos](https://goose-docs.ai/docs/oi-kit/demos) — explore working applications and their source code.
-- [Concepts](https://goose-docs.ai/docs/oi-kit/concepts) — understand the state machine, operations, providers, and authentication.
-- [Reference](https://goose-docs.ai/docs/oi-kit/reference) — choose crates and find generated Rust, Python, and Kotlin API documentation.
-
-## Use goose
-
-goose is a general-purpose agent for coding, research, writing, automation, and data analysis. Use the native desktop app on macOS, Linux, or Windows, or work from the terminal with the CLI. Connect tools and data through the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/).
-
-Load local models directly inside goose, without a separate model server, or connect to [over 85 providers](https://goose-docs.ai/docs/getting-started/providers), including Anthropic, OpenAI, Gemini, OpenRouter, and Amazon Bedrock.
-
-**[Download the desktop app](https://goose-docs.ai/docs/getting-started/installation)** for macOS, Linux, and Windows.
-
-Or install the CLI:
-
-```bash
-curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash
+```sh
+git clone https://github.com/mojibake-dev/lysogen
+cd lysogen
+cargo install --path crates/goose-cli --bin lysogen --locked
+lysogen configure
+lysogen session
 ```
 
-Then follow the [goose Quickstart](https://goose-docs.ai/docs/quickstart) to configure a model and start a session.
+The binary is `lysogen`. Config lives in `~/.config/lysogen/config.yaml` and
+sessions in `~/.local/share/lysogen`. Both are kept apart from an installed goose.
 
-## Build an app over ACP
+A debug build plus the test binaries takes about 20 GB in `target/`. Run
+`cargo clean` when you are done.
 
-Use the pre-built goose binary as the agent behind your own application through the [Agent Client Protocol (ACP)](https://agentclientprotocol.com/). Start it as a subprocess:
+## Configuration
 
-```bash
-goose acp
-```
+Settings go in the config file or the environment. They keep goose's `GOOSE_`
+prefix so upstream merges stay small.
 
-Your app sends prompts and receives streamed responses, tool activity, and permission requests. goose supplies the agent, model connections, tools, and saved conversations; your app owns the interface and workflow. This is also how goose Desktop talks to its backend.
+| Key | Default | Effect |
+| --- | --- | --- |
+| `GOOSE_SHELL_SANDBOX` | `workspace` | `off` runs the shell unsandboxed |
+| `GOOSE_SHELL_SANDBOX_WRITABLE` | | Extra writable paths, `:`-separated |
+| `GOOSE_SHELL_SANDBOX_PRIVATE` | | Extra paths the shell may not read, `:`-separated |
+| `GOOSE_CHECKPOINTS` | on | `off` disables checkpoints |
+| `GOOSE_GOAL_MODEL` | the session's model | Model for the `/goal` evaluator |
+| `GOOSE_MAX_DELEGATION_DEPTH` | `2` | Levels of subagents below a session (goose: 1) |
+| `GOOSE_MAX_CONCURRENT_SUBAGENTS` | `5` | Subagents running at once |
+| `SEARXNG_URL` | | The SearXNG instance; without it there is no `web_search` |
+| `SEARXNG_TOKEN`, `SEARXNG_TOKEN_COMMAND` | | Bearer token, or a command that prints one (read once per process) |
+| `GOOSE_INBOX` | on | `off` stops listening for peer messages |
+| `GOOSE_STATUS_LINE` | on | `off` hides the status line |
+| `GOOSE_STATUS_LINE_COMMAND` | | Reads the status as JSON on stdin, prints the line |
+| `GOOSE_NOTIFY_AFTER_SECS` | `30` | Notify after turns at least this long; `0` turns it off |
 
-Follow [Build an app over ACP](https://goose-docs.ai/docs/oi-kit/acp/) for a working client example, then consult the [ACP extensions reference](https://goose-docs.ai/docs/oi-kit/acp/reference) for goose-specific capabilities.
+Checkpoints are off in the home and root directories, and for directories holding
+more than 20,000 files.
 
-## Quick links
+## Design notes
 
-- [Quickstart](https://goose-docs.ai/docs/quickstart)
-- [Installation](https://goose-docs.ai/docs/getting-started/installation)
-- [Tutorials](https://goose-docs.ai/docs/category/tutorials)
-- [Documentation](https://goose-docs.ai/docs/category/getting-started)
-- [Contributing](CONTRIBUTING.md)
-- [Governance](https://github.com/aaif-goose/goose/blob/main/GOVERNANCE.md)
-- [Custom Distributions](https://github.com/aaif-goose/goose/blob/main/CUSTOM_DISTROS.md) — build your own goose distro with preconfigured providers, extensions, and branding
+- **Seatbelt** is the sandbox Apple's own daemons and Chromium's renderers run in.
+  Chromium documents its use in its
+  [mac sandbox design](https://chromium.googlesource.com/chromium/src/+/HEAD/sandbox/mac/README.md).
+  The profile language is analyzed in Deshotels et al.,
+  [SandScout](https://dl.acm.org/doi/10.1145/2976749.2978336) (CCS 2016). Paths
+  reach the profile as parameters and are never spliced into its text.
+- **The `/goal` evaluator** uses a fresh context and no tools, so it judges the
+  transcript instead of continuing the work. Models rate their own output higher
+  than other models do (Panickssery et al.,
+  [arXiv:2404.13076](https://arxiv.org/abs/2404.13076)). Setting
+  `GOOSE_GOAL_MODEL` to a different model avoids that bias. LLM judging in general
+  is covered by Zheng et al., [arXiv:2306.05685](https://arxiv.org/abs/2306.05685).
+- **Checkpoints** use a shadow git repository, as
+  [Gemini CLI](https://www.geminicli.com/docs/cli/checkpointing) and Cline do. Each
+  session has its own index and ref in one repository per project, and a restore
+  is `git read-tree -u --reset`.
+- **`orchestrate`** is a workflow in the sense of Anthropic's
+  [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents).
+  The code fixes the order of steps, not a model.
+- **Peer messaging** writes the line format Claude Code 2.1.224 uses for
+  cross-session messages. That format is undocumented and was read off the wire, so
+  a Claude Code update can break it.
 
-## Need help?
+## Not done yet
 
-- [Diagnostics & Reporting](https://goose-docs.ai/docs/troubleshooting/diagnostics-and-reporting)
-- [Known Issues](https://goose-docs.ai/docs/troubleshooting/known-issues)
+- Git worktree isolation for subagents.
+- Workflow scripts with loops and resume; background agents and shells; `/loop`.
+- LSP and notebook tools.
+- A Linux sandbox, a network allowlist and a deny-by-default profile.
+- `/goal`:
+  - the model can't propose goals itself;
+  - there are no retries after errors;
+  - the evaluator's tokens aren't counted in cost.
+- Checkpoints:
+  - deleting a session doesn't prune its snapshots;
+  - a nested git repository is saved as a pointer, not its contents.
+- Headless runs (`lysogen run`) have no inbox, so they can't receive replies.
 
-## Community
+lysogen changes the core library and the CLI. The desktop app in `ui/` is goose's,
+and it isn't built or tested here.
 
-- [Discord](https://discord.gg/n8R5VaWDAn)
-- [YouTube](https://www.youtube.com/@goose-oss)
-- [LinkedIn](https://www.linkedin.com/company/goose-oss)
-- [Twitter/X](https://x.com/goose_oss)
+## Upstream
+
+The `upstream` remote is `aaif-goose/goose`. Its history is merged in, not
+squashed, so `git diff upstream/main...master` lists every change lysogen makes
+to goose, and `git merge upstream/main` takes a newer goose. New code goes in its
+own modules where possible, marked `lysogen` in their headers, to keep merges
+small.
+
+`dev/mock-model.mjs` is a scripted stand-in for the Anthropic API. It drives the
+real binary through these features without a paid model.
+
+## License
+
+Apache-2.0, as goose is. See [LICENSE](LICENSE). lysogen is a modified version of
+goose; the [Upstream](#upstream) section shows how to list the changes.
