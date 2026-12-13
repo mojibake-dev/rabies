@@ -200,13 +200,18 @@ impl rustyline::hint::Hint for Footer {
     }
 }
 
-pub fn footer(status: &Status, mode: GooseMode, notice: Option<&str>, newline_key: char) -> Footer {
-    let cols = terminal_cols();
-    let left = match status {
+/// The status the row under the input box starts with.
+fn status_row(status: &Status, mode: GooseMode) -> String {
+    match status {
         Status::Command(line) => line.clone(),
         Status::Default(details) => format!("  {}{details}", paint_mode(mode_label(mode), mode)),
         Status::Off => format!("  {}", paint_mode(mode_label(mode), mode)),
-    };
+    }
+}
+
+pub fn footer(status: &Status, mode: GooseMode, notice: Option<&str>, newline_key: char) -> Footer {
+    let cols = terminal_cols();
+    let left = status_row(status, mode);
     let right = match notice {
         Some(notice) => style(notice).yellow().to_string(),
         None => style(format!(
@@ -218,6 +223,55 @@ pub fn footer(status: &Status, mode: GooseMode, notice: Option<&str>, newline_ke
     // One column short of the edge, so the row never wraps.
     let row = beside(&left, &right, cols - 1, notice.is_some());
     Footer(format!("\n{}\n{row}", rule(cols)))
+}
+
+/// The input box while a turn runs, drawn under its status line: messages sent and not
+/// yet seen by the model, then the box as the prompt draws it, with what is typed so far
+/// and the keys that send or interrupt.
+pub fn typing_box<'a>(
+    typed: &cliclack::StringCursor,
+    queued: impl Iterator<Item = &'a str>,
+    status: &Status,
+    mode: GooseMode,
+) -> String {
+    let cols = terminal_cols();
+    let mut lines: Vec<String> = queued
+        .map(|text| {
+            let first = text.lines().next().unwrap_or_default();
+            let line = format!("  {} {first}", style("\u{203A}").dim());
+            console::truncate_str(&line, cols - 1, "\u{2026}").into_owned()
+        })
+        .collect();
+    lines.push(String::new());
+    lines.push(rule(cols));
+    let (left, at, right) = typed.split();
+    let plain = format!("{left}{at}{right}");
+    let cursor = Some(left.chars().count());
+    let wrapped = wrap_input(&plain, cols - 3, cursor, &console::Style::new());
+    for (i, line) in wrapped.into_iter().enumerate() {
+        lines.push(format!("{}{line}", if i == 0 { "> " } else { "  " }));
+    }
+    lines.push(rule(cols));
+    let send = if super::typing::is_command(&plain) {
+        "commands run after the turn"
+    } else {
+        "enter to send"
+    };
+    let keys = style(format!("{send} \u{00B7} esc to interrupt"))
+        .dim()
+        .to_string();
+    lines.push(beside(&status_row(status, mode), &keys, cols - 1, false));
+    lines.join("\n")
+}
+
+/// A message typed during a turn, printed when the model takes it, the way a prompt stays
+/// in the scrollback: under a rule, after `> `.
+pub fn print_steered(text: &str) {
+    println!();
+    println!("{}", rule(terminal_cols()));
+    for (i, line) in text.lines().enumerate() {
+        println!("{}{line}", if i == 0 { "> " } else { "  " });
+    }
 }
 
 /// `left` and `right` on one row of `width` columns, `right` flush right. When both don't

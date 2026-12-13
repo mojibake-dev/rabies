@@ -155,6 +155,7 @@ fn should_use_editor_always(
 pub fn get_input(
     editor: &mut Editor<GooseCompleter, rustyline::history::DefaultHistory>,
     conversation_messages: Option<&Vec<String>>,
+    draft: Option<&str>,
 ) -> Result<InputResult> {
     let config = Config::global();
     let prompt_editor = config.get_goose_prompt_editor().ok().flatten();
@@ -231,7 +232,7 @@ pub fn get_input(
         rustyline::EventHandler::Conditional(Box::new(ExpandHandler)),
     );
 
-    let input = match read_paste_aware_input(editor, paste_state) {
+    let input = match read_paste_aware_input(editor, paste_state, draft.unwrap_or_default()) {
         Ok(text) => text,
         Err(e) => match e {
             rustyline::error::ReadlineError::Interrupted => return Ok(InputResult::Exit),

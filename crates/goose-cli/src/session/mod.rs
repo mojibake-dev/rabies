@@ -14,6 +14,7 @@ pub(crate) use rabies_ui::PromptTheme;
 mod status;
 pub mod streaming_buffer;
 mod task_execution_display;
+mod typing;
 
 use crate::session::program_status::{BlockedKind, ProgramStatus};
 use crate::session::task_execution_display::{
@@ -60,8 +61,7 @@ use strum::VariantNames;
 use goose::config::paths::Paths;
 use goose::config::providers;
 use goose::conversation::message::{
-    ActionRequiredData, Message, MessageContent, SystemNotificationType,
-    ToolConfirmationRequest,
+    ActionRequiredData, Message, MessageContent, SystemNotificationType, ToolConfirmationRequest,
 };
 use goose::providers::inventory::ProviderInventoryService;
 use goose::session::SessionManager;
@@ -278,6 +278,8 @@ pub struct CliSession {
     /// rabies: a message to send as if typed at the next prompt, such as what the user
     /// wants changed in a plan they declined.
     next_prompt: Option<String>,
+    /// rabies: what was typed during a turn and not sent, to start the next input with.
+    draft: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +374,7 @@ impl CliSession {
             extension_loading,
             loading_announced: false,
             next_prompt: None,
+            draft: None,
         }
     }
 
@@ -728,7 +731,11 @@ impl CliSession {
             program_status::report_idle();
             let input = match self.next_prompt.take() {
                 Some(text) => InputResult::Message(text),
-                None => input::get_input(&mut editor, Some(&conversation_strings))?,
+                None => input::get_input(
+                    &mut editor,
+                    Some(&conversation_strings),
+                    self.draft.take().as_deref(),
+                )?,
             };
             self.apply_cycled_mode().await?;
             // Peer messages ride with the next message, or go alone on an empty Enter.
@@ -1537,10 +1544,32 @@ impl CliSession {
             )
             .await?;
 
-        // rabies: the status line, up for the whole turn while someone watches.
-        let status_turn =
-            (!is_json_mode && !is_stream_json_mode && (interactive || status::is_up()))
-                .then(|| status::turn(output::WAITING));
+        // rabies: the status line, up for the whole turn while someone watches, and in an
+        // interactive turn the input box under it, which takes keys.
+        let (status_turn, mut keys) =
+            if !is_json_mode && !is_stream_json_mode && (interactive || status::is_up()) {
+                let (turn, keys) = status::turn(output::WAITING, interactive);
+                (Some(turn), keys)
+            } else {
+                (None, None)
+            };
+        let mut draft = typing::Draft::new(&self.draft.take().unwrap_or_default());
+        let mut footer = {
+            let cache = self.completion_cache.read().unwrap();
+            (cache.status.clone(), cache.mode)
+        };
+        let show_draft = |draft: &typing::Draft, (row, mode): &(rabies_ui::Status, GooseMode)| {
+            status::show_input(rabies_ui::typing_box(
+                draft.text(),
+                draft.queued(),
+                row,
+                *mode,
+            ));
+        };
+        if keys.is_some() {
+            show_draft(&draft, &footer);
+        }
+        let cwd = std::env::current_dir().unwrap_or_default();
         let mut running_tools: Vec<(String, String)> = Vec::new();
         // rabies: a plan the user declined, and what they want changed. The turn stops
         // once the decline is answered, and the change goes as the next message.
@@ -1595,6 +1624,8 @@ impl CliSession {
                                                     let state = PlanState { return_to: Some(mode) };
                                                     sessions.set_extension_state(&self.session_id, &state).await?;
                                                 }
+                                                footer.1 = mode;
+                                                show_draft(&draft, &footer);
                                                 Permission::AllowOnce
                                             }
                                             None => {
@@ -1728,6 +1759,13 @@ impl CliSession {
 
                                 if is_stream_json_mode {
                                     emit_stream_event(&StreamEvent::Message { message: message.clone() });
+                                } else if !is_json_mode && message.metadata.steer {
+                                    // rabies: a message typed during the turn, taken by the model.
+                                    let text = draft
+                                        .delivered()
+                                        .unwrap_or_else(|| message.as_concat_text());
+                                    status::print(|| rabies_ui::print_steered(&text));
+                                    show_draft(&draft, &footer);
                                 } else if !is_json_mode {
                                     let debug = self.debug;
                                     status::print(|| {
@@ -1806,6 +1844,17 @@ impl CliSession {
                         None => break,
                     }
                 }
+                Some(event) = next_key(&mut keys) => match draft.on(event) {
+                    typing::Action::Nothing => {}
+                    typing::Action::Redraw => show_draft(&draft, &footer),
+                    typing::Action::Send(text) => {
+                        let message = rabies_ui::message_with_mentions(&text, &cwd);
+                        self.services.steer(&self.session_id, message).await?;
+                        draft.queue(text);
+                        show_draft(&draft, &footer);
+                    }
+                    typing::Action::Interrupt => cancel_token_clone.cancel(),
+                },
                 _ = cancel_token_clone.cancelled() => {
                     status::end();
                     drain_stopped_run(&mut stream, &mut self.messages, &mut last_usage).await;
@@ -1819,6 +1868,22 @@ impl CliSession {
         }
 
         drop(status_turn);
+        // rabies: messages typed during the turn that the model never took go out next,
+        // unless the turn was interrupted; then they wait in the input with the rest.
+        let (queued, unsent) = draft.into_leftovers();
+        if !queued.is_empty() {
+            self.services.discard_pending_steers(&self.session_id);
+        }
+        let some = |text: String| Some(text).filter(|text| !text.trim().is_empty());
+        if cancel_token_clone.is_cancelled() || self.next_prompt.is_some() {
+            let mut leftover = queued;
+            leftover.push(unsent);
+            leftover.retain(|text| !text.trim().is_empty());
+            self.draft = some(leftover.join("\n"));
+        } else {
+            self.next_prompt = some(queued.join("\n\n"));
+            self.draft = some(unsent);
+        }
         let failed = input_failed
             || stream_error.is_some()
             || self
@@ -2599,7 +2664,11 @@ fn plan_choices(return_mode: GooseMode) -> Vec<(Option<GooseMode>, &'static str,
             "make the changes without asking first".to_string(),
         ));
     }
-    choices.push((None, "No, keep planning", "say what should change".to_string()));
+    choices.push((
+        None,
+        "No, keep planning",
+        "say what should change".to_string(),
+    ));
     choices
 }
 
@@ -2639,6 +2708,16 @@ fn prompt_plan_revision() -> Result<String> {
         Ok(text) => Ok(text),
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(String::new()),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// rabies: the next key typed into the input box during a turn; never, without the box.
+async fn next_key(
+    keys: &mut Option<tokio::sync::mpsc::UnboundedReceiver<crossterm::event::Event>>,
+) -> Option<crossterm::event::Event> {
+    match keys {
+        Some(keys) => keys.recv().await,
+        None => std::future::pending().await,
     }
 }
 

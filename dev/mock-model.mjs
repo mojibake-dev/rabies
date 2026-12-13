@@ -11,7 +11,8 @@
 // Scenarios start with: run pipeline, run nested, run plan, run web, run peers,
 // run direct, run worktrees (in a git repository), a /goal naming fib.py, make notes
 // (then /rewind), list tools, show context FILE, show ui (the status line, collapsed
-// output, excerpt and the shell's guards; it answers slowly so the status line shows).
+// output, excerpt and the shell's guards; it answers slowly so the status line shows,
+// and logs any message typed during the turn that contains "steer:").
 import http from 'http';
 import fs from 'fs';
 
@@ -128,6 +129,8 @@ function decide(body) {
       (m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use'),
     ).length;
     if (done > 0) log(`UI step ${done} result: ${JSON.stringify(last.slice(0, 300))}`);
+    const steered = msgs.filter((m) => m.role === 'user').map((m) => flat(m.content)).filter((t) => t.includes('steer:'));
+    if (steered.length) log(`UI steered by step ${done}: ${JSON.stringify(steered.map((t) => t.slice(t.indexOf('steer:'))))}`);
     if (done < steps.length) return steps[done]();
     return say('First line of the answer.\nSecond line, **bold** across\nthe break.\nLast line.');
   }

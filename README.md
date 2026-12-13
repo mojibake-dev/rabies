@@ -99,6 +99,10 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - a status line at the bottom of every turn that says what the turn is doing
     (waiting for the model, writing, running a command, editing a file) and for how
     long, with output scrolling above it;
+  - the input box stays under it while the agent works. Enter sends what you type
+    into the running turn through goose's steer queue, so the model reads it before
+    its next call; Esc interrupts, as Ctrl+C does. A message the model never took
+    is sent next, and text left unsent comes back in the prompt;
   - tool output collapsed as in Claude Code: a read shows how many lines it read,
     anything else its first four lines and how many more there are. Ctrl+O at the
     prompt opens all of it in `$PAGER` (`less -R` by default), newest first, and

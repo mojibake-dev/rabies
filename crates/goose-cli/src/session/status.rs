@@ -7,10 +7,17 @@
 //! Text printed under the line must end at a line break, since redrawing the line clears
 //! the row the cursor is on; the streamed reply holds a partial line back while the
 //! status line is up ([`super::streaming_buffer::MarkdownBuffer::set_whole_lines`]).
+//!
+//! During an interactive turn the input box sits under the line and takes keys
+//! ([`super::typing`]); it comes down and stops reading with the line for a prompt.
 
 use std::cell::{Cell, RefCell};
 use std::io::IsTerminal;
 use std::time::Duration;
+
+use super::typing::KeyReader;
+use crossterm::event::Event;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use goose::conversation::message::ToolNameParts;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle};
@@ -24,6 +31,8 @@ const SUBJECT_CHARS: usize = 60;
 struct Status {
     bars: MultiProgress,
     line: ProgressBar,
+    /// The input box under the line, and what reads the keys typed into it.
+    typing: Option<(ProgressBar, KeyReader)>,
 }
 
 thread_local! {
@@ -32,21 +41,23 @@ thread_local! {
     static PRINTING: Cell<bool> = const { Cell::new(false) };
     /// What [`set`] was asked to say while [`print`] ran.
     static DEFERRED: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// What [`show_input`] was asked to show while [`print`] ran.
+    static DEFERRED_INPUT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-fn line_style() -> ProgressStyle {
+fn line_style(interrupt: &'static str) -> ProgressStyle {
     ProgressStyle::with_template("  {spinner:.dim} {msg}{took:.dim}")
         .expect("the status template parses")
         .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ")
         .with_key(
             "took",
-            |state: &ProgressState, out: &mut dyn std::fmt::Write| {
+            move |state: &ProgressState, out: &mut dyn std::fmt::Write| {
                 let secs = state.elapsed().as_secs();
                 let took = match secs {
                     0..60 => format!("{secs}s"),
                     _ => format!("{}m {:02}s", secs / 60, secs % 60),
                 };
-                let _ = write!(out, " · {took} · ctrl+c to interrupt");
+                let _ = write!(out, " · {took} · {interrupt} to interrupt");
             },
         )
 }
@@ -65,11 +76,17 @@ pub fn begin(doing: &str) {
     let bars = MultiProgress::with_draw_target(ProgressDrawTarget::stderr());
     let line = bars.add(
         ProgressBar::new_spinner()
-            .with_style(line_style())
+            .with_style(line_style("ctrl+c"))
             .with_message(doing.to_string()),
     );
     line.enable_steady_tick(TICK);
-    STATUS.with(|status| *status.borrow_mut() = Some(Status { bars, line }));
+    STATUS.with(|status| {
+        *status.borrow_mut() = Some(Status {
+            bars,
+            line,
+            typing: None,
+        })
+    });
 }
 
 /// Changes what the line says, if it is up.
@@ -102,13 +119,19 @@ pub fn print<R>(f: impl FnOnce() -> R) -> R {
     if let Some(doing) = DEFERRED.with(|deferred| deferred.borrow_mut().take()) {
         set(&doing);
     }
+    if let Some(input) = DEFERRED_INPUT.with(|deferred| deferred.borrow_mut().take()) {
+        show_input(input);
+    }
     result
 }
 
-/// Takes the line down for a prompt, which owns the screen until [`resume`].
+/// Takes the line down for a prompt, which owns the screen and the keys until [`resume`].
 pub fn pause() {
     STATUS.with(|status| {
         if let Some(status) = status.borrow().as_ref() {
+            if let Some((_, keys)) = &status.typing {
+                keys.pause();
+            }
             let _ = status.bars.clear();
             status.bars.set_draw_target(ProgressDrawTarget::hidden());
         }
@@ -121,15 +144,47 @@ pub fn resume() {
         if let Some(status) = status.borrow().as_ref() {
             status.bars.set_draw_target(ProgressDrawTarget::stderr());
             status.line.tick();
+            if let Some((_, keys)) = &status.typing {
+                keys.resume();
+            }
         }
     });
 }
 
 /// Puts the line up for a turn and takes it down when dropped, however the turn ends.
+/// With `typing`, the input box stays up under the line, and the keys typed into it
+/// arrive on the receiver; on a terminal only.
 #[must_use]
-pub fn turn(doing: &str) -> Turn {
+pub fn turn(doing: &str, typing: bool) -> (Turn, Option<UnboundedReceiver<Event>>) {
     begin(doing);
-    Turn
+    let keys = STATUS.with(|status| {
+        let mut status = status.borrow_mut();
+        let status = status
+            .as_mut()
+            .filter(|status| typing && status.typing.is_none())?;
+        let (reader, keys) = KeyReader::start()?;
+        let input = status.bars.add(
+            ProgressBar::new_spinner()
+                .with_style(ProgressStyle::with_template("{msg}").expect("{msg} parses")),
+        );
+        status.line.set_style(line_style("esc"));
+        status.typing = Some((input, reader));
+        Some(keys)
+    });
+    (Turn, keys)
+}
+
+/// Shows `text` in the input box, if it is up.
+pub fn show_input(text: String) {
+    if PRINTING.with(Cell::get) {
+        DEFERRED_INPUT.with(|deferred| *deferred.borrow_mut() = Some(text));
+        return;
+    }
+    STATUS.with(|status| {
+        if let Some((input, _)) = status.borrow().as_ref().and_then(|s| s.typing.as_ref()) {
+            input.set_message(text);
+        }
+    });
 }
 
 pub struct Turn;
@@ -143,6 +198,10 @@ impl Drop for Turn {
 /// Takes the line down for good at the end of a turn.
 pub fn end() {
     if let Some(status) = STATUS.with(|status| status.borrow_mut().take()) {
+        if let Some((input, keys)) = status.typing {
+            drop(keys);
+            input.finish_and_clear();
+        }
         status.line.finish_and_clear();
         let _ = status.bars.clear();
     }
