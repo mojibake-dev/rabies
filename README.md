@@ -71,6 +71,14 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - The result names the branch to merge. A branch with no changes is deleted.
   - Resuming the subagent checks the branch out again.
   - `orchestrate` reports list every branch the plan left.
+- **Code read by item and edited by script.** The developer extension has
+  [excerpt](https://github.com/Danglebary/excerpt) (`outline`, `show`, `uses` for
+  Rust and TypeScript) and [splice](https://github.com/Danglebary/splice) (literal,
+  count-checked edit scripts across files), run as their installed binaries. Their
+  guards check every shell command: printing a source file's lines with `sed -n`,
+  `head`, `tail` or `cat`, or editing in place with `sed -i`, `perl -i` or a one-off
+  script, is refused with the excerpt or splice command to use instead. Without the
+  binaries the tools say how to install them and the guards stand aside.
 - **Web tools.** `web_search` queries a SearXNG instance. `web_fetch` returns a page
   as markdown.
 - **Peer messaging.**

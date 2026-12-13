@@ -1,3 +1,4 @@
+mod code_tools;
 mod edit;
 pub mod image;
 pub mod sandbox;
@@ -70,8 +71,10 @@ fn developer_instructions() -> &'static str {
 
             For editing software, prefer the flow of using tree to understand the codebase structure
             and file sizes. When you need to search, prefer rg which correctly respects gitignored
-            content. Then use cat or sed to gather the context you need, always reading before editing.
-            Use write and edit to efficiently make changes. Test and verify as appropriate.
+            content. Read Rust and TypeScript by item with excerpt (outline, show, uses), and other
+            files through the shell, always reading before editing. Use edit for one replacement,
+            splice for several hunks or files at once, and write for a new file. Test and verify as
+            appropriate.
 
             When running Python scripts or commands, always use `python3` instead of `python`.
         "}
@@ -199,7 +202,7 @@ impl DeveloperClient {
             )),
             Tool::new(
                 "read_image".to_string(),
-                "Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. To read text files, use the shell tool (for example, cat or type).".to_string(),
+                "Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. To read code, use excerpt; read other text files through the shell tool.".to_string(),
                 Self::schema::<ImageReadParams>(),
             )
             .annotate(ToolAnnotations::from_raw(
@@ -208,6 +211,30 @@ impl DeveloperClient {
                 Some(false),
                 Some(true),
                 Some(true),
+            )),
+            Tool::new(
+                code_tools::EXCERPT.to_string(),
+                code_tools::EXCERPT_DESCRIPTION.to_string(),
+                Self::schema::<code_tools::ExcerptParams>(),
+            )
+            .annotate(ToolAnnotations::from_raw(
+                Some("Excerpt".to_string()),
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false),
+            )),
+            Tool::new(
+                code_tools::SPLICE.to_string(),
+                code_tools::SPLICE_DESCRIPTION.to_string(),
+                Self::schema::<code_tools::SpliceParams>(),
+            )
+            .annotate(ToolAnnotations::from_raw(
+                Some("Splice".to_string()),
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(false),
             )),
         ]
     }
@@ -228,7 +255,7 @@ impl PlatformExtension for DeveloperClient {
     ) -> Result<CallToolResult, Error> {
         let working_dir = ctx.working_dir.as_deref();
         let plan_mode = self.in_plan_mode(&ctx.session_id).await;
-        if plan_mode && matches!(name, "write" | "edit") {
+        if plan_mode && matches!(name, "write" | "edit" | "splice") {
             return Ok(CallToolResult::error(vec![visible_text(
                 "Plan mode is read-only: no files were changed. Present the plan with \
                  present_plan; once it is approved, make the change.",
@@ -237,6 +264,10 @@ impl PlatformExtension for DeveloperClient {
         match name {
             "shell" => match Self::parse_args::<ShellParams>(arguments) {
                 Ok(params) => {
+                    // rabies: excerpt's and splice's guards see the command first.
+                    if let Some(reason) = code_tools::refusal(&params.command, working_dir).await {
+                        return Ok(ShellTool::error_result(&reason, None));
+                    }
                     let policy = if plan_mode {
                         sandbox::SandboxPolicy::ReadOnly
                     } else {
@@ -283,6 +314,18 @@ impl PlatformExtension for DeveloperClient {
                     "Error: {error}"
                 ))])),
             },
+            code_tools::EXCERPT => match Self::parse_args::<code_tools::ExcerptParams>(arguments) {
+                Ok(params) => Ok(code_tools::excerpt(params, working_dir, cancel_token).await),
+                Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
+                    "Error: {error}"
+                ))])),
+            },
+            code_tools::SPLICE => match Self::parse_args::<code_tools::SpliceParams>(arguments) {
+                Ok(params) => Ok(code_tools::splice(params, working_dir, cancel_token).await),
+                Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
+                    "Error: {error}"
+                ))])),
+            },
             _ => Ok(CallToolResult::error(vec![visible_text(format!(
                 "Error: Unknown tool: {name}"
             ))])),
@@ -308,7 +351,18 @@ mod tests {
             .map(|t| t.name.to_string())
             .collect();
 
-        assert_eq!(names, vec!["write", "edit", "shell", "tree", "read_image"]);
+        assert_eq!(
+            names,
+            vec![
+                "write",
+                "edit",
+                "shell",
+                "tree",
+                "read_image",
+                "excerpt",
+                "splice"
+            ]
+        );
     }
 
     #[test]
@@ -332,7 +386,7 @@ mod tests {
 
         assert_eq!(
             read_image.description.as_deref(),
-            Some("Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. To read text files, use the shell tool (for example, cat or type).")
+            Some("Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. To read code, use excerpt; read other text files through the shell tool.")
         );
     }
 

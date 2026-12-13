@@ -99,8 +99,10 @@ cost the user money.
 
 For editing software, prefer the flow of using tree to understand the codebase structure
 and file sizes. When you need to search, prefer rg which correctly respects gitignored
-content. Then use cat or sed to gather the context you need, always reading before editing.
-Use write and edit to efficiently make changes. Test and verify as appropriate.
+content. Read Rust and TypeScript by item with excerpt (outline, show, uses), and other
+files through the shell, always reading before editing. Use edit for one replacement,
+splice for several hunks or files at once, and write for a new file. Test and verify as
+appropriate.
 
 When running Python scripts or commands, always use `python3` instead of `python`.
 
