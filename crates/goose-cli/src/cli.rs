@@ -2831,6 +2831,8 @@ pub async fn cli() -> anyhow::Result<()> {
     register_builtin_extensions(goose_mcp::BUILTIN_EXTENSIONS.clone());
 
     let cli = Cli::parse();
+    // rabies: typed text wraps inside the prompt's side bar.
+    cliclack::set_theme(crate::session::PromptTheme);
 
     let command_name = get_command_name(&cli.command);
     tracing::info!(

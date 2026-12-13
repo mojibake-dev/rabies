@@ -1,6 +1,6 @@
 //! rabies's terminal UX, kept in one module so upstream merges stay small: mode labels
 //! and colors for Shift+Tab, the input box and the status line under it, the done
-//! notification, edit diffs and @file mentions.
+//! notification, edit diffs, @file mentions and wrapping in cliclack's prompts.
 
 use console::{style, Color};
 use goose::config::{Config, GooseMode};
@@ -430,9 +430,112 @@ pub fn message_with_mentions(text: &str, cwd: &Path) -> Message {
     message
 }
 
+// ---------------------------------------------------------------- prompts
+
+/// cliclack's look, with typed text wrapped inside the side bar. cliclack draws the bar
+/// only where the text has a line break and leaves long lines to the terminal, which
+/// wraps them at column 0, through the bar.
+pub struct PromptTheme;
+
+const PROMPT_BAR: console::Emoji = console::Emoji("│", "|");
+
+impl cliclack::Theme for PromptTheme {
+    fn format_input(&self, state: &cliclack::ThemeState, text: &cliclack::StringCursor) -> String {
+        use cliclack::ThemeState;
+        // An active input shows its cursor as a reversed character, a space at the end.
+        let (left, at, right) = text.split();
+        let (plain, cursor) = match state {
+            ThemeState::Active | ThemeState::Error(_) => {
+                (format!("{left}{at}{right}"), Some(left.chars().count()))
+            }
+            _ => (text.to_string(), None),
+        };
+        let bar = self.bar_color(state).apply_to(PROMPT_BAR);
+        // The bar and two spaces, and a column spare so a full line never wraps itself.
+        let width = usize::from(console::Term::stderr().size().1).saturating_sub(4);
+        wrap_input(&plain, width, cursor, &self.input_style(state))
+            .into_iter()
+            .map(|line| format!("{bar}  {line}\n"))
+            .collect()
+    }
+}
+
+/// `text` as lines at most `width` columns wide, broken after a space where a line has
+/// one and mid-word where it doesn't. The character at `cursor` is reversed.
+fn wrap_input(
+    text: &str,
+    width: usize,
+    cursor: Option<usize>,
+    style: &console::Style,
+) -> Vec<String> {
+    let columns = |c: char| console::measure_text_width(c.encode_utf8(&mut [0; 4]));
+    let width = width.max(10);
+    let mut lines = Vec::new();
+    let mut index = 0;
+    for line in text.split('\n') {
+        let chars: Vec<char> = line.chars().collect();
+        let mut start = 0;
+        loop {
+            let (mut end, mut used) = (start, 0);
+            while end < chars.len() && used + columns(chars[end]) <= width {
+                used += columns(chars[end]);
+                end += 1;
+            }
+            if end < chars.len() {
+                if let Some(space) = chars[start..end].iter().rposition(|c| *c == ' ') {
+                    end = (start + space + 1).max(start + 1);
+                }
+                end = end.max(start + 1);
+            }
+            let piece = &chars[start..end];
+            let at = cursor
+                .filter(|&c| (index + start..index + end).contains(&c))
+                .map(|c| c - index - start);
+            lines.push(match at {
+                Some(at) => format!(
+                    "{}{}{}",
+                    style.apply_to(String::from_iter(&piece[..at])),
+                    style.clone().reverse().apply_to(piece[at]),
+                    style.apply_to(String::from_iter(&piece[at + 1..])),
+                ),
+                None => style.apply_to(String::from_iter(piece)).to_string(),
+            });
+            start = end;
+            if start >= chars.len() {
+                break;
+            }
+        }
+        index += chars.len() + 1;
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_input_wraps_inside_the_bar_at_spaces() {
+        let plain = console::Style::new();
+        let lines = wrap_input("so, to temper the plan i'd like", 12, None, &plain);
+        assert_eq!(lines, ["so, to ", "temper the ", "plan i'd ", "like"]);
+        assert!(lines
+            .iter()
+            .all(|line| console::measure_text_width(line) <= 12));
+        let unbroken = wrap_input("abcdefghijklmnop\nq", 10, None, &plain);
+        assert_eq!(unbroken, ["abcdefghij", "klmnop", "q"]);
+    }
+
+    #[test]
+    fn the_cursor_is_drawn_on_whichever_line_it_wraps_to() {
+        let styled = console::Style::new().force_styling(true);
+        let text = "temper the plan ";
+        let lines = wrap_input(text, 11, Some(text.len() - 1), &styled);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(console::strip_ansi_codes(&lines[1]), "plan ");
+        assert!(lines[1].contains("\u{1b}[7m"), "{:?}", lines[1]);
+        assert!(!lines[0].contains("\u{1b}[7m"));
+    }
 
     #[test]
     fn mentions_attach_existing_files_once() {

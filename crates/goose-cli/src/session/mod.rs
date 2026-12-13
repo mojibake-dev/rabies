@@ -10,6 +10,7 @@ mod output;
 mod paste;
 mod program_status;
 mod rabies_ui;
+pub(crate) use rabies_ui::PromptTheme;
 mod status;
 pub mod streaming_buffer;
 mod task_execution_display;
