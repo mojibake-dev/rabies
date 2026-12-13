@@ -97,9 +97,19 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - the input sits between two rules, as in Claude Code, with a status line under
     it showing mode, model, context use, cost and the active goal; a command of your
     own can replace it;
-  - typing `/` lists the commands that match under the input, with what each does:
-    the prompt's own, goose's, recipes and skills. Enter on part of a name runs the
-    first one listed, and Tab steps through them. `/rename` renames the session;
+  - typing `/` opens a menu of the commands that match under the input, with what
+    each does: the prompt's own, goose's, recipes and skills. Up and Down pick one,
+    Tab completes it and Enter runs it, as in Claude Code. `/rename` renames the
+    session;
+  - Claude Code's session commands: `/resume [name]` lists the earlier sessions,
+    newest first and filtered as you type, and continues the one picked the way
+    `rabies session --resume` would, history and all; `/fork [name]` continues in a
+    copy and leaves the session as it was; `/export [file]` writes the conversation as
+    Markdown, or copies it to the clipboard;
+  - Claude Code's custom commands, `.claude/commands/*.md` in the project and in
+    `~/.claude/commands`, are skills here, as Claude Code itself now treats them:
+    `/name args` runs one with `$ARGUMENTS` filled in. A skill of the same name wins.
+    Claude Code's `` !`command` `` lines and `allowed-tools` are not supported;
   - Option+Enter adds a newline (with "Use Option as Meta key" on, as Claude Code
     has Terminal.app set), as Ctrl+J does;
   - a status line at the bottom of every turn that says what the turn is doing

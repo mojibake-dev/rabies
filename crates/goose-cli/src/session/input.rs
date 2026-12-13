@@ -1,6 +1,6 @@
 use super::completion::GooseCompleter;
 use super::paste::{
-    read_paste_aware_input, PasteAwareEnterHandler, PasteCaptureHandler, PasteState,
+    capture_paste, read_paste_aware_input, PasteAwareEnterHandler, PasteCaptureHandler, PasteState,
 };
 use super::{CompletionCache, HintStatus};
 use anyhow::Result;
@@ -35,6 +35,12 @@ pub enum InputResult {
     Plan(Option<String>),
     /// rabies: the session's new name; empty shows the current one.
     Rename(String),
+    /// rabies: continue an earlier session, by name or id, or picked from a list.
+    Resume(Option<String>),
+    /// rabies: continue in a copy of this session, with the copy's name if one was given.
+    Fork(Option<String>),
+    /// rabies: where to write the conversation; with none, ask.
+    Export(Option<String>),
 }
 
 #[derive(Debug)]
@@ -125,6 +131,61 @@ impl rustyline::ConditionalEventHandler for ExpandHandler {
     ) -> Option<rustyline::Cmd> {
         super::output::page_tool_output();
         Some(rustyline::Cmd::Repaint)
+    }
+}
+
+/// rabies: Up and Down move through the command menu while a command's name is typed, as
+/// in Claude Code. With one row or none they go through history as before, so a recalled
+/// command doesn't stop the walk back.
+struct MenuMoveHandler {
+    completion_cache: Arc<std::sync::RwLock<CompletionCache>>,
+    down: bool,
+}
+
+impl rustyline::ConditionalEventHandler for MenuMoveHandler {
+    fn handle(
+        &self,
+        _event: &rustyline::Event,
+        _n: u16,
+        _positive: bool,
+        ctx: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        let rows = super::completion::menu_rows(ctx.line());
+        if rows < 2 {
+            return None;
+        }
+        let mut cache = self.completion_cache.write().unwrap();
+        cache.menu.step(ctx.line(), rows, self.down);
+        Some(rustyline::Cmd::Repaint)
+    }
+}
+
+/// rabies: Tab completes the command picked in the menu and leaves a space for its
+/// arguments, which closes the menu. Elsewhere Tab completes as before.
+struct MenuTabHandler {
+    completion_cache: Arc<std::sync::RwLock<CompletionCache>>,
+    paste_state: Arc<std::sync::RwLock<PasteState>>,
+}
+
+impl rustyline::ConditionalEventHandler for MenuTabHandler {
+    fn handle(
+        &self,
+        _event: &rustyline::Event,
+        _n: u16,
+        _positive: bool,
+        ctx: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        // This binding shadows the paste capture's, which takes Tab too.
+        if let Some(paste) = capture_paste(&self.paste_state, '\t') {
+            return Some(paste);
+        }
+        let line = ctx.line();
+        if ctx.pos() != line.len() {
+            return None;
+        }
+        let picked = self.completion_cache.write().unwrap().menu.command(line)?;
+        let rest = picked.strip_prefix(line)?;
+        Some(rustyline::Cmd::Insert(1, format!("{rest} ")))
     }
 }
 
@@ -225,6 +286,27 @@ pub fn get_input(
         rustyline::EventHandler::Simple(rustyline::Cmd::Newline),
     );
 
+    for (key, down) in [
+        (rustyline::KeyCode::Up, false),
+        (rustyline::KeyCode::Down, true),
+    ] {
+        editor.bind_sequence(
+            rustyline::KeyEvent(key, rustyline::Modifiers::NONE),
+            rustyline::EventHandler::Conditional(Box::new(MenuMoveHandler {
+                completion_cache: completion_cache.clone(),
+                down,
+            })),
+        );
+    }
+
+    editor.bind_sequence(
+        rustyline::KeyEvent(rustyline::KeyCode::Tab, rustyline::Modifiers::NONE),
+        rustyline::EventHandler::Conditional(Box::new(MenuTabHandler {
+            completion_cache: completion_cache.clone(),
+            paste_state: paste_state.clone(),
+        })),
+    );
+
     editor.bind_sequence(
         rustyline::KeyEvent(rustyline::KeyCode::BackTab, rustyline::Modifiers::NONE),
         rustyline::EventHandler::Conditional(Box::new(ModeCycleHandler {
@@ -234,7 +316,7 @@ pub fn get_input(
 
     editor.bind_sequence(
         rustyline::KeyEvent(rustyline::KeyCode::Char('c'), rustyline::Modifiers::CTRL),
-        rustyline::EventHandler::Conditional(Box::new(CtrlCHandler::new(completion_cache))),
+        rustyline::EventHandler::Conditional(Box::new(CtrlCHandler::new(completion_cache.clone()))),
     );
 
     editor.bind_sequence(
@@ -250,8 +332,9 @@ pub fn get_input(
             _ => return Err(e.into()),
         },
     };
-    // rabies: Enter on part of a command's name runs the first one the menu lists.
-    let input = super::completion::expand_command(&input).unwrap_or(input);
+    // rabies: Enter runs the command picked in the menu, the first until Up or Down moves.
+    let picked = completion_cache.write().unwrap().menu.take(&input);
+    let input = picked.unwrap_or(input);
 
     // Add valid input to history (history saving to file is handled in the Session::interactive method)
     if !input.trim().is_empty() {
@@ -399,6 +482,15 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
                 .trim()
                 .to_string(),
         )),
+        s if s == "/resume" || s.starts_with("/resume ") => {
+            Some(InputResult::Resume(argument(s, "/resume")))
+        }
+        s if s == "/fork" || s.starts_with("/fork ") => {
+            Some(InputResult::Fork(argument(s, "/fork")))
+        }
+        s if s == "/export" || s.starts_with("/export ") => {
+            Some(InputResult::Export(argument(s, "/export")))
+        }
         s if s == CMD_COMPACT => Some(InputResult::Compact),
         // Match "/skills" exactly or "/skills " with args - avoids matching e.g. "/skillsextra"
         s if s == CMD_SKILLS || s.starts_with(&format!("{CMD_SKILLS} ")) => {
@@ -429,6 +521,14 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
         }
         _ => None,
     }
+}
+
+/// What follows `command` in `s`, if anything does.
+fn argument(s: &str, command: &str) -> Option<String> {
+    s.strip_prefix(command)
+        .map(str::trim)
+        .filter(|rest| !rest.is_empty())
+        .map(String::from)
 }
 
 fn parse_prompts_command(args: &str) -> Option<InputResult> {
@@ -507,6 +607,9 @@ fn help_text() -> String {
 /mode <name> - Set the mode, for this session and the next ones ({modes})
 /plan [task] - Plan mode for this session, optionally starting on a task
 /rename <name> - Rename this session
+/resume [name or id] - Continue an earlier session, picked from a list if not named
+/fork [name] - Continue in a copy of this session and leave this one as it is
+/export [file] - Save this conversation as Markdown, or copy it to the clipboard
 /model [name] - Show the current model, or switch models for this session while keeping the same provider
 /model --provider <name> [model] - Switch to a different provider (optionally specifying a model)
 /compact - Compact the current conversation to reduce context length while preserving key information.
@@ -521,7 +624,7 @@ fn help_text() -> String {
 Navigation:
 Enter - Send message
 Ctrl+{newline_key} or Option+Enter - Add a newline (Option as Meta; Ctrl+ key: GOOSE_CLI_NEWLINE_KEY)
-Typing / - Show the commands that match; Tab completes
+Typing / - Show the commands that match; Up/Down pick one, Tab completes it, Enter runs it
 Ctrl+C - Clear current line if text is entered, otherwise exit the session
 Up/Down arrows - Navigate through command history
 GOOSE_CLI_BELL=true - Ring the terminal bell when goose finishes a turn or needs approval"

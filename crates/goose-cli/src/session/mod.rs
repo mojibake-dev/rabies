@@ -280,6 +280,18 @@ pub struct CliSession {
     next_prompt: Option<String>,
     /// rabies: what was typed during a turn and not sent, to start the next input with.
     draft: Option<String>,
+    /// rabies: what this session was built from, which a session /resume or /fork picks
+    /// is built from too.
+    started_with: Option<SessionBuilderConfig>,
+    /// rabies: the session /resume or /fork picked, to start when this one closes.
+    handoff: Option<Handoff>,
+}
+
+/// rabies: the session to continue in once the current one closes.
+struct Handoff {
+    session_id: String,
+    /// Continue in a copy with this name, leaving the session as it is.
+    copy_named: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,6 +316,8 @@ pub struct CompletionCache {
     pub mode_changed: bool,
     /// The status row under the input box.
     pub status: rabies_ui::Status,
+    /// The command menu's picked row.
+    pub menu: completion::MenuPick,
 }
 
 impl CompletionCache {
@@ -319,6 +333,7 @@ impl CompletionCache {
             mode: GooseMode::Auto,
             mode_changed: false,
             status: rabies_ui::Status::Off,
+            menu: completion::MenuPick::default(),
         }
     }
 }
@@ -375,6 +390,8 @@ impl CliSession {
             loading_announced: false,
             next_prompt: None,
             draft: None,
+            started_with: None,
+            handoff: None,
         }
     }
 
@@ -621,7 +638,71 @@ impl CliSession {
     }
 
     /// Start an interactive session, optionally with an initial message
+    /// rabies: runs the session at the prompt, then any session /resume or /fork picked in
+    /// it, until one closes without picking another. Each starts the way `rabies session
+    /// --resume` starts one, so they share its setup: the session's provider and model,
+    /// extensions and working directory.
     pub async fn interactive(&mut self, prompt: Option<String>) -> Result<()> {
+        let mut result = self.interactive_once(prompt).await;
+        while result.is_ok() {
+            let Some(next) = self.next_session().await? else {
+                break;
+            };
+            *self = next;
+            result = self.interactive_once(None).await;
+        }
+        result
+    }
+
+    /// The session /resume or /fork picked, built from what built this one.
+    async fn next_session(&mut self) -> Result<Option<CliSession>> {
+        let Some(handoff) = self.handoff.take() else {
+            return Ok(None);
+        };
+        let started_with = self
+            .started_with
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("This session can't start another"))?;
+        self.services.release_session(&self.session_id).await;
+        let manager = &self.services.session_manager;
+        let session_id = match &handoff.copy_named {
+            Some(name) => {
+                let copy = manager
+                    .copy_session(&handoff.session_id, name.clone())
+                    .await?;
+                // Named as the user would name it, so goose's namer leaves it be.
+                manager
+                    .update(&copy.id)
+                    .user_provided_name(name.clone())
+                    .apply()
+                    .await?;
+                copy.id
+            }
+            None => handoff.session_id.clone(),
+        };
+        let next = try_build_session(SessionBuilderConfig {
+            session_id: Some(session_id),
+            resume: true,
+            fork: false,
+            recipe: None,
+            // The session's own provider and model, not the ones this process started with.
+            provider: None,
+            model: None,
+            ..started_with
+        })
+        .await?;
+        match handoff.copy_named {
+            // A copy's history is the one on screen already.
+            Some(name) => rabies_ui::notice(&format!(
+                "Continuing in a copy named '{name}'; {} stays as it was",
+                handoff.session_id
+            )),
+            None => next.render_message_history(),
+        }
+        Ok(Some(next))
+    }
+
+    async fn interactive_once(&mut self, prompt: Option<String>) -> Result<()> {
         let banners = self.services.emit_session_start(&self.session_id).await?;
         if !banners.is_empty() {
             output::display_banner(&banners);
@@ -764,6 +845,9 @@ impl CliSession {
             }
             self.handle_input(input, &history_manager, &mut editor, &conversation_strings)
                 .await?;
+            if self.handoff.is_some() {
+                break;
+            }
         }
 
         Ok(())
@@ -849,6 +933,25 @@ impl CliSession {
             InputResult::Rename(name) => {
                 history.save(editor);
                 self.handle_rename(&name).await?;
+            }
+            InputResult::Resume(target) => {
+                history.save(editor);
+                self.handle_resume(target.as_deref()).await?;
+            }
+            InputResult::Fork(name) => {
+                history.save(editor);
+                let name = match name {
+                    Some(name) => name,
+                    None => format!("{} (fork)", self.get_session().await?.name),
+                };
+                self.handoff = Some(Handoff {
+                    session_id: self.session_id.clone(),
+                    copy_named: Some(name),
+                });
+            }
+            InputResult::Export(path) => {
+                history.save(editor);
+                self.handle_export(path).await?;
             }
             InputResult::Model(options) => {
                 history.save(editor);
@@ -1097,7 +1200,7 @@ impl CliSession {
     async fn handle_rename(&self, name: &str) -> Result<()> {
         if name.is_empty() {
             let current = self.get_session().await?.name;
-            output::goose_mode_message(&format!(
+            rabies_ui::notice(&format!(
                 "This session is '{current}'. Usage: /rename <name>"
             ));
             return Ok(());
@@ -1108,7 +1211,104 @@ impl CliSession {
             .user_provided_name(name)
             .apply()
             .await?;
-        output::goose_mode_message(&format!("Session renamed to '{name}'"));
+        rabies_ui::notice(&format!("Session renamed to '{name}'"));
+        Ok(())
+    }
+
+    /// rabies: Claude Code's /resume. A name or id picks the session; with neither, a list
+    /// of the earlier ones does, newest first, filtered as you type.
+    async fn handle_resume(&mut self, target: Option<&str>) -> Result<()> {
+        let mut sessions = self
+            .services
+            .session_manager
+            .list_sessions_by_types(&[goose::session::SessionType::User])
+            .await?;
+        sessions.retain(|session| session.id != self.session_id && session.message_count > 0);
+        sessions.sort_by_key(|session| {
+            std::cmp::Reverse(session.last_message_at.unwrap_or(session.updated_at))
+        });
+        let picked = match target {
+            Some(target) => match sessions
+                .iter()
+                .find(|session| session.id == target || session.name == target)
+            {
+                Some(session) => session.id.clone(),
+                None => {
+                    output::render_error(&format!("No earlier session is named '{target}'"));
+                    return Ok(());
+                }
+            },
+            None if sessions.is_empty() => {
+                rabies_ui::notice("There are no earlier sessions to resume");
+                return Ok(());
+            }
+            None => {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let mut select = cliclack::select("Resume which session?")
+                    .filter_mode()
+                    .max_rows(10);
+                for session in &sessions {
+                    select = select.item(
+                        session.id.clone(),
+                        safe_truncate(&session.name, 60),
+                        rabies_ui::session_hint(session, &cwd),
+                    );
+                }
+                match select.interact() {
+                    Ok(id) => id,
+                    // Esc or Ctrl+C leaves the list and stays in this session.
+                    Err(_) => return Ok(()),
+                }
+            }
+        };
+        self.handoff = Some(Handoff {
+            session_id: picked,
+            copy_named: None,
+        });
+        Ok(())
+    }
+
+    /// rabies: Claude Code's /export: the conversation as goose's Markdown export, to the
+    /// file named, or else to a file or the clipboard, as picked.
+    async fn handle_export(&self, path: Option<String>) -> Result<()> {
+        let session = self
+            .services
+            .session_manager
+            .get_session(&self.session_id, true)
+            .await?;
+        let Some(conversation) = session.conversation.as_ref() else {
+            rabies_ui::notice("There is nothing to export yet");
+            return Ok(());
+        };
+        let markdown = goose::session::export_session_to_markdown(
+            conversation.user_visible_messages(),
+            &session.name,
+        );
+        let path = match path {
+            Some(path) => path,
+            None => {
+                let file = rabies_ui::export_file_name(&session.name, &session.id);
+                let mut select = cliclack::select("Export the conversation").item(
+                    Some(file.clone()),
+                    format!("Save to {file}"),
+                    "",
+                );
+                if cfg!(target_os = "macos") {
+                    select = select.item(None, "Copy to the clipboard", "");
+                }
+                match select.interact() {
+                    Ok(Some(file)) => file,
+                    Ok(None) => {
+                        copy_to_clipboard(&markdown)?;
+                        rabies_ui::notice("Conversation copied to the clipboard");
+                        return Ok(());
+                    }
+                    Err(_) => return Ok(()),
+                }
+            }
+        };
+        std::fs::write(&path, markdown)?;
+        rabies_ui::notice(&format!("Conversation exported to {path}"));
         Ok(())
     }
 
@@ -2282,7 +2482,18 @@ impl CliSession {
 
         let mut output_limit = OutputTokenLimitTracker::default();
         for message in self.messages.iter() {
-            output::render_message_with_state(message, self.debug, &mut output_limit);
+            // rabies: what was typed shows as the prompt left it, under a rule after `> `.
+            let typed = (message.role == rmcp::model::Role::User && message.is_user_visible())
+                .then(|| message.user_visible_content().as_concat_text())
+                .filter(|text| !text.trim().is_empty());
+            match typed {
+                Some(text) => {
+                    output_limit.observe(message);
+                    rabies_ui::print_steered(&text);
+                    println!();
+                }
+                None => output::render_message_with_state(message, self.debug, &mut output_limit),
+            }
         }
 
         println!();
@@ -2686,6 +2897,20 @@ fn prompt_tool_confirmation(request: &ToolConfirmationRequest) -> Result<Permiss
 /// rabies: the answers to a presented plan, as the mode to carry it out in. Yes goes back
 /// to the mode the session was in before planning; unless that was auto, a second yes
 /// carries the plan out in auto mode, so nothing asks again. `None` keeps planning.
+/// rabies: `text` on the clipboard, through pbcopy, macOS's command for it.
+fn copy_to_clipboard(text: &str) -> Result<()> {
+    let mut pbcopy = std::process::Command::new("pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = pbcopy.stdin.take() {
+        stdin.write_all(text.as_bytes())?;
+    }
+    if !pbcopy.wait()?.success() {
+        anyhow::bail!("pbcopy could not take the conversation");
+    }
+    Ok(())
+}
+
 fn plan_choices(return_mode: GooseMode) -> Vec<(Option<GooseMode>, &'static str, String)> {
     let mut choices = vec![(
         Some(return_mode),

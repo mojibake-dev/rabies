@@ -229,7 +229,7 @@ fn console_has_pending_char() -> bool {
 /// and type-ahead (and always off Windows, where rustyline handles pastes via
 /// bracketed paste). When `first` is itself the newline (the Enter path), it is
 /// the paste's leading newline, so any queued printable text makes it a paste.
-fn capture_paste(
+pub(super) fn capture_paste(
     state: &Arc<std::sync::RwLock<PasteState>>,
     first: char,
 ) -> Option<rustyline::Cmd> {

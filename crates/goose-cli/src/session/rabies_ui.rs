@@ -226,26 +226,41 @@ pub fn footer(status: &Status, mode: GooseMode, notice: Option<&str>, newline_ke
 }
 
 /// The commands matching what is typed, with what each does, in the footer's place under
-/// the input while a command is being typed, as Claude Code lists them.
-pub fn command_menu(commands: &[(String, String)]) -> Footer {
+/// the input while a command is being typed, as Claude Code lists them. `picked` is the
+/// row Up and Down have moved to, in the mode's color as the prompt is; Tab completes it
+/// and Enter runs it. Eight rows show at a time and scroll with the pick.
+pub fn command_menu(commands: &[(String, String)], picked: usize, mode: GooseMode) -> Footer {
     const SHOWN: usize = 8;
     let cols = terminal_cols();
-    let shown = &commands[..commands.len().min(SHOWN)];
+    let first = picked
+        .saturating_sub(SHOWN - 1)
+        .min(commands.len().saturating_sub(SHOWN));
+    let shown = &commands[first..commands.len().min(first + SHOWN)];
     let width = shown
         .iter()
         .map(|(name, _)| name.chars().count())
         .max()
         .unwrap_or(0);
     let mut lines = vec![String::new(), rule(cols)];
-    for (name, does) in shown {
-        let row = format!("  {name:<width$}  {}", style(does).dim());
-        lines.push(console::truncate_str(&row, cols - 1, "\u{2026}").into_owned());
+    for (row, (name, does)) in (first..).zip(shown) {
+        let line = if row == picked {
+            let line = format!("\u{203A} {name:<width$}  {does}");
+            let line = console::truncate_str(&line, cols - 1, "\u{2026}");
+            style(line).fg(mode_color(mode)).to_string()
+        } else {
+            let line = format!("  {name:<width$}  {}", style(does).dim());
+            console::truncate_str(&line, cols - 1, "\u{2026}").into_owned()
+        };
+        lines.push(line);
     }
-    if commands.len() > SHOWN {
-        let more = commands.len() - SHOWN;
-        let row = format!("  \u{2026} {more} more; type more of the name, or Tab through them");
-        lines.push(style(row).dim().to_string());
-    }
+    let place = if commands.len() > SHOWN {
+        format!("{} of {} \u{00B7} ", picked + 1, commands.len())
+    } else {
+        String::new()
+    };
+    let keys =
+        format!("  {place}\u{2191}\u{2193} to pick \u{00B7} tab to complete \u{00B7} enter to run");
+    lines.push(style(keys).dim().to_string());
     Footer(lines.join("\n"))
 }
 
@@ -286,6 +301,49 @@ pub fn typing_box<'a>(
         .to_string();
     lines.push(beside(&status_row(status, mode), &keys, cols - 1, false));
     lines.join("\n")
+}
+
+/// What /resume's list shows beside a session's name: when it was last used, how many
+/// messages it has, and its directory when that is not this one.
+pub fn session_hint(session: &goose::session::Session, cwd: &Path) -> String {
+    let at = session.last_message_at.unwrap_or(session.updated_at);
+    let minutes = (chrono::Utc::now() - at).num_minutes();
+    let ago = match minutes {
+        ..=0 => "just now".to_string(),
+        1..=59 => format!("{minutes}m ago"),
+        60..=1439 => format!("{}h ago", minutes / 60),
+        _ => format!("{}d ago", minutes / 1440),
+    };
+    let mut hint = format!("{ago} \u{00B7} {} messages", session.message_count);
+    if session.working_dir != cwd {
+        let dir = dirs::home_dir()
+            .and_then(|home| session.working_dir.strip_prefix(home).ok())
+            .map(|rest| format!("~/{}", rest.display()))
+            .unwrap_or_else(|| session.working_dir.display().to_string());
+        hint.push_str(&format!(" \u{00B7} {dir}"));
+    }
+    hint
+}
+
+/// The file /export offers to write: the session's name in lowercase words joined by
+/// hyphens, or its id when the name has no letters or digits.
+pub fn export_file_name(name: &str, id: &str) -> String {
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let stem = if words.is_empty() {
+        id.to_string()
+    } else {
+        console::truncate_str(&words.join("-"), 60, "").into_owned()
+    };
+    format!("{stem}.md")
+}
+
+/// What a command did, indented and dim as the session's own lines are.
+pub fn notice(text: &str) {
+    println!("\n  {}", style(text).dim());
 }
 
 /// A message typed during a turn, printed when the model takes it, the way a prompt stays
@@ -653,6 +711,37 @@ mod tests {
             git_branch(&dir.path().join("src/deep")).as_deref(),
             Some("rabies")
         );
+    }
+
+    #[test]
+    fn the_command_menu_marks_the_pick_and_scrolls_to_it() {
+        let commands: Vec<(String, String)> = (0..12)
+            .map(|i| (format!("/c{i:02}"), format!("does {i}")))
+            .collect();
+        let rows = |picked| {
+            let Footer(text) = command_menu(&commands, picked, GooseMode::Auto);
+            text.split('\n')
+                .map(|line| console::strip_ansi_codes(line).into_owned())
+                .collect::<Vec<_>>()
+        };
+        let top = rows(1);
+        assert_eq!(
+            top.len(),
+            2 + 8 + 1,
+            "a gap, a rule, eight rows and the keys"
+        );
+        assert!(top[2].starts_with("  /c00"));
+        assert!(top[3].starts_with("\u{203A} /c01  does 1"));
+        assert!(top[10].starts_with("  2 of 12"));
+        let bottom = rows(11);
+        assert!(bottom[2].starts_with("  /c04"), "{bottom:?}");
+        assert!(bottom[9].starts_with("\u{203A} /c11"));
+
+        assert_eq!(
+            export_file_name("Ariadne's horse: T-pose", "20261213_1"),
+            "ariadne-s-horse-t-pose.md"
+        );
+        assert_eq!(export_file_name("", "20261213_1"), "20261213_1.md");
     }
 
     #[test]

@@ -503,8 +503,16 @@ const PROMPT_COMMANDS: &[(&str, &str)] = &[
     ("/edit", "Write the message in your editor"),
     ("/exit", "Leave the session"),
     (
+        "/export",
+        "Save this conversation as Markdown, or copy it to the clipboard",
+    ),
+    (
         "/extension",
         "Add a stdio extension: ENV=value command args",
+    ),
+    (
+        "/fork",
+        "Continue in a copy of this session and leave this one as it is",
     ),
     ("/help", "Show the commands and keys"),
     ("/mode", "Set the mode for this session and the next ones"),
@@ -522,6 +530,7 @@ const PROMPT_COMMANDS: &[(&str, &str)] = &[
         "Show tool calls and output in full, or collapsed again",
     ),
     ("/rename", "Rename this session"),
+    ("/resume", "Pick an earlier session and continue it"),
     ("/t", "Switch between the light, dark and ANSI themes"),
 ];
 
@@ -571,17 +580,68 @@ fn matching_slash_commands(typed: &str) -> Commands {
         .unwrap_or_default()
 }
 
-/// The command the menu lists first for `typed`, when `typed` is part of a command's
-/// name and not a whole one.
-pub fn expand_command(typed: &str) -> Option<String> {
-    if !typed.starts_with('/') || typed.contains(char::is_whitespace) {
-        return None;
+/// Whether `line` is a command's name being typed, which the menu lists matches for.
+fn naming_a_command(line: &str) -> bool {
+    line.starts_with('/') && !line.contains(char::is_whitespace)
+}
+
+/// How many rows the command menu has for `line`.
+pub fn menu_rows(line: &str) -> usize {
+    if naming_a_command(line) {
+        matching_slash_commands(line).len()
+    } else {
+        0
     }
-    let matching = matching_slash_commands(typed);
-    if matching.iter().any(|(name, _)| name == typed) {
-        return None;
+}
+
+/// The row of the command menu that Up and Down have moved to, for the text it was moved
+/// under. New text starts again at the top row.
+#[derive(Default)]
+pub struct MenuPick {
+    typed: String,
+    row: usize,
+}
+
+impl MenuPick {
+    fn row(&mut self, typed: &str, rows: usize) -> usize {
+        if self.typed != typed {
+            self.typed = typed.to_string();
+            self.row = 0;
+        }
+        self.row = self.row.min(rows.saturating_sub(1));
+        self.row
     }
-    matching.into_iter().next().map(|(name, _)| name)
+
+    /// Moves one row down or up, round from the last row to the first and back.
+    pub fn step(&mut self, typed: &str, rows: usize, down: bool) {
+        if rows == 0 {
+            return;
+        }
+        let row = self.row(typed, rows);
+        self.row = if down {
+            (row + 1) % rows
+        } else {
+            (row + rows - 1) % rows
+        };
+    }
+
+    /// The command on the picked row for `typed`.
+    pub fn command(&mut self, typed: &str) -> Option<String> {
+        if !naming_a_command(typed) {
+            return None;
+        }
+        let matching = matching_slash_commands(typed);
+        let row = self.row(typed, matching.len());
+        matching.into_iter().nth(row).map(|(name, _)| name)
+    }
+
+    /// The command Enter runs for `typed`, when that is not `typed` itself: the picked
+    /// row, which is the first until Up or Down moves it. The pick is used up.
+    pub fn take(&mut self, typed: &str) -> Option<String> {
+        let picked = self.command(typed).filter(|name| name != typed);
+        *self = Self::default();
+        picked
+    }
 }
 
 impl Hinter for GooseCompleter {
@@ -596,10 +656,12 @@ impl Hinter for GooseCompleter {
             self.completion_cache.write().unwrap().hint_status = HintStatus::Default;
         }
         // rabies: typing a command lists the ones that match, as Claude Code does.
-        if line.starts_with('/') && !line.contains(char::is_whitespace) {
+        if naming_a_command(line) {
             let commands = matching_slash_commands(line);
             if !commands.is_empty() {
-                return Some(super::rabies_ui::command_menu(&commands));
+                let mut cache = self.completion_cache.write().unwrap();
+                let row = cache.menu.row(line, commands.len());
+                return Some(super::rabies_ui::command_menu(&commands, row, cache.mode));
             }
         }
         let cache = self.completion_cache.read().unwrap();
@@ -778,10 +840,45 @@ mod tests {
         assert!(matching_slash_commands("/ren")
             .iter()
             .any(|(name, _)| name == "/rename"));
-        assert_eq!(expand_command("/pla").as_deref(), Some("/plan"));
-        assert_eq!(expand_command("/plan"), None);
-        assert_eq!(expand_command("/pl a task"), None);
-        assert_eq!(expand_command("/nonexistent"), None);
+        let take = |typed: &str| MenuPick::default().take(typed);
+        assert_eq!(take("/pla").as_deref(), Some("/plan"));
+        assert_eq!(take("/plan"), None);
+        assert_eq!(take("/pl a task"), None);
+        assert_eq!(take("/nonexistent"), None);
+        for command in ["/resume", "/fork", "/export"] {
+            assert_eq!(menu_rows(command), 1, "{command}");
+        }
+    }
+
+    #[test]
+    fn up_and_down_move_the_menu_pick_and_new_text_starts_at_the_top() {
+        let mut pick = MenuPick::default();
+        pick.step("/r", 4, true);
+        pick.step("/r", 4, true);
+        assert_eq!(pick.row("/r", 4), 2);
+        pick.step("/r", 4, false);
+        pick.step("/r", 4, false);
+        pick.step("/r", 4, false);
+        assert_eq!(pick.row("/r", 4), 3, "up from the top goes to the bottom");
+        assert_eq!(pick.row("/re", 3), 0);
+        pick.step("/re", 3, true);
+        assert_eq!(pick.row("/re", 2), 1);
+        assert_eq!(
+            pick.row("/re", 1),
+            0,
+            "the pick stays on a row that is there"
+        );
+
+        // Enter runs the picked row; the menu lists the whole name first.
+        let mut pick = MenuPick::default();
+        let rows = menu_rows("/re");
+        assert!(rows >= 2, "/rename and /resume");
+        let first = pick.command("/re").unwrap();
+        pick.step("/re", rows, true);
+        let second = pick.command("/re").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(pick.take("/re"), Some(second));
+        assert_eq!(pick.take("/re"), Some(first), "a pick is used once");
     }
 
     #[test]

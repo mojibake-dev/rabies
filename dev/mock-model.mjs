@@ -249,7 +249,7 @@ function decide(body) {
     return call(tool('delegate'), { instructions: 'NEST: delegate a leaf task', max_turns: 4 });
   }
   const all = msgs.map((m) => flat(m.content)).join('\n');
-  log(`PARENT other: ultra skill in context=${all.includes('# Ultra mode')} first=${JSON.stringify(first.slice(0, 80))}`);
+  log(`PARENT other: ultra skill in context=${all.includes('# Ultra mode')} first=${JSON.stringify(first.slice(0, 80))} last=${JSON.stringify(last.slice(0, 400))}`);
   return say('ok');
 }
 

@@ -3,6 +3,7 @@
 //! `crate::sources`, which generalizes across source types.
 
 mod builtin;
+mod claude_commands;
 mod supporting_files;
 
 pub(crate) use supporting_files::{
@@ -457,6 +458,13 @@ fn discover_skills_with_config(working_dir: Option<&Path>, config: &Config) -> V
         });
     let mut sources = oi_kit_agent::skills::discover_skills(roots);
     let mut seen: HashSet<_> = sources.iter().map(|source| source.name.clone()).collect();
+
+    // rabies: Claude Code's command files are skills too, after the skills proper.
+    for command in claude_commands::discover(working_dir) {
+        if seen.insert(command.name.clone()) {
+            sources.push(command);
+        }
+    }
 
     for content in builtin::get_all() {
         if let Some(source) = parse_skill_content(content, &PathBuf::new(), true, true) {

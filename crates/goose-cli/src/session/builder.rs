@@ -896,7 +896,7 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
             process::exit(1);
         });
 
-    let session = CliSession::new(
+    let mut session = CliSession::new(
         agent_ptr,
         session_id.clone(),
         debug_mode,
@@ -909,6 +909,8 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
         Some(loading_handle),
     )
     .await;
+    // rabies: /resume and /fork build the session they pick from this.
+    session.started_with = Some(session_config.clone());
 
     if !session_config.quiet {
         output::display_session_info(
