@@ -165,41 +165,8 @@ pub fn get_show_full_tool_output() -> bool {
     SHOW_FULL_TOOL_OUTPUT.with(|s| *s.borrow())
 }
 
-// Simple wrapper around spinner to manage its state
-#[derive(Default)]
-pub struct ThinkingIndicator {
-    spinner: Option<cliclack::ProgressBar>,
-}
-
-impl ThinkingIndicator {
-    pub fn show(&mut self) {
-        let spinner = cliclack::spinner();
-        let hint = style("(Ctrl+C to interrupt)").dim();
-        if Config::global()
-            .get_param("RANDOM_THINKING_MESSAGES")
-            .unwrap_or(true)
-        {
-            spinner.start(format!(
-                "{}...  {}",
-                super::thinking::get_random_thinking_message(),
-                hint,
-            ));
-        } else {
-            spinner.start(format!("Thinking...  {}", hint));
-        }
-        self.spinner = Some(spinner);
-    }
-
-    pub fn hide(&mut self) {
-        if let Some(spinner) = self.spinner.take() {
-            spinner.stop("");
-        }
-    }
-
-    pub fn is_shown(&self) -> bool {
-        self.spinner.is_some()
-    }
-}
+/// rabies: what the status line says while the turn waits on the model.
+pub const WAITING: &str = "Waiting for the model";
 
 #[derive(Debug, Clone)]
 pub struct PromptInfo {
@@ -209,21 +176,16 @@ pub struct PromptInfo {
     pub extension: Option<String>,
 }
 
-// Global thinking indicator
-thread_local! {
-    static THINKING: RefCell<ThinkingIndicator> = RefCell::new(ThinkingIndicator::default());
-}
-
+// rabies: the spinner is the turn's status line (status.rs); these keep goose's names.
 pub fn show_thinking() {
     if std::io::stdout().is_terminal() {
-        THINKING.with(|t| t.borrow_mut().show());
+        super::status::begin(WAITING);
     }
 }
 
+/// Takes the status line down for a prompt; the turn puts it back after.
 pub fn hide_thinking() {
-    if std::io::stdout().is_terminal() {
-        THINKING.with(|t| t.borrow_mut().hide());
-    }
+    super::status::pause();
 }
 
 pub fn show_loading_extensions_background() {
@@ -307,17 +269,11 @@ pub fn run_status_hook(status: &str) {
 }
 
 pub fn is_showing_thinking() -> bool {
-    THINKING.with(|t| t.borrow().is_shown())
+    super::status::is_up()
 }
 
-pub fn set_thinking_message(s: &String) {
-    if std::io::stdout().is_terminal() {
-        THINKING.with(|t| {
-            if let Some(spinner) = t.borrow_mut().spinner.as_mut() {
-                spinner.set_message(s);
-            }
-        });
-    }
+pub fn set_thinking_message(s: &str) {
+    super::status::set(s);
 }
 
 const LEGACY_FINAL_OUTPUT_TOOL_NAME: &str = "recipe__final_output";
@@ -376,11 +332,9 @@ pub fn render_message_with_state(
                 match notification.notification_type {
                     SystemNotificationType::ThinkingMessage
                     | SystemNotificationType::ProgressMessage => {
-                        show_thinking();
                         set_thinking_message(&notification.msg);
                     }
                     SystemNotificationType::InlineMessage => {
-                        hide_thinking();
                         println!("\n{} {}", style("·").dim(), &notification.msg);
                     }
                     SystemNotificationType::CreditsExhausted => {
@@ -389,7 +343,6 @@ pub fn render_message_with_state(
                 }
             }
             MessageContent::Error(error) => {
-                hide_thinking();
                 println!("\n{} {}", danger("error:").bold(), &error.message);
             }
             _ => {
@@ -423,6 +376,7 @@ pub fn render_message_streaming(
     for content in &message.content {
         if !matches!(content, MessageContent::Thinking(_)) {
             if *thinking_header_shown {
+                flush_thinking_tail();
                 println!();
             }
             *thinking_header_shown = false;
@@ -476,12 +430,10 @@ pub fn render_message_streaming(
                 match notification.notification_type {
                     SystemNotificationType::ThinkingMessage
                     | SystemNotificationType::ProgressMessage => {
-                        show_thinking();
                         set_thinking_message(&notification.msg);
                     }
                     SystemNotificationType::InlineMessage => {
                         flush_markdown_buffer(buffer, theme);
-                        hide_thinking();
                         println!("\n{} {}", style("·").dim(), &notification.msg);
                     }
                     SystemNotificationType::CreditsExhausted => {
@@ -492,7 +444,6 @@ pub fn render_message_streaming(
             }
             MessageContent::Error(error) => {
                 flush_markdown_buffer(buffer, theme);
-                hide_thinking();
                 println!("\n{} {}", danger("error:").bold(), &error.message);
             }
             _ => {
@@ -518,7 +469,6 @@ fn output_token_limit_warning(limit: OutputTokenLimit) -> &'static str {
 }
 
 fn render_credits_exhausted_notification(notification: &SystemNotificationContent) {
-    hide_thinking();
     println!("\n{} {}", warning("warning:").bold(), &notification.msg);
 
     if let Some(url) = notification
@@ -614,8 +564,32 @@ fn render_thinking_streaming(
             println!("\n{}", style("Thinking:").dim().italic());
             *header_shown = true;
         }
+        // rabies: under the status line, only whole lines go out; the rest waits.
+        let text = THINKING_TAIL.with(|tail| tail.take()) + text;
+        let cut = if super::status::is_up() {
+            text.rfind('\n').map_or(0, |at| at + 1)
+        } else {
+            text.len()
+        };
+        // The cut follows a line break, so it is always a character boundary.
+        let (now, later) = text.split_at_checked(cut).unwrap_or((&text, ""));
+        THINKING_TAIL.with(|tail| *tail.borrow_mut() = later.to_string());
         let mut stdout = std::io::stdout();
-        let _ = write_thinking_chunk(&mut stdout, text);
+        let _ = write_thinking_chunk(&mut stdout, now);
+        let _ = stdout.flush();
+    }
+}
+
+thread_local! {
+    /// The streamed thinking's partial last line, held back under the status line.
+    static THINKING_TAIL: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn flush_thinking_tail() {
+    let tail = THINKING_TAIL.with(|tail| tail.take());
+    if !tail.is_empty() {
+        let mut stdout = std::io::stdout();
+        let _ = write_thinking_chunk(&mut stdout, &tail);
         let _ = stdout.flush();
     }
 }
@@ -625,6 +599,16 @@ fn write_thinking_chunk<W: Write>(out: &mut W, text: &str) -> std::io::Result<()
 }
 
 fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
+    if let Ok(call) = &req.tool_call {
+        let name = ToolNameParts::from(call.name.as_ref())
+            .tool_name
+            .to_string();
+        CALLS.with(|calls| {
+            calls
+                .borrow_mut()
+                .insert(req.id.clone(), (super::status::doing_tool(call), name))
+        });
+    }
     match &req.tool_call {
         Ok(call) => match call.name.to_string().as_str() {
             name if is_shell_tool_name(name) => render_shell_request(call, debug),
@@ -646,7 +630,8 @@ fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
             "delegate" => render_delegate_request(call, debug),
             "subagent" => render_delegate_request(call, debug),
             TODO_WRITE_TOOL_NAME_COMPLETE => render_todo_request(call, debug),
-            "load" => {}
+            // rabies: the approval prompt shows the plan, as markdown.
+            "load" | goose::agents::platform_extensions::plan::PRESENT_PLAN_TOOL_NAME => {}
             _ => render_default_request(call, debug),
         },
         Err(e) => print_markdown(&e.to_string(), theme),
@@ -655,6 +640,9 @@ fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
 
 fn render_tool_response(resp: &ToolResponse, debug: bool) {
     let config = Config::global();
+    let (title, name) = CALLS
+        .with(|calls| calls.borrow_mut().remove(&resp.id))
+        .unwrap_or_default();
 
     match &resp.tool_result {
         Ok(result) => {
@@ -689,7 +677,7 @@ fn render_tool_response(resp: &ToolResponse, debug: bool) {
                 if debug {
                     println!("{:#?}", content);
                 } else if let Some(text) = content.as_text() {
-                    print_tool_output(&text.text);
+                    print_tool_output(&text.text, &title, is_read_tool_name(&name));
                 }
             }
         }
@@ -772,11 +760,40 @@ pub(super) fn render_tool_confirmation(
     eprintln!();
 }
 
+/// rabies: a plan presented in plan mode, rendered as markdown between rules.
+pub(super) fn render_plan(plan: &str) {
+    let rule = style("─".repeat(40)).dim();
+    println!();
+    println!("  {}", accent("Plan").bold());
+    println!("  {rule}");
+    print_markdown(plan, get_theme());
+    if !plan.ends_with('\n') {
+        println!();
+    }
+    println!("  {rule}");
+    println!();
+}
+
 fn print_tool_output_line(line: &str) {
     println!("    {}", style(sanitize_terminal_line(line)).dim());
 }
 
-fn print_tool_output(text: &str) {
+/// rabies: how many lines of a tool's output show before the rest collapses.
+const SHOWN_LINES: usize = 4;
+/// The most outputs Ctrl+O keeps, oldest dropped first.
+const KEPT_OUTPUTS: usize = 100;
+
+thread_local! {
+    /// Each tool call awaiting its result: what it does, and the tool's name.
+    static CALLS: RefCell<HashMap<String, (String, String)>> = RefCell::new(HashMap::new());
+    /// The tool outputs Ctrl+O shows, each with what its call did.
+    static OUTPUTS: RefCell<VecDeque<(String, String)>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// Prints a tool's output collapsed, as Claude Code does: a read shows only how many lines
+/// it read, anything else its first few lines and how many more there are. Ctrl+O at
+/// the prompt shows all of it ([`page_tool_output`]); `/toggle` prints all of it inline.
+fn print_tool_output(text: &str, title: &str, read: bool) {
     if text.is_empty() {
         return;
     }
@@ -784,35 +801,69 @@ fn print_tool_output(text: &str) {
         print!("{}", text);
         return;
     }
-    let max_lines = if get_show_full_tool_output() {
-        usize::MAX
-    } else {
-        20
-    };
+    OUTPUTS.with(|outputs| {
+        let mut outputs = outputs.borrow_mut();
+        if outputs.len() == KEPT_OUTPUTS {
+            outputs.pop_front();
+        }
+        outputs.push_back((title.to_string(), text.to_string()));
+    });
     let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= max_lines {
+    let shown = if read { 0 } else { SHOWN_LINES };
+    if get_show_full_tool_output() || lines.len() <= shown.max(1) {
         for line in &lines {
             print_tool_output_line(line);
         }
-    } else {
-        let head = max_lines / 2;
-        let tail = max_lines - head;
-        for line in &lines[..head] {
-            print_tool_output_line(line);
-        }
-        println!(
-            "    {}",
-            style(format!(
-                "... ({} lines hidden, /toggle to show all)",
-                lines.len() - head - tail
-            ))
-            .dim()
-            .italic()
-        );
-        for line in &lines[lines.len() - tail..] {
-            print_tool_output_line(line);
-        }
+        return;
     }
+    for line in &lines[..shown] {
+        print_tool_output_line(line);
+    }
+    let rest = if read {
+        format!("Read {} lines", lines.len())
+    } else {
+        format!("… +{} lines", lines.len() - shown)
+    };
+    println!(
+        "    {}",
+        style(format!("{rest} (ctrl+o to expand)")).dim().italic()
+    );
+}
+
+/// Opens every kept tool output in `$PAGER` (`less -R` by default), newest first, so any
+/// pager opens on the latest.
+pub(super) fn page_tool_output() {
+    let text = OUTPUTS.with(|outputs| {
+        outputs
+            .borrow()
+            .iter()
+            .rev()
+            .map(|(title, text)| format!("━━ {title}\n{text}\n\n"))
+            .collect::<String>()
+    });
+    if text.is_empty() {
+        return;
+    }
+    let pager = std::env::var("PAGER")
+        .ok()
+        .filter(|pager| !pager.trim().is_empty())
+        .unwrap_or_else(|| "less -R".to_string());
+    let Ok(mut child) = std::process::Command::new("sh")
+        .args(["-c", &pager])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let _ = child.wait();
+}
+
+/// Tools whose output is something read, which collapses to a line count.
+fn is_read_tool_name(name: &str) -> bool {
+    matches!(name, "excerpt" | "tree")
 }
 
 fn is_shell_tool_name(name: &str) -> bool {
@@ -1691,11 +1742,12 @@ pub fn display_cost_usage(provider: &str, model: &str, usage: &Usage) {
     }
 }
 
+/// MCP progress bars and the running command's last lines. rabies: they sit just above
+/// the turn's status line, in its bars ([`super::status::add_above`]).
 pub struct McpSpinners {
-    bars: HashMap<String, ProgressBar>,
-    log_spinner: Option<ProgressBar>,
+    bars: HashMap<String, (MultiProgress, ProgressBar)>,
+    log_spinner: Option<(MultiProgress, ProgressBar)>,
     shell_output_lines: VecDeque<String>,
-    multi_bar: MultiProgress,
 }
 
 impl McpSpinners {
@@ -1704,23 +1756,18 @@ impl McpSpinners {
             bars: HashMap::new(),
             log_spinner: None,
             shell_output_lines: VecDeque::new(),
-            multi_bar: MultiProgress::new(),
         }
     }
 
     pub fn log(&mut self, message: &str) {
-        let spinner = self.log_spinner.get_or_insert_with(|| {
-            let bar = self.multi_bar.add(
+        let (_, spinner) = self.log_spinner.get_or_insert_with(|| {
+            let (bars, bar) = super::status::add_above(
                 ProgressBar::new_spinner()
-                    .with_style(
-                        ProgressStyle::with_template("{spinner:.green} {msg}")
-                            .unwrap()
-                            .tick_chars("⠋⠙⠚⠛⠓⠒⠊⠉"),
-                    )
+                    .with_style(ProgressStyle::with_template("  {msg:.dim}").unwrap())
                     .with_message(message.to_string()),
             );
             bar.enable_steady_tick(Duration::from_millis(100));
-            bar
+            (bars, bar)
         });
 
         spinner.set_message(message.to_string());
@@ -1734,17 +1781,15 @@ impl McpSpinners {
     }
 
     pub fn update(&mut self, token: &str, value: f64, total: Option<f64>, message: Option<&str>) {
-        let bar = self.bars.entry(token.to_string()).or_insert_with(|| {
-            if let Some(total) = total {
-                self.multi_bar.add(
-                    ProgressBar::new((total * 100_f64) as u64).with_style(
-                        ProgressStyle::with_template("[{elapsed}] {bar:40} {pos:>3}/{len:3} {msg}")
-                            .unwrap(),
-                    ),
+        let (_, bar) = self.bars.entry(token.to_string()).or_insert_with(|| {
+            super::status::add_above(if let Some(total) = total {
+                ProgressBar::new((total * 100_f64) as u64).with_style(
+                    ProgressStyle::with_template("[{elapsed}] {bar:40} {pos:>3}/{len:3} {msg}")
+                        .unwrap(),
                 )
             } else {
-                self.multi_bar.add(ProgressBar::new_spinner())
-            }
+                ProgressBar::new_spinner()
+            })
         });
         bar.set_position((value * 100_f64) as u64);
         if let Some(msg) = message {
@@ -1752,15 +1797,15 @@ impl McpSpinners {
         }
     }
 
+    /// Removes every bar, leaving the status line.
     pub fn hide(&mut self) -> Result<(), Error> {
-        self.bars.iter_mut().for_each(|(_, bar)| {
-            bar.disable_steady_tick();
-        });
-        if let Some(spinner) = self.log_spinner.as_mut() {
-            spinner.disable_steady_tick();
+        let bars = self.bars.drain().map(|(_, bar)| bar);
+        for (multi, bar) in bars.chain(self.log_spinner.take()) {
+            bar.finish_and_clear();
+            multi.remove(&bar);
         }
         self.shell_output_lines.clear();
-        self.multi_bar.clear()
+        Ok(())
     }
 }
 

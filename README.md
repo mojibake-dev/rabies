@@ -13,8 +13,12 @@ extensions, recipes and the rest. This file covers only what rabies changes.
 
 - **Plan mode.** This is a fourth mode beside `auto`, `approve` and `smart_approve`.
   The agent may read, search and run the shell read-only. It leaves through
-  `present_plan`, and approving that call approves the plan. The session then goes
-  back to the mode it came from. Shift+Tab at the prompt cycles the modes. With the
+  `present_plan`: the CLI shows the plan as markdown and asks whether to carry it
+  out. Yes goes back to the mode the session came from, and "Yes, in auto mode"
+  carries the plan out without asking first; no keeps planning, and what you say
+  should change goes to the agent as your next message. Shift+Tab at the prompt
+  cycles the modes. `/mode` saves the mode for later sessions; `RABIES_MODE=auto`
+  in the environment runs in auto mode whatever is saved. With the
   Claude Code and Codex providers, plan mode maps to their own plan mode and
   read-only sandbox.
 - **A sandboxed shell (macOS).** Shell commands run under Seatbelt
@@ -92,6 +96,13 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - the input sits between two rules, as in Claude Code, with a status line under
     it showing mode, model, context use, cost and the active goal; a command of your
     own can replace it;
+  - a status line at the bottom of every turn that says what the turn is doing
+    (waiting for the model, writing, running a command, editing a file) and for how
+    long, with output scrolling above it;
+  - tool output collapsed as in Claude Code: a read shows how many lines it read,
+    anything else its first four lines and how many more there are. Ctrl+O at the
+    prompt opens all of it in `$PAGER` (`less -R` by default), newest first, and
+    `/toggle` prints it in full;
   - a bell and a macOS notification after long turns;
   - diffs for edits;
   - `@file` mentions;

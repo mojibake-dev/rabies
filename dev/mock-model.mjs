@@ -10,7 +10,8 @@
 //   ANTHROPIC_API_KEY=mock GOOSE_MODE=auto rabies run -t 'run plan'
 // Scenarios start with: run pipeline, run nested, run plan, run web, run peers,
 // run direct, run worktrees (in a git repository), a /goal naming fib.py, make notes
-// (then /rewind), list tools, show context FILE.
+// (then /rewind), list tools, show context FILE, show ui (the status line, collapsed
+// output, excerpt and the shell's guards; it answers slowly so the status line shows).
 import http from 'http';
 import fs from 'fs';
 
@@ -117,6 +118,19 @@ function decide(body) {
     log(`TOOL RESULT:\n${last}\n`);
     return say('context shown');
   }
+  if (first.includes('show ui')) {
+    const steps = [
+      () => call(tool('shell'), { command: 'sleep 2; seq 1 30' }),
+      () => call(tool('excerpt'), { op: 'outline', path: 'crates/goose-cli/src/session/status.rs' }),
+      () => call(tool('shell'), { command: "sed -n '1,5p' crates/goose-cli/src/session/status.rs" }),
+    ];
+    const done = msgs.filter(
+      (m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use'),
+    ).length;
+    if (done > 0) log(`UI step ${done} result: ${JSON.stringify(last.slice(0, 300))}`);
+    if (done < steps.length) return steps[done]();
+    return say('First line of the answer.\nSecond line, **bold** across\nthe break.\nLast line.');
+  }
   if (first.includes('list tools')) {
     log(`TOOLS: ${tools.join(',')}`);
     return say('listed');
@@ -214,6 +228,10 @@ function decide(body) {
       (m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use'),
     ).length;
     if (done > 0) log(`PLAN step ${done} result: ${JSON.stringify(last.slice(0, 220))}`);
+    if (done >= 4) {
+      const shape = msgs.slice(-3).map((m) => `${m.role}[${(Array.isArray(m.content) ? m.content : [{ type: 'text', text: m.content }]).map((b) => b.type === 'tool_result' ? `tool_result(${JSON.stringify(flat(b.content).slice(0, 90))})` : b.type === 'text' ? `text(${JSON.stringify(b.text.slice(0, 40))})` : b.type).join(', ')}]`);
+      log(`PLAN after present_plan: ${shape.join(' ; ')}`);
+    }
     if (done === 0) log(`PLAN tools offered: present_plan=${!!tool('present_plan')} write=${!!tool('write')} shell=${!!tool('shell')}`);
     if (done < steps.length) return steps[done]();
     return say('plan scenario finished');
@@ -246,6 +264,7 @@ http.createServer((req, res) => {
       }
       await sleep(400);
     }
+    if (flat(body.messages[0]?.content).includes('show ui')) await sleep(1500);
     let content;
     try {
       content = decide(body);

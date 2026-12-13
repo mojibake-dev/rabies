@@ -10,9 +10,9 @@ mod output;
 mod paste;
 mod program_status;
 mod rabies_ui;
+mod status;
 pub mod streaming_buffer;
 mod task_execution_display;
-mod thinking;
 
 use crate::session::program_status::{BlockedKind, ProgramStatus};
 use crate::session::task_execution_display::{
@@ -49,6 +49,7 @@ use goose::agents::{
 };
 use goose::config::extensions::name_to_key;
 use goose::config::{Config, GooseMode};
+use goose::session::extension_data::PlanState;
 use input::InputResult;
 use rmcp::model::ServerNotification;
 use rmcp::model::{ElicitationAction, PromptMessage};
@@ -58,7 +59,8 @@ use strum::VariantNames;
 use goose::config::paths::Paths;
 use goose::config::providers;
 use goose::conversation::message::{
-    ActionRequiredData, Message, MessageContent, ToolConfirmationRequest,
+    ActionRequiredData, Message, MessageContent, SystemNotificationType,
+    ToolConfirmationRequest,
 };
 use goose::providers::inventory::ProviderInventoryService;
 use goose::session::SessionManager;
@@ -272,6 +274,9 @@ pub struct CliSession {
     /// gate.
     extension_loading: Option<AbortOnDropHandle<Result<Vec<ExtensionFailure>>>>,
     loading_announced: bool,
+    /// rabies: a message to send as if typed at the next prompt, such as what the user
+    /// wants changed in a plan they declined.
+    next_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,6 +370,7 @@ impl CliSession {
             stats,
             extension_loading,
             loading_announced: false,
+            next_prompt: None,
         }
     }
 
@@ -719,7 +725,10 @@ impl CliSession {
 
             output::run_status_hook("waiting");
             program_status::report_idle();
-            let input = input::get_input(&mut editor, Some(&conversation_strings))?;
+            let input = match self.next_prompt.take() {
+                Some(text) => InputResult::Message(text),
+                None => input::get_input(&mut editor, Some(&conversation_strings))?,
+            };
             self.apply_cycled_mode().await?;
             // Peer messages ride with the next message, or go alone on an empty Enter.
             #[cfg(unix)]
@@ -1527,9 +1536,18 @@ impl CliSession {
             )
             .await?;
 
+        // rabies: the status line, up for the whole turn while someone watches.
+        let status_turn =
+            (!is_json_mode && !is_stream_json_mode && (interactive || status::is_up()))
+                .then(|| status::turn(output::WAITING));
+        let mut running_tools: Vec<(String, String)> = Vec::new();
+        // rabies: a plan the user declined, and what they want changed. The turn stops
+        // once the decline is answered, and the change goes as the next message.
+        let mut revising_plan: Option<(String, String)> = None;
         let mut progress_bars = output::McpSpinners::new();
         let cancel_token_clone = cancel_token.clone();
         let mut markdown_buffer = streaming_buffer::MarkdownBuffer::new();
+        markdown_buffer.set_whole_lines(status::is_up());
         let mut prompted_credits_urls: HashSet<String> = HashSet::new();
         let mut has_prompted_elicitation = false;
         let mut thinking_header_shown = false;
@@ -1558,7 +1576,38 @@ impl CliSession {
                                         ProgramStatus::Blocked(BlockedKind::Permission),
                                         Some(&confirmation_request.tool_name),
                                     );
-                                    let permission = prompt_tool_confirmation(&confirmation_request)?;
+                                    let permission = if confirmation_request.tool_name
+                                        == goose::agents::platform_extensions::plan::PRESENT_PLAN_TOOL_NAME
+                                    {
+                                        let sessions = &self.services.session_manager;
+                                        let return_mode = sessions
+                                            .get_session(&self.session_id, false)
+                                            .await
+                                            .map_or(GooseMode::Approve, |session| {
+                                                PlanState::of(&session).return_mode()
+                                            });
+                                        match prompt_plan_approval(&confirmation_request, return_mode)? {
+                                            Some(mode) => {
+                                                // Approving returns to PlanState's mode, so
+                                                // the plan tool reports where it went.
+                                                if mode != return_mode {
+                                                    let state = PlanState { return_to: Some(mode) };
+                                                    sessions.set_extension_state(&self.session_id, &state).await?;
+                                                }
+                                                Permission::AllowOnce
+                                            }
+                                            None => {
+                                                revising_plan = Some((
+                                                    confirmation_request.id.clone(),
+                                                    prompt_plan_revision()?,
+                                                ));
+                                                Permission::DenyOnce
+                                            }
+                                        }
+                                    } else {
+                                        prompt_tool_confirmation(&confirmation_request)?
+                                    };
+                                    status::resume();
                                     program_status::report(ProgramStatus::Working, None);
                                     permission
                                 } else if confirmation_request.tool_name
@@ -1598,7 +1647,7 @@ impl CliSession {
 
                                 let cancelled_by_user = selected_permission == Permission::Cancel;
                                 if cancelled_by_user {
-                                    output::render_text("Tool call cancelled. Returning to chat...", Some(Color::Yellow), true);
+                                    status::print(|| output::render_text("Tool call cancelled. Returning to chat...", Some(Color::Yellow), true));
                                 }
                                 self.services
                                     .submit_tool_confirmation(
@@ -1646,14 +1695,16 @@ impl CliSession {
                                 output::hide_thinking();
                                 let _ = progress_bars.hide();
 
-                                match prompt_elicitation(
+                                let answered = prompt_elicitation(
                                     &self.services,
                                     &mut self.messages,
                                     &session_config,
                                     &cancel_token_clone,
                                     request,
                                     &mut has_prompted_elicitation,
-                                ).await {
+                                ).await;
+                                status::resume();
+                                match answered {
                                     Ok(false) => {}
                                     Ok(true) => {
                                         cancel_token_clone.cancel();
@@ -1672,24 +1723,36 @@ impl CliSession {
                                 log_tool_metrics(&message, &self.messages);
                                 self.messages.push(message.clone());
 
-                                if interactive { output::hide_thinking() };
                                 let _ = progress_bars.hide();
 
                                 if is_stream_json_mode {
                                     emit_stream_event(&StreamEvent::Message { message: message.clone() });
                                 } else if !is_json_mode {
-                                    if message.is_user_visible() && message.id != streamed.0 {
-                                        if streamed.1 {
-                                            output::flush_markdown_buffer_current_theme(&mut markdown_buffer);
-                                            println!();
+                                    let debug = self.debug;
+                                    status::print(|| {
+                                        if message.is_user_visible() && message.id != streamed.0 {
+                                            if streamed.1 {
+                                                output::flush_markdown_buffer_current_theme(&mut markdown_buffer);
+                                                println!();
+                                            }
+                                            streamed.0 = message.id.clone();
                                         }
-                                        streamed.0 = message.id.clone();
-                                    }
-                                    output::render_message_streaming(&message, &mut markdown_buffer, &mut thinking_header_shown, &mut output_limit, self.debug);
-                                    if message.is_user_visible() {
-                                        streamed.1 = message.user_visible_content().content.last().is_some_and(|content| {
-                                            matches!(content, MessageContent::Text(_) | MessageContent::ToolResponse(_))
-                                        });
+                                        output::render_message_streaming(&message, &mut markdown_buffer, &mut thinking_header_shown, &mut output_limit, debug);
+                                        if message.is_user_visible() {
+                                            streamed.1 = message.user_visible_content().content.last().is_some_and(|content| {
+                                                matches!(content, MessageContent::Text(_) | MessageContent::ToolResponse(_))
+                                            });
+                                        }
+                                    });
+                                    status::set(&doing_now(&message, &mut running_tools));
+                                    let declined = revising_plan
+                                        .as_ref()
+                                        .is_some_and(|(id, _)| has_tool_response(&self.messages, id));
+                                    if let Some((_, change)) = revising_plan.take_if(|_| declined) {
+                                        cancel_token_clone.cancel();
+                                        drain_stopped_run(&mut stream, &mut self.messages, &mut last_usage).await;
+                                        self.next_prompt = Some(change).filter(|text| !text.trim().is_empty());
+                                        break;
                                     }
                                     maybe_open_credits_top_up_url(
                                         &message,
@@ -1720,6 +1783,7 @@ impl CliSession {
                             self.messages = updated_conversation;
                         }
                         Some(Err(e)) => {
+                            status::end();
                             if interactive || !is_stream_json_mode {
                                 handle_agent_error(&e, is_stream_json_mode);
                             }
@@ -1742,6 +1806,7 @@ impl CliSession {
                     }
                 }
                 _ = cancel_token_clone.cancelled() => {
+                    status::end();
                     drain_stopped_run(&mut stream, &mut self.messages, &mut last_usage).await;
                     drop(stream);
                     if let Err(e) = self.handle_interrupted_messages(true).await {
@@ -1752,6 +1817,7 @@ impl CliSession {
             }
         }
 
+        drop(status_turn);
         let failed = input_failed
             || stream_error.is_some()
             || self
@@ -2516,6 +2582,102 @@ fn prompt_tool_confirmation(request: &ToolConfirmationRequest) -> Result<Permiss
     }
 }
 
+/// rabies: the answers to a presented plan, as the mode to carry it out in. Yes goes back
+/// to the mode the session was in before planning; unless that was auto, a second yes
+/// carries the plan out in auto mode, so nothing asks again. `None` keeps planning.
+fn plan_choices(return_mode: GooseMode) -> Vec<(Option<GooseMode>, &'static str, String)> {
+    let mut choices = vec![(
+        Some(return_mode),
+        "Yes",
+        format!("leave plan mode for {return_mode} mode and make the changes"),
+    )];
+    if return_mode != GooseMode::Auto {
+        choices.push((
+            Some(GooseMode::Auto),
+            "Yes, in auto mode",
+            "make the changes without asking first".to_string(),
+        ));
+    }
+    choices.push((None, "No, keep planning", "say what should change".to_string()));
+    choices
+}
+
+/// rabies: shows a presented plan as markdown and asks whether to carry it out, the way
+/// approving any tool call would, but saying what approving means.
+fn prompt_plan_approval(
+    request: &ToolConfirmationRequest,
+    return_mode: GooseMode,
+) -> Result<Option<GooseMode>> {
+    output::hide_thinking();
+    output::emit_attention_bell();
+    let plan = request
+        .arguments
+        .get("plan")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    output::render_plan(plan);
+    let mut select = cliclack::select("Carry out this plan?");
+    for (mode, label, hint) in plan_choices(return_mode) {
+        select = select.item(mode, label, hint);
+    }
+    match select.interact() {
+        Ok(mode) => Ok(mode),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// rabies: what the user wants changed in a plan they declined; empty when they would
+/// rather say it at the prompt.
+fn prompt_plan_revision() -> Result<String> {
+    let answer = cliclack::input("What should change?")
+        .placeholder("Enter to answer at the prompt instead")
+        .required(false)
+        .interact::<String>();
+    match answer {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(String::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// rabies: what the turn is doing once `message` has arrived, for the status line. The
+/// tools that have been called and not yet answered come first, latest first; then what
+/// the message itself was: writing, thinking, or a step the agent announced, such as
+/// compacting the conversation; otherwise the turn waits for the model.
+fn doing_now(message: &Message, running: &mut Vec<(String, String)>) -> String {
+    for content in &message.content {
+        match content {
+            MessageContent::ToolRequest(request) => {
+                if let Ok(call) = &request.tool_call {
+                    running.retain(|(id, _)| id != &request.id);
+                    running.push((request.id.clone(), status::doing_tool(call)));
+                }
+            }
+            MessageContent::ToolResponse(response) => running.retain(|(id, _)| id != &response.id),
+            _ => {}
+        }
+    }
+    if let Some((_, doing)) = running.last() {
+        return doing.clone();
+    }
+    match message.content.last() {
+        Some(MessageContent::Text(text)) if !text.text.trim().is_empty() => "Writing".to_string(),
+        Some(MessageContent::Thinking(_) | MessageContent::RedactedThinking(_)) => {
+            "Thinking".to_string()
+        }
+        Some(MessageContent::SystemNotification(notification))
+            if matches!(
+                notification.notification_type,
+                SystemNotificationType::ThinkingMessage | SystemNotificationType::ProgressMessage
+            ) =>
+        {
+            notification.msg.trim_end_matches(['.', '…']).to_string()
+        }
+        _ => output::WAITING.to_string(),
+    }
+}
+
 /// Extract tool confirmation request from a message
 fn find_tool_confirmation(message: &Message) -> Option<ToolConfirmationRequest> {
     message.content.iter().find_map(|content| {
@@ -2683,12 +2845,14 @@ fn handle_mcp_notification(
                             return;
                         }
                         if !is_json_mode {
-                            output::render_subagent_tool_call(
-                                subagent_id,
-                                tool_name,
-                                arguments.as_ref(),
-                                debug,
-                            );
+                            status::print(|| {
+                                output::render_subagent_tool_call(
+                                    subagent_id,
+                                    tool_name,
+                                    arguments.as_ref(),
+                                    debug,
+                                )
+                            });
                             return;
                         }
                     }
@@ -2876,7 +3040,7 @@ fn display_log_notification(
         if interactive {
             let _ = progress_bars.hide();
             if !is_json_mode {
-                println!("{}", console::style(formatted_message).green().dim());
+                status::print(|| println!("{}", console::style(formatted_message).green().dim()));
             }
         } else if !is_json_mode {
             progress_bars.log(formatted_message);
@@ -2887,10 +3051,12 @@ fn display_log_notification(
                 let _ = progress_bars.hide();
             }
             if !is_json_mode {
-                for line in formatted_message.lines() {
-                    println!("    {}", console::style(line).dim());
-                }
-                std::io::stdout().flush().unwrap();
+                status::print(|| {
+                    for line in formatted_message.lines() {
+                        println!("    {}", console::style(line).dim());
+                    }
+                    std::io::stdout().flush().unwrap();
+                });
             }
         } else if ntype == "shell_output" {
             let config = Config::global();
@@ -2904,12 +3070,12 @@ fn display_log_notification(
                     let _ = progress_bars.hide();
                 }
                 if !is_json_mode {
-                    println!("    {}", console::style(formatted_message).dim());
+                    status::print(|| println!("    {}", console::style(formatted_message).dim()));
                 }
             }
         }
     } else if output::is_showing_thinking() {
-        output::set_thinking_message(&formatted_message.to_string());
+        output::set_thinking_message(formatted_message);
     } else {
         progress_bars.log(formatted_message);
     }
@@ -3054,6 +3220,36 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
     use test_case::test_case;
+
+    #[test]
+    fn the_status_line_names_an_announced_step() {
+        let compacting = Message::assistant().with_system_notification(
+            SystemNotificationType::ThinkingMessage,
+            "Compacting the conversation...",
+        );
+        assert_eq!(
+            doing_now(&compacting, &mut Vec::new()),
+            "Compacting the conversation"
+        );
+        let said = Message::assistant()
+            .with_system_notification(SystemNotificationType::InlineMessage, "Compacted");
+        assert_eq!(doing_now(&said, &mut Vec::new()), output::WAITING);
+    }
+
+    #[test]
+    fn a_plan_can_be_carried_out_in_auto_mode_unless_it_already_would_be() {
+        let modes = |from| {
+            plan_choices(from)
+                .into_iter()
+                .map(|(mode, _, _)| mode)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            modes(GooseMode::Approve),
+            [Some(GooseMode::Approve), Some(GooseMode::Auto), None]
+        );
+        assert_eq!(modes(GooseMode::Auto), [Some(GooseMode::Auto), None]);
+    }
 
     #[test]
     fn json_output_keeps_a_separate_output_limit_marker() {

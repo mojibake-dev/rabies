@@ -46,6 +46,12 @@ pub trait ToolApproval<S>: MaybeSend + MaybeSync {
     ) -> Result<()> {
         Ok(())
     }
+
+    /// rabies: what the model is told when the user declines `request`, in place of the
+    /// operation's default. A declined plan, for one, asks for a revision, not a stop.
+    fn declined_message(&self, _request: &ToolRequest) -> Option<String> {
+        None
+    }
 }
 
 pub fn confirmation_response_message(tool_call_id: &str, permission: Permission) -> Message {
@@ -100,7 +106,12 @@ impl<'a, S> ToolApprovalOperation<'a, S> {
             return applied([E::from(seen_message(&[&request.id]))]);
         }
         let mut tool_responses = Message::user();
-        add_error_response(&mut tool_responses, request, &self.declined_message);
+        let declined = self.approval.declined_message(request);
+        add_error_response(
+            &mut tool_responses,
+            request,
+            declined.as_deref().unwrap_or(&self.declined_message),
+        );
         applied([E::from(emit.message(tool_responses))])
     }
 

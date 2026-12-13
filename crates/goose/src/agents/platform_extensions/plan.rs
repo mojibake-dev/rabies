@@ -24,6 +24,10 @@ use tokio_util::sync::CancellationToken;
 
 pub static EXTENSION_NAME: &str = "plan";
 pub const PRESENT_PLAN_TOOL_NAME: &str = "present_plan";
+/// What the model hears when the user declines a plan: revise it, don't stop.
+pub const PLAN_DECLINED: &str = "The user did not approve this plan. Plan mode is still on, \
+    so nothing may change yet. Revise the plan using what the user says next, then present it \
+    again with present_plan.";
 
 const PLAN_MODE_REMINDER: &str = indoc! {"
     Plan mode is on: this session is read-only. Read files, search, and run shell

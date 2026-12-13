@@ -1,0 +1,255 @@
+//! rabies: the status line at the bottom of a turn. It says what the turn is doing, such
+//! as waiting for the model, writing, or running a command, and for how long, and it stays
+//! at the bottom while output scrolls above it: what a turn prints goes through [`print`],
+//! which lifts the line, prints, and puts it back, as indicatif's `suspend` does for any
+//! progress bar.
+//!
+//! Text printed under the line must end at a line break, since redrawing the line clears
+//! the row the cursor is on; the streamed reply holds a partial line back while the
+//! status line is up ([`super::streaming_buffer::MarkdownBuffer::set_whole_lines`]).
+
+use std::cell::{Cell, RefCell};
+use std::io::IsTerminal;
+use std::time::Duration;
+
+use goose::conversation::message::ToolNameParts;
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle};
+use rmcp::model::CallToolRequestParams;
+use serde_json::Value;
+
+const TICK: Duration = Duration::from_millis(100);
+/// The longest command or path the line quotes.
+const SUBJECT_CHARS: usize = 60;
+
+struct Status {
+    bars: MultiProgress,
+    line: ProgressBar,
+}
+
+thread_local! {
+    static STATUS: RefCell<Option<Status>> = const { RefCell::new(None) };
+    /// Set while [`print`] runs, when the line must not be touched: its bars are locked.
+    static PRINTING: Cell<bool> = const { Cell::new(false) };
+    /// What [`set`] was asked to say while [`print`] ran.
+    static DEFERRED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn line_style() -> ProgressStyle {
+    ProgressStyle::with_template("  {spinner:.dim} {msg}{took:.dim}")
+        .expect("the status template parses")
+        .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ")
+        .with_key(
+            "took",
+            |state: &ProgressState, out: &mut dyn std::fmt::Write| {
+                let secs = state.elapsed().as_secs();
+                let took = match secs {
+                    0..60 => format!("{secs}s"),
+                    _ => format!("{}m {:02}s", secs / 60, secs % 60),
+                };
+                let _ = write!(out, " · {took} · ctrl+c to interrupt");
+            },
+        )
+}
+
+/// Puts the status line up saying `doing`, or changes what it says if it is up. Only on
+/// a terminal.
+pub fn begin(doing: &str) {
+    if !std::io::stderr().is_terminal() {
+        return;
+    }
+    let up = STATUS.with(|status| status.borrow().is_some());
+    if up {
+        set(doing);
+        return;
+    }
+    let bars = MultiProgress::with_draw_target(ProgressDrawTarget::stderr());
+    let line = bars.add(
+        ProgressBar::new_spinner()
+            .with_style(line_style())
+            .with_message(doing.to_string()),
+    );
+    line.enable_steady_tick(TICK);
+    STATUS.with(|status| *status.borrow_mut() = Some(Status { bars, line }));
+}
+
+/// Changes what the line says, if it is up.
+pub fn set(doing: &str) {
+    if PRINTING.with(Cell::get) {
+        DEFERRED.with(|deferred| *deferred.borrow_mut() = Some(doing.to_string()));
+        return;
+    }
+    STATUS.with(|status| {
+        if let Some(status) = status.borrow().as_ref() {
+            status.line.set_message(doing.to_string());
+        }
+    });
+}
+
+/// Whether the line is up.
+pub fn is_up() -> bool {
+    STATUS.with(|status| status.borrow().is_some())
+}
+
+/// Runs `f`, which prints, with the line lifted out of its way.
+pub fn print<R>(f: impl FnOnce() -> R) -> R {
+    let bars = STATUS.with(|status| status.borrow().as_ref().map(|s| s.bars.clone()));
+    let Some(bars) = bars.filter(|_| !PRINTING.with(Cell::get)) else {
+        return f();
+    };
+    PRINTING.with(|printing| printing.set(true));
+    let result = bars.suspend(f);
+    PRINTING.with(|printing| printing.set(false));
+    if let Some(doing) = DEFERRED.with(|deferred| deferred.borrow_mut().take()) {
+        set(&doing);
+    }
+    result
+}
+
+/// Takes the line down for a prompt, which owns the screen until [`resume`].
+pub fn pause() {
+    STATUS.with(|status| {
+        if let Some(status) = status.borrow().as_ref() {
+            let _ = status.bars.clear();
+            status.bars.set_draw_target(ProgressDrawTarget::hidden());
+        }
+    });
+}
+
+/// Puts the line back after [`pause`].
+pub fn resume() {
+    STATUS.with(|status| {
+        if let Some(status) = status.borrow().as_ref() {
+            status.bars.set_draw_target(ProgressDrawTarget::stderr());
+            status.line.tick();
+        }
+    });
+}
+
+/// Puts the line up for a turn and takes it down when dropped, however the turn ends.
+#[must_use]
+pub fn turn(doing: &str) -> Turn {
+    begin(doing);
+    Turn
+}
+
+pub struct Turn;
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        end();
+    }
+}
+
+/// Takes the line down for good at the end of a turn.
+pub fn end() {
+    if let Some(status) = STATUS.with(|status| status.borrow_mut().take()) {
+        status.line.finish_and_clear();
+        let _ = status.bars.clear();
+    }
+}
+
+/// Adds `bar`, such as the last lines of a running command, just above the line. Without
+/// a line up, it gets bars of its own.
+pub fn add_above(bar: ProgressBar) -> (MultiProgress, ProgressBar) {
+    STATUS.with(|status| match status.borrow().as_ref() {
+        Some(status) => {
+            let bar = status.bars.insert_before(&status.line, bar);
+            (status.bars.clone(), bar)
+        }
+        None => {
+            let bars = MultiProgress::new();
+            let bar = bars.add(bar);
+            (bars, bar)
+        }
+    })
+}
+
+/// What running `call` is, for the line: the command a shell runs, the file an edit
+/// changes, and so on.
+pub fn doing_tool(call: &CallToolRequestParams) -> String {
+    let arg = |key: &str| {
+        call.arguments
+            .as_ref()
+            .and_then(|args| args.get(key))
+            .and_then(Value::as_str)
+            .map(subject)
+    };
+    let name = ToolNameParts::from(call.name.as_ref()).tool_name;
+    match (name, arg("command"), arg("path")) {
+        ("shell", Some(command), _) => format!("Running {command}"),
+        ("edit", _, Some(path)) => format!("Editing {path}"),
+        ("write", _, Some(path)) => format!("Writing {path}"),
+        ("tree", _, path) => format!("Listing {}", path.as_deref().unwrap_or(".")),
+        ("read_image", _, Some(path)) => format!("Looking at {path}"),
+        ("excerpt", _, _) => {
+            let op = arg("op").unwrap_or_else(|| "outline".to_string());
+            let target = arg("target").or_else(|| arg("path"));
+            match target {
+                Some(target) => format!("Reading {target} ({op})"),
+                None => format!("Reading the code ({op})"),
+            }
+        }
+        ("splice", _, _) => "Editing files".to_string(),
+        ("subagent" | "delegate", _, _) => "Running a subagent".to_string(),
+        ("present_plan", _, _) => "Presenting the plan".to_string(),
+        (other, _, _) => format!("Running {other}"),
+    }
+}
+
+/// `text`'s first line, cut to fit the line.
+fn subject(text: &str) -> String {
+    let first = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let more = text.trim().lines().count() > 1;
+    let mut cut: String = first.trim().chars().take(SUBJECT_CHARS).collect();
+    if more || first.trim().chars().count() > SUBJECT_CHARS {
+        cut.push('…');
+    }
+    cut
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn call(name: &str, args: Value) -> CallToolRequestParams {
+        CallToolRequestParams::new(name.to_string())
+            .with_arguments(args.as_object().unwrap().clone())
+    }
+
+    #[test]
+    fn says_what_a_tool_call_does() {
+        let shell = call("shell", json!({"command": "cargo test\n  -p goose"}));
+        assert_eq!(doing_tool(&shell), "Running cargo test…");
+        let edit = call(
+            "edit",
+            json!({"path": "src/lib.rs", "before": "a", "after": "b"}),
+        );
+        assert_eq!(doing_tool(&edit), "Editing src/lib.rs");
+        let show = call("excerpt", json!({"op": "show", "target": "fn plan"}));
+        assert_eq!(doing_tool(&show), "Reading fn plan (show)");
+        let other = call("fetch", json!({}));
+        assert_eq!(doing_tool(&other), "Running fetch");
+    }
+
+    #[test]
+    fn a_long_command_is_cut() {
+        let long = "x".repeat(SUBJECT_CHARS + 10);
+        let said = subject(&long);
+        assert_eq!(said.chars().count(), SUBJECT_CHARS + 1);
+        assert!(said.ends_with('…'));
+    }
+
+    #[test]
+    fn off_a_terminal_nothing_is_up_and_printing_just_runs() {
+        // Tests run with stderr captured, so the line never goes up.
+        begin("Waiting for the model");
+        assert!(!is_up() || std::io::stderr().is_terminal());
+        assert_eq!(print(|| 7), 7);
+        end();
+        assert!(!is_up());
+    }
+}

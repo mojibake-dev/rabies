@@ -225,6 +225,8 @@ static INLINE_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
 pub struct MarkdownBuffer {
     buffer: String,
     checkpoint: ScanCheckpoint,
+    /// rabies: hand out whole lines only, for printing under the status line.
+    whole_lines: bool,
 }
 
 /// Scan progress carried across `push` calls: `pos` is a line-start byte
@@ -237,6 +239,8 @@ struct ScanCheckpoint {
     pos: usize,
     state: ParseState,
     last_safe: usize,
+    /// The last clean boundary that is also a line start.
+    last_safe_line: usize,
 }
 
 /// Tracks the current parsing state for markdown constructs.
@@ -282,6 +286,12 @@ impl MarkdownBuffer {
     /// Create a new empty buffer.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// rabies: whether [`Self::push`] hands out only whole lines, ending at a line break,
+    /// as text printed under the status line must ([`super::status`]).
+    pub fn set_whole_lines(&mut self, whole_lines: bool) {
+        self.whole_lines = whole_lines;
     }
 
     /// Add a chunk of markdown text to the buffer.
@@ -353,7 +363,9 @@ impl MarkdownBuffer {
     fn find_safe_end(&mut self) -> usize {
         let mut state = self.checkpoint.state.clone();
         let mut last_safe: usize = self.checkpoint.last_safe;
+        let mut last_safe_line: usize = self.checkpoint.last_safe_line;
         let bytes = self.buffer.as_bytes();
+        let line_start = |at: usize| at == 0 || bytes[at - 1] == b'\n';
         let len = bytes.len();
         let mut pos: usize = self.checkpoint.pos;
         let stable_limit = self.stable_scan_limit();
@@ -366,6 +378,7 @@ impl MarkdownBuffer {
                     pos,
                     state: state.clone(),
                     last_safe,
+                    last_safe_line,
                 };
             }
 
@@ -374,6 +387,9 @@ impl MarkdownBuffer {
                     pos = new_pos;
                     if state.is_clean() {
                         last_safe = pos;
+                        if line_start(pos) {
+                            last_safe_line = pos;
+                        }
                     }
                     continue;
                 }
@@ -401,6 +417,9 @@ impl MarkdownBuffer {
 
                 if state.is_clean() {
                     last_safe = token_end;
+                    if line_start(token_end) {
+                        last_safe_line = token_end;
+                    }
                 }
             }
 
@@ -408,13 +427,18 @@ impl MarkdownBuffer {
                 state.pending_heading = false;
                 if state.is_clean() {
                     last_safe = line_end;
+                    last_safe_line = line_end;
                 }
             }
 
             pos = line_end;
         }
 
-        last_safe
+        if self.whole_lines {
+            last_safe_line
+        } else {
+            last_safe
+        }
     }
 
     /// Process block-level constructs at the start of a line.
@@ -593,6 +617,26 @@ impl MarkdownBuffer {
 mod tests {
     use super::*;
     use test_case::test_case;
+
+    #[test]
+    fn whole_lines_hold_a_partial_line_back() {
+        let mut buffer = MarkdownBuffer::new();
+        buffer.set_whole_lines(true);
+        assert_eq!(buffer.push("Hello **wor"), None);
+        assert_eq!(
+            buffer.push("ld** and\nmore").as_deref(),
+            Some("Hello **world** and\n")
+        );
+        assert_eq!(
+            buffer.push(" text\n```rust\nfn a() {}\n").as_deref(),
+            Some("more text\n")
+        );
+        assert_eq!(
+            buffer.push("```\nafter").as_deref(),
+            Some("```rust\nfn a() {}\n```\n")
+        );
+        assert_eq!(buffer.flush(), "after");
+    }
 
     /// Process chunks through the buffer and return all outputs (skipping None, including flush)
     fn stream(chunks: &[&str]) -> Vec<String> {

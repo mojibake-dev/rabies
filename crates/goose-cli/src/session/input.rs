@@ -107,6 +107,23 @@ impl rustyline::ConditionalEventHandler for ModeCycleHandler {
     }
 }
 
+/// rabies: Ctrl+O at the prompt opens the collapsed tool output in a pager, as Ctrl+O
+/// expands it in Claude Code; the prompt repaints when the pager closes.
+struct ExpandHandler;
+
+impl rustyline::ConditionalEventHandler for ExpandHandler {
+    fn handle(
+        &self,
+        _event: &rustyline::Event,
+        _n: u16,
+        _positive: bool,
+        _ctx: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        super::output::page_tool_output();
+        Some(rustyline::Cmd::Repaint)
+    }
+}
+
 /// The Ctrl-modified character that inserts a newline instead of submitting the
 /// prompt. Configurable via `GOOSE_CLI_NEWLINE_KEY`, defaulting to `j` (Ctrl+J).
 /// Characters already bound to other actions are rejected: `m` (Ctrl+M is Enter)
@@ -207,6 +224,11 @@ pub fn get_input(
     editor.bind_sequence(
         rustyline::KeyEvent(rustyline::KeyCode::Char('c'), rustyline::Modifiers::CTRL),
         rustyline::EventHandler::Conditional(Box::new(CtrlCHandler::new(completion_cache))),
+    );
+
+    editor.bind_sequence(
+        rustyline::KeyEvent(rustyline::KeyCode::Char('o'), rustyline::Modifiers::CTRL),
+        rustyline::EventHandler::Conditional(Box::new(ExpandHandler)),
     );
 
     let input = match read_paste_aware_input(editor, paste_state) {

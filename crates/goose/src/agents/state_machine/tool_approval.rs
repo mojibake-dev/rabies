@@ -35,6 +35,15 @@ impl<'a> GooseToolApproval<'a> {
 
 #[async_trait]
 impl ToolApproval<Session> for GooseToolApproval<'_> {
+    fn declined_message(&self, request: &ToolRequest) -> Option<String> {
+        use crate::agents::platform_extensions::plan;
+        request
+            .tool_call
+            .as_ref()
+            .is_ok_and(|call| call.name == plan::PRESENT_PLAN_TOOL_NAME)
+            .then(|| plan::PLAN_DECLINED.to_string())
+    }
+
     async fn check(
         &self,
         session: &Session,
