@@ -1,4 +1,3 @@
-use goose::agents::execute_commands::list_commands;
 use goose::config::{Config, GooseMode};
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::highlight::{CmdKind, Highlighter};
@@ -6,7 +5,8 @@ use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::{Context, Helper, Result};
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use strum::VariantNames;
 
 use super::{CompletionCache, HintStatus};
@@ -233,31 +233,10 @@ impl GooseCompleter {
 
     /// Complete slash commands
     fn complete_slash_commands(&self, line: &str) -> Result<(usize, Vec<Pair>)> {
-        let mut commands = vec![
-            "/exit".to_string(),
-            "/quit".to_string(),
-            "/help".to_string(),
-            "/?".to_string(),
-            "/t".to_string(),
-            "/extension".to_string(),
-            "/builtin".to_string(),
-            "/mode".to_string(),
-            "/model".to_string(),
-            "/new".to_string(),
-        ];
-        commands.extend(
-            list_commands()
-                .iter()
-                .map(|command| format!("/{}", command.name)),
-        );
-        commands.sort();
-        commands.dedup();
-
         // Find commands that match the prefix
-        let matching_commands: Vec<Pair> = commands
-            .iter()
-            .filter(|cmd| cmd.starts_with(line))
-            .map(|cmd| Pair {
+        let matching_commands: Vec<Pair> = matching_slash_commands(line)
+            .into_iter()
+            .map(|(cmd, _)| Pair {
                 display: cmd.to_string(),
                 replacement: format!("{} ", cmd), // Add a space after the command
             })
@@ -517,6 +496,94 @@ impl Completer for GooseCompleter {
 impl Helper for GooseCompleter {}
 
 // Implement required traits with default implementations
+/// rabies: the prompt's own commands and what they do. goose adds its agent commands,
+/// recipes and skills ([`slash_commands`]).
+const PROMPT_COMMANDS: &[(&str, &str)] = &[
+    ("/builtin", "Add builtin extensions by name"),
+    ("/edit", "Write the message in your editor"),
+    ("/exit", "Leave the session"),
+    (
+        "/extension",
+        "Add a stdio extension: ENV=value command args",
+    ),
+    ("/help", "Show the commands and keys"),
+    ("/mode", "Set the mode for this session and the next ones"),
+    ("/model", "Show or switch the model"),
+    (
+        "/new",
+        "Start a fresh session with this provider, model and extensions",
+    ),
+    (
+        "/plan",
+        "Plan mode for this session, optionally starting on a task",
+    ),
+    (
+        "/r",
+        "Show tool calls and output in full, or collapsed again",
+    ),
+    ("/rename", "Rename this session"),
+    ("/t", "Switch between the light, dark and ANSI themes"),
+];
+
+/// Commands by name, with what each does.
+type Commands = Vec<(String, String)>;
+
+/// Every command the prompt takes, with what it does, sorted: its own, then goose's
+/// agent commands, recipes and skills, as goose lists them for its ACP clients.
+fn slash_commands() -> Commands {
+    let mut commands: Commands = PROMPT_COMMANDS
+        .iter()
+        .map(|(name, does)| (name.to_string(), does.to_string()))
+        .collect();
+    let cwd = std::env::current_dir().ok();
+    for entry in goose::slash_commands::slash_command::list_acp_commands(cwd.as_deref()) {
+        let name = format!("/{}", entry.name);
+        if !commands.iter().any(|(known, _)| *known == name) {
+            commands.push((name, entry.description));
+        }
+    }
+    commands.sort();
+    commands
+}
+
+/// The commands starting with `typed`. Finding skills reads the disk, so the list is
+/// kept for a few seconds rather than found again on every key.
+fn matching_slash_commands(typed: &str) -> Commands {
+    static FOUND: Mutex<Option<(Instant, Commands)>> = Mutex::new(None);
+    let mut found = FOUND
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !found
+        .as_ref()
+        .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(10))
+    {
+        *found = Some((Instant::now(), slash_commands()));
+    }
+    found
+        .as_ref()
+        .map(|(_, commands)| {
+            commands
+                .iter()
+                .filter(|(name, _)| name.starts_with(typed))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The command the menu lists first for `typed`, when `typed` is part of a command's
+/// name and not a whole one.
+pub fn expand_command(typed: &str) -> Option<String> {
+    if !typed.starts_with('/') || typed.contains(char::is_whitespace) {
+        return None;
+    }
+    let matching = matching_slash_commands(typed);
+    if matching.iter().any(|(name, _)| name == typed) {
+        return None;
+    }
+    matching.into_iter().next().map(|(name, _)| name)
+}
+
 impl Hinter for GooseCompleter {
     type Hint = super::rabies_ui::Footer;
 
@@ -527,6 +594,13 @@ impl Hinter for GooseCompleter {
             && self.completion_cache.read().unwrap().hint_status != HintStatus::Default
         {
             self.completion_cache.write().unwrap().hint_status = HintStatus::Default;
+        }
+        // rabies: typing a command lists the ones that match, as Claude Code does.
+        if line.starts_with('/') && !line.contains(char::is_whitespace) {
+            let commands = matching_slash_commands(line);
+            if !commands.is_empty() {
+                return Some(super::rabies_ui::command_menu(&commands));
+            }
         }
         let cache = self.completion_cache.read().unwrap();
         let notice = match cache.hint_status {
@@ -683,7 +757,7 @@ mod tests {
         let (pos, candidates) = completer.complete_slash_commands("/").unwrap();
         assert_eq!(pos, 0);
         assert!(candidates.len() > 1);
-        for command in list_commands() {
+        for command in goose::agents::execute_commands::list_commands() {
             assert!(
                 candidates
                     .iter()
@@ -696,6 +770,18 @@ mod tests {
         // Test no match
         let (_pos, candidates) = completer.complete_slash_commands("/nonexistent").unwrap();
         assert_eq!(candidates.len(), 0);
+
+        // rabies: Claude Code's /plan and /rename, with what they do for the menu.
+        let plan = matching_slash_commands("/pl");
+        assert_eq!(plan.first().map(|(name, _)| name.as_str()), Some("/plan"));
+        assert!(!plan[0].1.is_empty());
+        assert!(matching_slash_commands("/ren")
+            .iter()
+            .any(|(name, _)| name == "/rename"));
+        assert_eq!(expand_command("/pla").as_deref(), Some("/plan"));
+        assert_eq!(expand_command("/plan"), None);
+        assert_eq!(expand_command("/pl a task"), None);
+        assert_eq!(expand_command("/nonexistent"), None);
     }
 
     #[test]

@@ -225,6 +225,30 @@ pub fn footer(status: &Status, mode: GooseMode, notice: Option<&str>, newline_ke
     Footer(format!("\n{}\n{row}", rule(cols)))
 }
 
+/// The commands matching what is typed, with what each does, in the footer's place under
+/// the input while a command is being typed, as Claude Code lists them.
+pub fn command_menu(commands: &[(String, String)]) -> Footer {
+    const SHOWN: usize = 8;
+    let cols = terminal_cols();
+    let shown = &commands[..commands.len().min(SHOWN)];
+    let width = shown
+        .iter()
+        .map(|(name, _)| name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut lines = vec![String::new(), rule(cols)];
+    for (name, does) in shown {
+        let row = format!("  {name:<width$}  {}", style(does).dim());
+        lines.push(console::truncate_str(&row, cols - 1, "\u{2026}").into_owned());
+    }
+    if commands.len() > SHOWN {
+        let more = commands.len() - SHOWN;
+        let row = format!("  \u{2026} {more} more; type more of the name, or Tab through them");
+        lines.push(style(row).dim().to_string());
+    }
+    Footer(lines.join("\n"))
+}
+
 /// The input box while a turn runs, drawn under its status line: messages sent and not
 /// yet seen by the model, then the box as the prompt draws it, with what is typed so far
 /// and the keys that send or interrupt.

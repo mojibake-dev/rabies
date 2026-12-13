@@ -839,7 +839,16 @@ impl CliSession {
             }
             InputResult::GooseMode(mode) => {
                 history.save(editor);
-                self.handle_goose_mode(&mode).await?;
+                self.handle_goose_mode(&mode, true).await?;
+            }
+            InputResult::Plan(task) => {
+                history.save(editor);
+                self.handle_goose_mode("plan", false).await?;
+                self.next_prompt = task;
+            }
+            InputResult::Rename(name) => {
+                history.save(editor);
+                self.handle_rename(&name).await?;
             }
             InputResult::Model(options) => {
                 history.save(editor);
@@ -1004,7 +1013,8 @@ impl CliSession {
             cache.mode_changed = false;
             cache.mode
         };
-        self.handle_goose_mode(rabies_ui::mode_label(mode)).await
+        self.handle_goose_mode(rabies_ui::mode_label(mode), false)
+            .await
     }
 
     /// The top of the input box, and the status line its footer shows (or upstream's
@@ -1057,7 +1067,9 @@ impl CliSession {
         Ok(())
     }
 
-    async fn handle_goose_mode(&self, mode: &str) -> Result<()> {
+    /// Sets the session's mode; `save` keeps it for later sessions too, as `/mode` does.
+    /// rabies: Shift+Tab and `/plan` change only this session, as in Claude Code.
+    async fn handle_goose_mode(&self, mode: &str, save: bool) -> Result<()> {
         let config = Config::global();
         let mode = match GooseMode::from_str(&mode.to_lowercase()) {
             Ok(mode) => mode,
@@ -1072,8 +1084,31 @@ impl CliSession {
         self.services
             .update_goose_mode(mode, &self.session_id)
             .await?;
-        config.set_goose_mode(mode)?;
-        output::goose_mode_message(&format!("rabies mode set to '{mode}'"));
+        if save {
+            config.set_goose_mode(mode)?;
+            output::goose_mode_message(&format!("rabies mode set to '{mode}'"));
+        } else {
+            output::goose_mode_message(&format!("rabies mode set to '{mode}' for this session"));
+        }
+        Ok(())
+    }
+
+    /// rabies: `/rename`, as in Claude Code; without a name it says the current one.
+    async fn handle_rename(&self, name: &str) -> Result<()> {
+        if name.is_empty() {
+            let current = self.get_session().await?.name;
+            output::goose_mode_message(&format!(
+                "This session is '{current}'. Usage: /rename <name>"
+            ));
+            return Ok(());
+        }
+        self.services
+            .session_manager
+            .update(&self.session_id)
+            .user_provided_name(name)
+            .apply()
+            .await?;
+        output::goose_mode_message(&format!("Session renamed to '{name}'"));
         Ok(())
     }
 

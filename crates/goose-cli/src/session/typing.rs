@@ -83,7 +83,8 @@ impl Draft {
         match key.code {
             KeyCode::Esc => return Action::Interrupt,
             KeyCode::Char('c') if ctrl => return Action::Interrupt,
-            // Enter and Ctrl+J are the same byte here; Alt+Enter is the newline.
+            // Enter and Ctrl+J are the same byte here; Alt+Enter is the newline, as it is
+            // at the prompt.
             KeyCode::Enter if alt => text.insert('\n'),
             KeyCode::Enter => {
                 let typed = text.to_string();

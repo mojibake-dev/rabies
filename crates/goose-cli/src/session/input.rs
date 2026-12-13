@@ -31,6 +31,10 @@ pub enum InputResult {
     Edit(Option<String>),
     ListSkills,
     LoadSkills(Vec<String>),
+    /// rabies: plan mode for this session, then the task if one was given.
+    Plan(Option<String>),
+    /// rabies: the session's new name; empty shows the current one.
+    Rename(String),
 }
 
 #[derive(Debug)]
@@ -215,6 +219,12 @@ pub fn get_input(
         rustyline::EventHandler::Simple(rustyline::Cmd::Newline),
     );
 
+    // rabies: Option+Enter, with Option as Meta, as in Claude Code.
+    editor.bind_sequence(
+        rustyline::KeyEvent(rustyline::KeyCode::Enter, rustyline::Modifiers::ALT),
+        rustyline::EventHandler::Simple(rustyline::Cmd::Newline),
+    );
+
     editor.bind_sequence(
         rustyline::KeyEvent(rustyline::KeyCode::BackTab, rustyline::Modifiers::NONE),
         rustyline::EventHandler::Conditional(Box::new(ModeCycleHandler {
@@ -240,6 +250,8 @@ pub fn get_input(
             _ => return Err(e.into()),
         },
     };
+    // rabies: Enter on part of a command's name runs the first one the menu lists.
+    let input = super::completion::expand_command(&input).unwrap_or(input);
 
     // Add valid input to history (history saving to file is handled in the Session::interactive method)
     if !input.trim().is_empty() {
@@ -375,6 +387,18 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
         }
         s if s == CMD_CLEAR => Some(InputResult::Clear),
         s if s == CMD_NEW => Some(InputResult::New),
+        s if s == "/plan" || s.starts_with("/plan ") => Some(InputResult::Plan(
+            s.strip_prefix("/plan")
+                .map(str::trim)
+                .filter(|task| !task.is_empty())
+                .map(String::from),
+        )),
+        s if s == "/rename" || s.starts_with("/rename ") => Some(InputResult::Rename(
+            s.strip_prefix("/rename")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        )),
         s if s == CMD_COMPACT => Some(InputResult::Compact),
         // Match "/skills" exactly or "/skills " with args - avoids matching e.g. "/skillsextra"
         s if s == CMD_SKILLS || s.starts_with(&format!("{CMD_SKILLS} ")) => {
@@ -480,7 +504,9 @@ fn help_text() -> String {
 /builtin <names> - Add builtin extensions by name (comma-separated)
 /prompts [--extension <name>] - List all available prompts, optionally filtered by extension
 /prompt <n> [--info] [key=value...] - Get prompt info or execute a prompt
-/mode <name> - Set the goose mode to use ({modes})
+/mode <name> - Set the mode, for this session and the next ones ({modes})
+/plan [task] - Plan mode for this session, optionally starting on a task
+/rename <name> - Rename this session
 /model [name] - Show the current model, or switch models for this session while keeping the same provider
 /model --provider <name> [model] - Switch to a different provider (optionally specifying a model)
 /compact - Compact the current conversation to reduce context length while preserving key information.
@@ -494,7 +520,8 @@ fn help_text() -> String {
 
 Navigation:
 Enter - Send message
-Ctrl+{newline_key} - Add a newline (configurable via GOOSE_CLI_NEWLINE_KEY)
+Ctrl+{newline_key} or Option+Enter - Add a newline (Option as Meta; Ctrl+ key: GOOSE_CLI_NEWLINE_KEY)
+Typing / - Show the commands that match; Tab completes
 Ctrl+C - Clear current line if text is entered, otherwise exit the session
 Up/Down arrows - Navigate through command history
 GOOSE_CLI_BELL=true - Ring the terminal bell when goose finishes a turn or needs approval"

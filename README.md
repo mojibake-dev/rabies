@@ -17,8 +17,9 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   out. Yes goes back to the mode the session came from, and "Yes, in auto mode"
   carries the plan out without asking first; no keeps planning, and what you say
   should change goes to the agent as your next message. Shift+Tab at the prompt
-  cycles the modes. `/mode` saves the mode for later sessions; `RABIES_MODE=auto`
-  in the environment runs in auto mode whatever is saved. With the
+  cycles the modes and `/plan [task]` enters plan mode, both for this session
+  only, as in Claude Code. `/mode` also saves the mode for later sessions;
+  `RABIES_MODE=auto` in the environment runs in auto mode whatever is saved. With the
   Claude Code and Codex providers, plan mode maps to their own plan mode and
   read-only sandbox.
 - **A sandboxed shell (macOS).** Shell commands run under Seatbelt
@@ -96,6 +97,11 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - the input sits between two rules, as in Claude Code, with a status line under
     it showing mode, model, context use, cost and the active goal; a command of your
     own can replace it;
+  - typing `/` lists the commands that match under the input, with what each does:
+    the prompt's own, goose's, recipes and skills. Enter on part of a name runs the
+    first one listed, and Tab steps through them. `/rename` renames the session;
+  - Option+Enter adds a newline (with "Use Option as Meta key" on, as Claude Code
+    has Terminal.app set), as Ctrl+J does;
   - a status line at the bottom of every turn that says what the turn is doing
     (waiting for the model, writing, running a command, editing a file) and for how
     long, with output scrolling above it;
@@ -106,7 +112,7 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - tool output collapsed as in Claude Code: a read shows how many lines it read,
     anything else its first four lines and how many more there are. Ctrl+O at the
     prompt opens all of it in `$PAGER` (`less -R` by default), newest first, and
-    `/toggle` prints it in full;
+    `/r` prints it in full;
   - a bell and a macOS notification after long turns;
   - diffs for edits;
   - `@file` mentions;
