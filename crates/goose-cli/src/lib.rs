@@ -8,6 +8,8 @@ compile_error!("Features `rustls-tls` and `native-tls` are mutually exclusive");
 
 pub mod cli;
 pub mod commands;
+#[cfg(unix)]
+pub mod host;
 pub mod logging;
 pub mod recipes;
 pub mod session;

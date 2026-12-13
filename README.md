@@ -87,7 +87,11 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - a bell and a macOS notification after long turns;
   - diffs for edits;
   - `@file` mentions;
-  - a bat beside the session info, flapping while the first prompt waits;
+  - a bat beside the session info that flaps until it scrolls off the top. A terminal
+    can't tell a program where its output has scrolled to, so rabies runs an
+    interactive session in a pseudo-terminal it hosts, as script(1) and tmux do, and
+    tracks the screen itself. `RABIES_HOST=off` runs a session unhosted, with a still
+    bat;
   - Nerd Font glyphs where goose used emoji, so the terminal font should be a
     [Nerd Font](https://www.nerdfonts.com/).
 - **No telemetry.** The CLI is built without goose's usage telemetry and its

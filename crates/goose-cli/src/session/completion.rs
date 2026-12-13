@@ -523,7 +523,6 @@ impl Hinter for GooseCompleter {
     /// rabies: the hint is the lower half of the input box (see [`super::rabies_ui::footer`]),
     /// shown while typing too, with a notice after an interrupt.
     fn hint(&self, line: &str, _pos: usize, _ctx: &Context<'_>) -> Option<Self::Hint> {
-        super::bat_art::watch_input(line);
         if !line.is_empty()
             && self.completion_cache.read().unwrap().hint_status != HintStatus::Default
         {

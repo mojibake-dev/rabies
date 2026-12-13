@@ -1,0 +1,632 @@
+//! rabies hosts an interactive session in a pseudo-terminal, the way script(1) and tmux do:
+//! the session runs as a child on the pty, and the host copies keys in and output out.
+//!
+//! Seeing every byte lets the host keep a model of the screen (the vt100 crate), and with
+//! it the one thing a program can't ask a terminal: where something it drew has scrolled
+//! to. The host uses that to keep the startup bat flapping ([`bat_art`]).
+//!
+//! Otherwise the host stays out of the way. The pty's size follows the terminal's, signals
+//! pass through to the session, Ctrl+Z suspends both, and the host exits with the
+//! session's status. `RABIES_HOST=off` runs a session unhosted; the host sets it for its
+//! own child.
+
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Write};
+use std::mem::{ManuallyDrop, MaybeUninit};
+use std::num::NonZeroU16;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Command, ExitStatus};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use clap::Parser as _;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
+use signal_hook::iterator::Signals;
+
+use crate::session::bat_art;
+
+const HOST: &str = "RABIES_HOST";
+/// How long the host waits for the last output once the session has exited.
+const DRAIN: Duration = Duration::from_millis(100);
+
+/// Runs this invocation as a hosted session when it starts an interactive one on a
+/// terminal, and returns the session's exit code. `None` means run it here, unhosted.
+pub fn host_interactive_session() -> Option<i32> {
+    let on_terminal = [0, 1, 2].iter().all(|&fd| unsafe { libc::isatty(fd) } == 1);
+    if std::env::var(HOST).is_ok_and(|host| host == "off")
+        || std::env::var("TERM").is_ok_and(|term| term == "dumb")
+        || !on_terminal
+        || !crate::Cli::try_parse().is_ok_and(|cli| cli.starts_interactive_session())
+    {
+        return None;
+    }
+    Host::start().ok().map(Host::run)
+}
+
+enum Event {
+    Output(Vec<u8>),
+    Suspend,
+    Resize,
+    Exited(ExitStatus),
+}
+
+struct Host {
+    pid: libc::pid_t,
+    master: File,
+    cooked: libc::termios,
+    raw: libc::termios,
+    events: Receiver<Event>,
+    watch: Option<Watch>,
+}
+
+impl Host {
+    fn start() -> io::Result<Self> {
+        let cooked = termios()?;
+        let size = window_size(libc::STDOUT_FILENO)?;
+        let (rows, cols) = (NonZeroU16::new(size.ws_row), NonZeroU16::new(size.ws_col));
+        let (Some(rows), Some(cols)) = (rows, cols) else {
+            return Err(io::Error::other("the terminal reports no size"));
+        };
+        let (cursor_col, cursor_row) = crossterm::cursor::position()?;
+
+        // Everything that can fail comes before the session starts, so a failure leaves the
+        // terminal as it was and the session runs unhosted.
+        let (master, slave) = open_pty(&cooked, &size)?;
+        let master = File::from(master);
+        let (reader, writer) = (master.try_clone()?, master.try_clone()?);
+        let mut signals = Signals::new([SIGWINCH, SIGTERM, SIGHUP, SIGINT, SIGQUIT])?;
+        let mut args = std::env::args_os();
+        let mut command = Command::new(std::env::current_exe()?);
+        if let Some(arg0) = args.next() {
+            command.arg0(arg0);
+        }
+        command
+            .args(args)
+            .env(HOST, "off")
+            .stdin(slave.try_clone()?)
+            .stdout(slave.try_clone()?)
+            .stderr(slave);
+        // The session leads its own session with the pty as its terminal, so Ctrl+C and the
+        // window size reach it the way they would reach any program in a terminal.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn()?;
+        let pid = child.id() as libc::pid_t;
+
+        let mut raw = cooked;
+        unsafe { libc::cfmakeraw(&mut raw) };
+        set_termios(&raw);
+
+        let (events, rx) = mpsc::channel();
+        let output = events.clone();
+        std::thread::spawn(move || copy_output(reader, output));
+        let keys = events.clone();
+        let suspend = Some(cooked.c_cc[libc::VSUSP]).filter(|&key| key != 0 && key != 0xff);
+        std::thread::spawn(move || copy_keys(writer, suspend, keys));
+        let exited = events.clone();
+        std::thread::spawn(move || {
+            if let Ok(status) = child.wait() {
+                let _ = exited.send(Event::Exited(status));
+            }
+        });
+        std::thread::spawn(move || {
+            for signal in signals.forever() {
+                if signal == SIGWINCH {
+                    let _ = events.send(Event::Resize);
+                } else {
+                    unsafe { libc::kill(-pid, signal) };
+                }
+            }
+        });
+
+        Ok(Self {
+            pid,
+            master,
+            cooked,
+            raw,
+            events: rx,
+            watch: Some(Watch::new(rows, cols, (cursor_row, cursor_col))),
+        })
+    }
+
+    fn run(mut self) -> i32 {
+        let mut out = ManuallyDrop::new(unsafe { File::from_raw_fd(libc::STDOUT_FILENO) });
+        let status = loop {
+            let event = match self.watch.as_ref().and_then(Watch::due) {
+                Some(due) => match self
+                    .events
+                    .recv_timeout(due.saturating_duration_since(Instant::now()))
+                {
+                    Ok(event) => Some(event),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break None,
+                },
+                None => match self.events.recv() {
+                    Ok(event) => Some(event),
+                    Err(_) => break None,
+                },
+            };
+            match event {
+                Some(Event::Output(bytes)) => {
+                    if let Some(rest) = self.watch.as_mut().and_then(|watch| watch.output(&bytes)) {
+                        let _ = out.write_all(rest.as_bytes());
+                    }
+                    let _ = out.write_all(&bytes);
+                }
+                Some(Event::Resize) => {
+                    // A terminal may rewrap its lines on a resize, which the model can't follow.
+                    self.watch = None;
+                    self.follow_size();
+                }
+                Some(Event::Suspend) => {
+                    if let Some(watch) = self.watch.take() {
+                        watch.settle(&mut *out);
+                    }
+                    self.suspend();
+                }
+                Some(Event::Exited(status)) => break Some(status),
+                None => {}
+            }
+            if self
+                .watch
+                .as_mut()
+                .is_some_and(|watch| !watch.tick(&mut *out))
+            {
+                self.watch = None;
+            }
+        };
+        while let Ok(event) = self.events.recv_timeout(DRAIN) {
+            if let Event::Output(bytes) = event {
+                if let Some(rest) = self.watch.as_mut().and_then(|watch| watch.output(&bytes)) {
+                    let _ = out.write_all(rest.as_bytes());
+                }
+                let _ = out.write_all(&bytes);
+            }
+        }
+        if let Some(watch) = self.watch.take() {
+            watch.settle(&mut *out);
+        }
+        set_termios(&self.cooked);
+        status.map_or(1, |status| {
+            status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+        })
+    }
+
+    fn follow_size(&self) {
+        if let Ok(size) = window_size(libc::STDOUT_FILENO) {
+            unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) };
+        }
+    }
+
+    /// Stops the session and then the host, as Ctrl+Z stops an unhosted one, and picks up
+    /// again on `fg`.
+    fn suspend(&self) {
+        unsafe { libc::kill(-self.pid, libc::SIGSTOP) };
+        set_termios(&self.cooked);
+        unsafe { libc::raise(libc::SIGTSTP) };
+        set_termios(&self.raw);
+        self.follow_size();
+        unsafe {
+            libc::kill(-self.pid, libc::SIGCONT);
+            // The shell drew over the screen meanwhile; a size change makes the input redraw.
+            libc::kill(self.pid, libc::SIGWINCH);
+        }
+    }
+}
+
+/// The host's model of the screen, kept while the bat may still flap.
+struct Watch {
+    model: vt100::Parser<Scrolls>,
+    escape: Escape,
+    bat: Option<Bat>,
+}
+
+struct Bat {
+    /// The screen row of its top when it was last drawn, and the scroll count then.
+    top: u16,
+    scrolls: usize,
+    pose: usize,
+    due: Instant,
+}
+
+/// Counts the rows that scroll off the top of the main screen.
+#[derive(Default)]
+struct Scrolls(usize);
+
+impl vt100::Callbacks for Scrolls {
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        if !alternate_screen {
+            self.0 += 1;
+        }
+    }
+}
+
+impl Watch {
+    fn new(rows: NonZeroU16, cols: NonZeroU16, (row, col): (u16, u16)) -> Self {
+        let mut model = vt100::Parser::new_with_callbacks(rows, cols, 0, Scrolls::default());
+        model.process(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+        Self {
+            model,
+            escape: Escape::default(),
+            bat: None,
+        }
+    }
+
+    /// Feeds the session's output to the model. When that output carries the bat off the
+    /// screen, returns a frame to write ahead of it, so the bat leaves at rest, not mid-flap.
+    fn output(&mut self, bytes: &[u8]) -> Option<String> {
+        let rest = match (&self.bat, self.bat_top()) {
+            (Some(bat), Some(top)) if bat.pose != bat_art::REST && self.drawable() => {
+                Some(self.frame(top, bat_art::REST))
+            }
+            _ => None,
+        };
+        self.model.process(bytes);
+        self.escape.feed(bytes);
+        rest.filter(|_| self.bat_top().is_none())
+    }
+
+    /// When the next pose is due; `None` while the bat hasn't been printed yet.
+    fn due(&self) -> Option<Instant> {
+        self.bat.as_ref().map(|bat| bat.due)
+    }
+
+    /// Finds the bat, or draws its next pose where it now is when one is due. False once
+    /// the bat is gone: scrolled off the top, or cleared or drawn over, which the host can
+    /// tell because the model no longer shows its last pose.
+    fn tick(&mut self, out: &mut impl Write) -> bool {
+        let now = Instant::now();
+        let Some(bat) = &mut self.bat else {
+            if let Some(top) = bat_art::find(self.model.screen()) {
+                self.bat = Some(Bat {
+                    top,
+                    scrolls: self.model.callbacks().0,
+                    pose: bat_art::REST,
+                    due: now,
+                });
+            }
+            return true;
+        };
+        if now < bat.due {
+            return true;
+        }
+        bat.due = now + bat_art::POSE_TIME;
+        let pose = (bat.pose + 1) % bat_art::POSE_COUNT;
+        if !self.drawable() {
+            return true;
+        }
+        let Some(top) = self.bat_top() else {
+            return false;
+        };
+        let frame = self.frame(top, pose);
+        let _ = out.write_all(frame.as_bytes());
+        self.model.process(frame.as_bytes());
+        let scrolls = self.model.callbacks().0;
+        if let Some(bat) = &mut self.bat {
+            bat.top = top;
+            bat.scrolls = scrolls;
+            bat.pose = pose;
+        }
+        true
+    }
+
+    /// Draws the bat at rest where it is, when the host stops watching with it on screen.
+    fn settle(&self, out: &mut impl Write) {
+        if let (Some(bat), Some(top)) = (&self.bat, self.bat_top()) {
+            if bat.pose != bat_art::REST && self.drawable() {
+                let _ = out.write_all(self.frame(top, bat_art::REST).as_bytes());
+            }
+        }
+    }
+
+    /// Whether a frame may go out now: between escape sequences, and not over a
+    /// full-screen program.
+    fn drawable(&self) -> bool {
+        !self.escape.inside() && !self.model.screen().alternate_screen()
+    }
+
+    /// The screen row of the bat's top now, if the model still shows its last pose there.
+    fn bat_top(&self) -> Option<u16> {
+        let bat = self.bat.as_ref()?;
+        let scrolled = self.model.callbacks().0 - bat.scrolls;
+        let top = u16::try_from(usize::from(bat.top).checked_sub(scrolled)?).ok()?;
+        bat_art::shown_at(self.model.screen(), top, bat.pose).then_some(top)
+    }
+
+    /// Draws `pose` with its top on row `top`, then puts the cursor and colors back.
+    fn frame(&self, top: u16, pose: usize) -> String {
+        let screen = self.model.screen();
+        let cursor = screen.cursor_state_formatted();
+        // Its position only: setting the cursor's visibility restarts its blink in some
+        // terminals, which would hold it solid while the bat flaps.
+        let position = ["\x1b[?25h", "\x1b[?25l"]
+            .iter()
+            .find_map(|visibility| cursor.strip_prefix(visibility))
+            .unwrap_or(&cursor);
+        format!(
+            "{}{position}{}",
+            bat_art::draw(top, pose),
+            screen.attributes_formatted()
+        )
+    }
+}
+
+/// Tracks whether the output stream stopped inside an escape sequence or a UTF-8
+/// character, where nothing may be drawn.
+#[derive(Default)]
+struct Escape {
+    state: State,
+    continuation: u8,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum State {
+    #[default]
+    Ground,
+    Escape,
+    Csi,
+    /// OSC, DCS, APC, PM and SOS run until BEL or ST.
+    String,
+    StringEscape,
+}
+
+impl Escape {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.state = match (self.state, byte) {
+                (State::Ground, 0x1b) => State::Escape,
+                (State::Ground, _) => {
+                    self.continuation = match byte {
+                        0x80..=0xbf => self.continuation.saturating_sub(1),
+                        0xc0..=0xdf => 1,
+                        0xe0..=0xef => 2,
+                        0xf0..=0xf7 => 3,
+                        _ => 0,
+                    };
+                    State::Ground
+                }
+                (State::Escape, b'[') => State::Csi,
+                (State::Escape, b']' | b'P' | b'_' | b'^' | b'X') => State::String,
+                (State::Escape, 0x20..=0x2f) => State::Escape,
+                (State::Csi, 0x20..=0x3f) => State::Csi,
+                (State::String, 0x07) => State::Ground,
+                (State::String | State::StringEscape, 0x1b) => State::StringEscape,
+                (State::StringEscape, b'\\') => State::Ground,
+                (State::String | State::StringEscape, _) => State::String,
+                _ => State::Ground,
+            };
+        }
+    }
+
+    fn inside(&self) -> bool {
+        self.state != State::Ground || self.continuation > 0
+    }
+}
+
+/// Whether the keys typed so far are inside a bracketed paste, where Ctrl+Z is text.
+#[derive(Default)]
+struct Paste {
+    recent: [u8; 6],
+    inside: bool,
+}
+
+impl Paste {
+    fn feed(&mut self, byte: u8) -> bool {
+        self.recent.rotate_left(1);
+        self.recent[5] = byte;
+        match &self.recent {
+            b"\x1b[200~" => self.inside = true,
+            b"\x1b[201~" => self.inside = false,
+            _ => {}
+        }
+        self.inside
+    }
+}
+
+fn copy_output(mut master: File, events: Sender<Event>) {
+    let mut buf = vec![0; 1 << 16];
+    loop {
+        match master.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                if events.send(Event::Output(buf[..n].to_vec())).is_err() {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            // EIO once the session and everything it started have closed the pty.
+            Err(_) => return,
+        }
+    }
+}
+
+/// Copies keys to the session. The suspend key (Ctrl+Z) suspends here instead: the
+/// session leads its own session, where the kernel discards stop signals.
+fn copy_keys(mut master: File, suspend: Option<u8>, events: Sender<Event>) {
+    let mut stdin = ManuallyDrop::new(unsafe { File::from_raw_fd(libc::STDIN_FILENO) });
+    let mut paste = Paste::default();
+    let mut buf = [0; 4096];
+    loop {
+        let n = match stdin.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        let mut start = 0;
+        for i in 0..n {
+            if !paste.feed(buf[i]) && Some(buf[i]) == suspend {
+                let _ = master.write_all(&buf[start..i]);
+                start = i + 1;
+                let _ = events.send(Event::Suspend);
+            }
+        }
+        if master.write_all(&buf[start..n]).is_err() {
+            return;
+        }
+    }
+}
+
+fn termios() -> io::Result<libc::termios> {
+    let mut termios = MaybeUninit::uninit();
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, termios.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { termios.assume_init() })
+}
+
+fn set_termios(termios: &libc::termios) {
+    unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, termios) };
+}
+
+fn window_size(fd: RawFd) -> io::Result<libc::winsize> {
+    let mut size = MaybeUninit::<libc::winsize>::zeroed();
+    if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ as _, size.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { size.assume_init() })
+}
+
+/// A pty with the terminal's settings and size, as (master, slave). Neither end leaks into
+/// programs the host or the session start.
+fn open_pty(termios: &libc::termios, size: &libc::winsize) -> io::Result<(OwnedFd, OwnedFd)> {
+    let (mut master, mut slave) = (-1, -1);
+    let (mut termios, mut size) = (*termios, *size);
+    if unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            &mut termios,
+            &mut size,
+        )
+    } == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    for fd in [&master, &slave] {
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((master, slave))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn watch_with_bat() -> Watch {
+        let mut watch = Watch::new(
+            NonZeroU16::new(12).unwrap(),
+            NonZeroU16::new(40).unwrap(),
+            (3, 0),
+        );
+        let info = ["a".to_string(), "b".to_string(), "c".to_string()];
+        let _ = watch.output(b"\r\n");
+        for line in bat_art::lines(bat_art::REST, &info) {
+            let _ = watch.output(format!("{line}\r\n").as_bytes());
+        }
+        let _ = watch.output(b"> ");
+        watch
+    }
+
+    /// Ticks until the next pose is drawn, and returns what was written.
+    fn frame(watch: &mut Watch) -> (bool, Vec<u8>) {
+        let mut out = Vec::new();
+        if let Some(bat) = &mut watch.bat {
+            bat.due = Instant::now();
+        }
+        let alive = watch.tick(&mut out);
+        (alive, out)
+    }
+
+    #[test]
+    fn the_bat_flaps_where_it_scrolled_to() {
+        let mut watch = watch_with_bat();
+        assert!(frame(&mut watch).0, "finds the bat");
+        assert_eq!(watch.bat.as_ref().map(|bat| bat.top), Some(4));
+        let (alive, out) = frame(&mut watch);
+        assert!(alive);
+        assert!(String::from_utf8_lossy(&out).starts_with("\x1b[5;3H"));
+
+        // The prompt is on row 8 of 12, so five lines scroll the screen by two.
+        let _ = watch.output(b"\r\n1\r\n2\r\n3\r\n4\r\n5");
+        let (alive, out) = frame(&mut watch);
+        assert!(alive);
+        assert_eq!(watch.model.callbacks().0, 2);
+        assert_eq!(watch.bat.as_ref().map(|bat| bat.top), Some(2));
+        assert!(String::from_utf8_lossy(&out).starts_with("\x1b[3;3H"));
+        // The cursor goes back where the output left it.
+        assert_eq!(watch.model.screen().cursor_position(), (11, 1));
+    }
+
+    #[test]
+    fn the_bat_leaves_the_screen_at_rest() {
+        let mut watch = watch_with_bat();
+        frame(&mut watch);
+        frame(&mut watch);
+        let rest = watch.output("\r\nline".repeat(20).as_bytes());
+        let mut screen = vt100::Parser::new(
+            NonZeroU16::new(12).unwrap(),
+            NonZeroU16::new(40).unwrap(),
+            0,
+        );
+        screen.process(rest.expect("a rest frame ahead of the output").as_bytes());
+        assert!(bat_art::shown_at(screen.screen(), 4, bat_art::REST));
+        assert!(!frame(&mut watch).0);
+    }
+
+    #[test]
+    fn output_that_leaves_the_bat_on_screen_goes_out_alone() {
+        let mut watch = watch_with_bat();
+        frame(&mut watch);
+        frame(&mut watch);
+        assert!(watch.output(b"\r\nline").is_none());
+        assert!(frame(&mut watch).0);
+    }
+
+    #[test]
+    fn the_bat_stops_when_the_screen_is_cleared() {
+        let mut watch = watch_with_bat();
+        frame(&mut watch);
+        frame(&mut watch);
+        let _ = watch.output(b"\x1b[2J\x1b[H");
+        assert!(!frame(&mut watch).0);
+    }
+
+    #[test]
+    fn nothing_is_drawn_inside_an_escape_sequence() {
+        let mut watch = watch_with_bat();
+        frame(&mut watch);
+        let _ = watch.output(b"\x1b[3");
+        let (alive, out) = frame(&mut watch);
+        assert!(alive && out.is_empty());
+        let _ = watch.output(b"1mred\xe2\x94");
+        let (alive, out) = frame(&mut watch);
+        assert!(alive && out.is_empty());
+        let _ = watch.output(b"\x80");
+        assert!(!frame(&mut watch).1.is_empty());
+    }
+
+    #[test]
+    fn ctrl_z_inside_a_paste_is_text() {
+        let mut paste = Paste::default();
+        let outside: Vec<bool> = b"a\x1b[200~\x1a\x1b[201~\x1a"
+            .iter()
+            .map(|&b| paste.feed(b))
+            .collect();
+        let expected = [[false; 6].as_slice(), &[true; 7], &[false; 2]].concat();
+        assert_eq!(outside, expected);
+    }
+}

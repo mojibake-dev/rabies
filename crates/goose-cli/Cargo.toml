@@ -101,6 +101,10 @@ winapi = { workspace = true, features = [
 
 [target."cfg(unix)".dependencies]
 libc = { version = "0.2.182", default-features = false, features = ["std"] }
+# rabies: the session host (src/host.rs) runs an interactive session in a pty, models its
+# screen and forwards its signals.
+vt100 = "0.18"
+signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 
 [features]
 # rabies: no "telemetry" (goose's PostHog usage data and its consent prompt are compiled

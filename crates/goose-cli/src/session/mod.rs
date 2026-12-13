@@ -1,4 +1,4 @@
-mod bat_art;
+pub(crate) mod bat_art;
 mod builder;
 mod completion;
 pub mod editor;
@@ -719,11 +719,7 @@ impl CliSession {
 
             output::run_status_hook("waiting");
             program_status::report_idle();
-            // The input row, the footer's rule and its status row.
-            bat_art::keep_flapping(3);
-            let input = input::get_input(&mut editor, Some(&conversation_strings));
-            bat_art::settle();
-            let input = input?;
+            let input = input::get_input(&mut editor, Some(&conversation_strings))?;
             self.apply_cycled_mode().await?;
             // Peer messages ride with the next message, or go alone on an empty Enter.
             #[cfg(unix)]

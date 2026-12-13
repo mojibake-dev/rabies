@@ -38,6 +38,12 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     enable_windows_vt_processing();
 
+    // rabies: an interactive session runs under the session host (src/host.rs).
+    #[cfg(unix)]
+    if let Some(code) = goose_cli::host::host_interactive_session() {
+        std::process::exit(code);
+    }
+
     let handle = std::thread::Builder::new()
         .name("goose-cli-main".to_string())
         .stack_size(8 * 1024 * 1024)

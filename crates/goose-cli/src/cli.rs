@@ -82,6 +82,18 @@ pub struct Cli {
     command: Option<Command>,
 }
 
+impl Cli {
+    /// rabies: whether this command runs an interactive session, which the session host
+    /// (src/host.rs) wraps.
+    pub fn starts_interactive_session(&self) -> bool {
+        match &self.command {
+            None | Some(Command::Session { command: None, .. }) => true,
+            Some(Command::Run { run_behavior, .. }) => run_behavior.interactive,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Args, Debug, Clone)]
 #[group(required = false, multiple = false)]
 pub struct Identifier {
