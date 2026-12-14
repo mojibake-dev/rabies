@@ -1,5 +1,12 @@
 # rabies
 
+```
+_    __
+`\,,/.'     \_,,_/.       ,,          ,,
+  "-'        `"-`'       ,"-\       .'"-`.
+                         |, |;      \    /
+```
+
 A fork of [goose](https://github.com/aaif-goose/goose), the open source agent from
 the Agentic AI Foundation, with features from Claude Code added to its CLI. rabies
 is the harness, and the agent in it is called Lyssa. It runs any model goose runs.
