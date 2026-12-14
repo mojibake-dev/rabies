@@ -9,7 +9,7 @@
 //   GOOSE_PROVIDER=anthropic GOOSE_MODEL=claude-sonnet-4-5 ANTHROPIC_HOST=http://127.0.0.1:PORT \
 //   ANTHROPIC_API_KEY=mock GOOSE_MODE=auto rabies run -t 'run plan'
 // Scenarios start with: run pipeline, run nested, run plan, run web, run peers,
-// run direct, run worktrees (in a git repository), a /goal naming fib.py, make notes
+// run direct, run worktrees (in a git repository), run sandbox DIR (a write outside it), a /goal naming fib.py, make notes
 // (then /rewind), list tools, show context FILE, show ui (the status line, collapsed
 // output, excerpt and the shell's guards; it answers slowly so the status line shows,
 // and logs any message typed during the turn that contains "steer:"). A model list request
@@ -247,6 +247,20 @@ function decide(body) {
     return say('plan scenario finished');
   }
 
+  if (first.includes('run sandbox')) {
+    // A write outside the sandbox: refused, then asked for with `writable`. Each turn
+    // starts over, so a second turn shows whether the user's "always" held.
+    const dir = (first.match(/run sandbox (\S+)/) || [])[1];
+    const turn = msgs.slice(msgs.findLastIndex((m) => m.role === 'user' && flat(m.content).includes('run sandbox')));
+    const done = turn.filter((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')).length;
+    if (done > 0) log(`SANDBOX step ${done} result: ${JSON.stringify(last.slice(0, 400))}`);
+    const steps = [
+      () => call(tool('shell'), { command: `echo token > ${dir}/token` }),
+      () => call(tool('shell'), { command: `echo token > ${dir}/token && echo wrote`, writable: [dir] }),
+    ];
+    if (done < steps.length) return steps[done]();
+    return say('sandbox scenario finished');
+  }
   if (first.includes('run nested')) {
     if (last.includes('completed:')) {
       log(`PARENT GOT: ${last.trim()}`);

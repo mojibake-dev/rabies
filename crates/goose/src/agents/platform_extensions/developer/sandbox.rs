@@ -3,6 +3,13 @@
 //! - `Workspace`: commands may write only under the working directory, the temp
 //!   directories and common tool caches (plus `GOOSE_SHELL_SANDBOX_WRITABLE`).
 //!   Network is allowed. Writes to dotfiles, keys and launch agents are refused.
+//!   A command that needs to write elsewhere, such as `aws sso login` into `~/.aws`,
+//!   names the directories in the shell's `writable`, and the user is asked in every
+//!   mode: auto mode asks nothing else, so the sandbox is all that stands there. The
+//!   user can allow a directory for good, which adds it to
+//!   `GOOSE_SHELL_SANDBOX_WRITABLE` in the config file. Claude Code asks the same way
+//!   before it runs a refused command outside its sandbox, but there the whole command
+//!   leaves the sandbox (<https://code.claude.com/docs/en/sandbox-reference.md>).
 //! - `ReadOnly` (plan mode): no writes outside the per-user temp directory. Network
 //!   only where the plan, once approved, returns to auto mode, where the shell has it
 //!   anyway: plan mode takes writing away from the mode it came from and adds nothing.
@@ -120,19 +127,107 @@ fn writable(working_dir: Option<&Path>) -> Vec<PathBuf> {
     if let Some(home) = dirs::home_dir() {
         paths.extend(CACHES.iter().map(|cache| home.join(cache)));
     }
-    if let Ok(extra) = Config::global().get_param::<String>("GOOSE_SHELL_SANDBOX_WRITABLE") {
-        paths.extend(
+    paths.extend(configured_writable());
+    paths.iter().map(|path| real(path)).collect()
+}
+
+const WRITABLE_KEY: &str = "GOOSE_SHELL_SANDBOX_WRITABLE";
+
+/// What `GOOSE_SHELL_SANDBOX_WRITABLE` lists, as written.
+fn configured_writable_entries() -> Vec<String> {
+    Config::global()
+        .get_param::<String>(WRITABLE_KEY)
+        .map(|extra| {
             extra
                 .split(':')
                 .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from),
-        );
-    }
-    paths
-        .into_iter()
-        .map(|path| path.canonicalize().unwrap_or(path))
+                .filter(|path| !path.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn configured_writable() -> Vec<PathBuf> {
+    configured_writable_entries()
+        .iter()
+        .map(|path| expand(path))
         .collect()
+}
+
+/// `path` with a leading `~` read as the home directory, as a shell reads it.
+pub fn expand(path: &str) -> PathBuf {
+    let path = path.trim();
+    match (path.strip_prefix('~'), dirs::home_dir()) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
+            home.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
+/// `path` as Seatbelt matches it, through symlinks (`/tmp` is `/private/tmp`), also when
+/// it does not exist yet: its nearest existing ancestor is resolved.
+fn real(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(resolved) = existing.canonicalize() {
+            return rest
+                .iter()
+                .rev()
+                .fold(resolved, |path, name| path.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// The directories a shell call's `writable` names that the shell may not write to
+/// already, wherever it runs (the caches and what the user allowed for good): what the
+/// user is asked about. A relative one is always asked about.
+pub fn writes_to_ask(
+    arguments: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Vec<String> {
+    let Some(asked) = arguments
+        .and_then(|arguments| arguments.get("writable"))
+        .and_then(|writable| writable.as_array())
+    else {
+        return Vec::new();
+    };
+    let places: Vec<PathBuf> = dirs::home_dir()
+        .into_iter()
+        .flat_map(|home| CACHES.iter().map(move |cache| home.join(cache)))
+        .chain(configured_writable())
+        .map(|place| real(&place))
+        .collect();
+    asked
+        .iter()
+        .filter_map(|path| path.as_str())
+        .filter(|path| {
+            let path = expand(path);
+            path.is_relative() || !places.iter().any(|place| real(&path).starts_with(place))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Lets the shell write to `paths` from now on, in every session: they join
+/// `GOOSE_SHELL_SANDBOX_WRITABLE` in the config file.
+pub fn allow_for_good(paths: &[String]) -> anyhow::Result<()> {
+    let mut entries = configured_writable_entries();
+    for path in paths {
+        if !entries.contains(path) {
+            entries.push(path.clone());
+        }
+    }
+    Config::global().set_param(WRITABLE_KEY, entries.join(":"))?;
+    Ok(())
 }
 
 /// Places the shell may neither read nor connect to (see the module docs), plus
@@ -338,11 +433,13 @@ fn profile(policy: SandboxPolicy, places: &Places) -> Option<String> {
 }
 
 /// A command that runs `shell` under `policy`, or `None` when the policy is off.
-/// The caller adds the shell's own arguments.
+/// `also_writable` is what the user allowed this command besides; plan mode's policy
+/// writes nothing whatever it says. The caller adds the shell's own arguments.
 pub fn sandboxed(
     policy: SandboxPolicy,
     shell: &str,
     working_dir: Option<&Path>,
+    also_writable: &[PathBuf],
 ) -> Option<tokio::process::Command> {
     let mut places = Places {
         private: private(working_dir),
@@ -350,6 +447,9 @@ pub fn sandboxed(
     };
     if policy == SandboxPolicy::Workspace {
         places.writable = writable(working_dir);
+        places
+            .writable
+            .extend(also_writable.iter().map(|path| real(path)));
         (places.guarded, places.guarded_entries) = guarded(working_dir);
     }
     command(policy, shell, &places)
@@ -446,7 +546,7 @@ mod tests {
 
         /// Runs `script` under `policy` in `dir`; true when it exited 0.
         async fn runs(policy: SandboxPolicy, dir: &Path, script: &str) -> bool {
-            let mut command = sandboxed(policy, "/bin/sh", Some(dir)).unwrap();
+            let mut command = sandboxed(policy, "/bin/sh", Some(dir), &[]).unwrap();
             command
                 .args(["-c", script])
                 .current_dir(dir)
@@ -470,6 +570,42 @@ mod tests {
             ));
             std::fs::create_dir_all(&dir).ok()?;
             Some(dir)
+        }
+
+        #[tokio::test]
+        async fn a_directory_the_user_allowed_is_writable_for_that_command() {
+            if !available() {
+                return;
+            }
+            let (Some(work), Some(cache)) = (outside("allowed-work"), outside("allowed-cache"))
+            else {
+                return;
+            };
+            let write = format!("echo token > {}/token", cache.display());
+            let refused = runs(SandboxPolicy::Workspace, &work, &write).await;
+            let mut command = sandboxed(
+                SandboxPolicy::Workspace,
+                "/bin/sh",
+                Some(&work),
+                std::slice::from_ref(&cache),
+            )
+            .unwrap();
+            command.args(["-c", &write]).current_dir(&work);
+            let allowed = command.status().await.unwrap().success();
+            let wrote = cache.join("token").exists();
+            std::fs::remove_dir_all(&work).unwrap();
+            std::fs::remove_dir_all(&cache).unwrap();
+            assert!(!refused, "outside the working directory is refused unasked");
+            assert!(allowed && wrote, "what the user allowed is written");
+        }
+
+        #[test]
+        fn a_tilde_is_home_as_in_a_shell() {
+            let home = dirs::home_dir().unwrap();
+            assert_eq!(expand("~/.aws"), home.join(".aws"));
+            assert_eq!(expand("~"), home);
+            assert_eq!(expand("~other/x"), PathBuf::from("~other/x"));
+            assert_eq!(expand("/opt/x"), PathBuf::from("/opt/x"));
         }
 
         #[tokio::test]

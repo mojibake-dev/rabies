@@ -38,6 +38,16 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   (`sandbox-exec`).
   - Writes are limited to the working directory, the temp directories, tool caches
     and any paths you add. Dotfiles, keys and launch agents can't be written.
+  - A command that needs to write elsewhere, such as `aws sso login` into `~/.aws`,
+    asks you, in every mode. The agent names the directory in the shell's `writable`
+    after the sandbox refuses the write, and you allow it once, allow it for good
+    (it joins `RABIES_SHELL_SANDBOX_WRITABLE` in the config file), or refuse. Auto
+    mode asks nothing else, so it asks this: there the sandbox is all that stands
+    between a command and your keys. Claude Code asks the same way before it runs a
+    refused command [outside its
+    sandbox](https://code.claude.com/docs/en/sandbox-reference.md), where the whole
+    command leaves the sandbox; here only that directory opens. Plan mode refuses,
+    and a headless run refuses too, since nobody is there to ask.
   - In plan mode there is no writing. The shell reaches the network only when the
     session came from `auto`, where it has the network anyway, so the agent can read
     what a plan rests on (an issue tracker, a results page) with the tools it would
@@ -216,7 +226,7 @@ small.
 | Key | Default | Effect |
 | --- | --- | --- |
 | `RABIES_SHELL_SANDBOX` | `workspace` | `off` runs the shell unsandboxed |
-| `RABIES_SHELL_SANDBOX_WRITABLE` | | Extra writable paths, `:`-separated |
+| `RABIES_SHELL_SANDBOX_WRITABLE` | | Extra writable paths, `:`-separated, `~` for home; "always" at a sandbox-write prompt adds one |
 | `RABIES_SHELL_SANDBOX_PRIVATE` | | Extra paths the shell may not read, `:`-separated |
 | `RABIES_CHECKPOINTS` | on | `off` disables checkpoints |
 | `RABIES_GOAL_MODEL` | the session's model | Model for the `/goal` evaluator |

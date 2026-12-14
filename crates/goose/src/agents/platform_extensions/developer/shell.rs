@@ -200,6 +200,12 @@ pub struct ShellParams {
     /// If omitted, defaults to DEFAULT_EXTENSION_TIMEOUT.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Directories outside the working directory that this command must write to, such
+    /// as a CLI's login cache (`~/.aws` for `aws sso login`). Name them only after the
+    /// sandbox refused a write the command needs ("Operation not permitted"), as narrowly
+    /// as works. The user is asked, and may allow a directory for good.
+    #[serde(default)]
+    pub writable: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -324,6 +330,16 @@ impl ShellTool {
             );
         }
 
+        // What the user allowed this command to write besides (see `sandbox`).
+        let also_writable: Vec<std::path::PathBuf> = params
+            .writable
+            .iter()
+            .map(|path| sandbox::expand(path))
+            .map(|path| match working_dir {
+                Some(dir) if path.is_relative() => dir.join(path),
+                _ => path,
+            })
+            .collect();
         let execution = match run_command(
             &params.command,
             params.timeout_secs,
@@ -331,7 +347,7 @@ impl ShellTool {
             session_id,
             notification_emitter,
             cancellation_token,
-            policy,
+            (policy, &also_writable),
         )
         .await
         {
@@ -402,6 +418,15 @@ impl ShellTool {
 
         if let Some(code) = execution.exit_code.filter(|c| *c != 0) {
             rendered.push_str(&format!("\n\nCommand exited with code {code}"));
+            // rabies: a refused write reads like any other failure; say how to ask.
+            if policy == SandboxPolicy::Workspace && interleaved.contains("Operation not permitted")
+            {
+                rendered.push_str(
+                    "\n\nThe shell's sandbox may have refused a write. If this command must \
+                     write outside the working directory (a login or credential cache, say), run \
+                     it again with `writable` naming that directory; the user is asked.",
+                );
+            }
         }
 
         let mut content_blocks = vec![Self::visible_text(rendered)];
@@ -539,7 +564,8 @@ async fn run_command(
     session_id: Option<&str>,
     notification_emitter: Option<ToolCallNotificationEmitter>,
     cancellation_token: CancellationToken,
-    policy: SandboxPolicy,
+    // The policy, and what the user allowed this command to write besides.
+    confine: (SandboxPolicy, &[std::path::PathBuf]),
 ) -> Result<ExecutionOutput, String> {
     let capture_limit = capture_limit_bytes();
     let deadline = Some(resolve_shell_timeout(timeout_secs))
@@ -560,7 +586,7 @@ async fn run_command(
         biased;
         _ = cancellation_token.cancelled() => return Ok(not_started(false)),
         _ = sleep_until_deadline(deadline) => return Ok(not_started(true)),
-        command = build_shell_command(command_line, working_dir, session_id, policy) => command,
+        command = build_shell_command(command_line, working_dir, session_id, confine) => command,
     };
 
     command.stdout(Stdio::piped());
@@ -675,7 +701,7 @@ async fn build_shell_command(
     command_line: &str,
     working_dir: Option<&std::path::Path>,
     session_id: Option<&str>,
-    policy: SandboxPolicy,
+    confine: (SandboxPolicy, &[std::path::PathBuf]),
 ) -> tokio::process::Command {
     #[cfg(windows)]
     let mut command = {
@@ -707,7 +733,8 @@ async fn build_shell_command(
         if is_flatpak() {
             flatpak_shell_command(&shell, command_line, working_dir, session_id).await
         } else {
-            let mut command = sandbox::sandboxed(policy, &shell, working_dir)
+            let (policy, also_writable) = confine;
+            let mut command = sandbox::sandboxed(policy, &shell, working_dir, also_writable)
                 .unwrap_or_else(|| tokio::process::Command::new(&shell));
             command.args(unix_shell_command_args(command_line));
             if let Some(path) = working_dir {
@@ -1124,6 +1151,7 @@ mod tests {
             .shell(ShellParams {
                 command: "echo hello".to_string(),
                 timeout_secs: None,
+                writable: Vec::new(),
             })
             .await;
 
@@ -1156,6 +1184,7 @@ mod tests {
                 ShellParams {
                     command: "printf 'out-1\\nout-2\\n'; printf 'err-1\\nerr-2\\n' >&2".to_string(),
                     timeout_secs: None,
+                    writable: Vec::new(),
                 },
                 None,
                 None,
@@ -1179,6 +1208,7 @@ mod tests {
             .shell(ShellParams {
                 command: "echo fail && exit 7".to_string(),
                 timeout_secs: None,
+                writable: Vec::new(),
             })
             .await;
 
@@ -1196,6 +1226,7 @@ mod tests {
                 ShellParams {
                     command: "pwd".to_string(),
                     timeout_secs: None,
+                    writable: Vec::new(),
                 },
                 Some(dir.path()),
                 None,
@@ -1274,6 +1305,7 @@ mod tests {
                 ShellParams {
                     command: "sleep 30".to_string(),
                     timeout_secs: None,
+                    writable: Vec::new(),
                 },
                 None,
                 None,
@@ -1765,6 +1797,7 @@ mod tests {
                 .shell(ShellParams {
                     command: command.to_string(),
                     timeout_secs: None,
+                    writable: Vec::new(),
                 })
                 .await;
             assert_eq!(
@@ -1808,6 +1841,7 @@ mod tests {
             .shell(ShellParams {
                 command: "echo before && sleep 300 & echo bgpid:$! && echo after".to_string(),
                 timeout_secs: None,
+                writable: Vec::new(),
             })
             .await;
 
@@ -1863,6 +1897,7 @@ mod tests {
             .shell(ShellParams {
                 command: "sleep 30".to_string(),
                 timeout_secs: Some(1),
+                writable: Vec::new(),
             })
             .await;
 

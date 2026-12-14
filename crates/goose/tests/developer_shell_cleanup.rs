@@ -285,6 +285,7 @@ fn invoke(
             ShellParams {
                 command,
                 timeout_secs: Some(timeout),
+                writable: Vec::new(),
             },
             Some(&cwd),
             None,

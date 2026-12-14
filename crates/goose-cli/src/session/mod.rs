@@ -47,6 +47,7 @@ use anyhow::Result;
 use completion::GooseCompleter;
 use goose::action_required_manager::InactiveElicitation;
 use goose::agents::extension::{Envs, ExtensionConfig, PLATFORM_EXTENSIONS};
+use goose::agents::platform_extensions::developer::sandbox;
 use goose::agents::{
     context_management_unsupported_message, SessionConfig, StateMachineServices, COMPACT_TRIGGERS,
 };
@@ -1914,6 +1915,8 @@ impl CliSession {
                                                 Permission::DenyOnce
                                             }
                                         }
+                                    } else if let Some(writes) = sandbox_writes(&confirmation_request) {
+                                        prompt_sandbox_writes(&confirmation_request, &writes)?
                                     } else {
                                         prompt_tool_confirmation(&confirmation_request)?
                                     };
@@ -1934,6 +1937,10 @@ impl CliSession {
                                     cancel_token_clone.cancel();
                                     drain_stopped_run(&mut stream, &mut self.messages, &mut last_usage).await;
                                     return Ok(());
+                                } else if sandbox_writes(&confirmation_request).is_some() {
+                                    // Nobody is here to let a command write outside the sandbox.
+                                    tracing::warn!("A write outside the sandbox needs approval; refused headless");
+                                    Permission::DenyOnce
                                 } else {
                                     // Non-interactive/headless mode: refuse to run in
                                     // Approve/SmartApprove modes since auto-allowing would
@@ -2975,9 +2982,53 @@ fn prompt_tool_confirmation(request: &ToolConfirmationRequest) -> Result<Permiss
     }
 }
 
-/// rabies: the answers to a presented plan, as the mode to carry it out in. Yes goes back
-/// to the mode the session was in before planning; unless that was auto, a second yes
-/// carries the plan out in auto mode, so nothing asks again. `None` keeps planning.
+/// rabies: a shell command that asks to write outside the sandbox (see goose's
+/// `sandbox`), once, for good (the directories join the writable places in the config
+/// file, for every session), or not.
+fn prompt_sandbox_writes(
+    request: &ToolConfirmationRequest,
+    writes: &[String],
+) -> Result<Permission> {
+    output::hide_thinking();
+    output::emit_attention_bell();
+    output::render_tool_confirmation(
+        &request.tool_name,
+        &request.arguments,
+        request.prompt.as_deref(),
+    );
+    let places = writes.join(", ");
+    let answer = cliclack::select(format!("Let this command write to {places}?"))
+        .item(Some(false), "Yes, this once", "")
+        .item(
+            Some(true),
+            format!("Yes, and always for {places}"),
+            "kept in the config file, for every session",
+        )
+        .item(None, "No", "the command does not run")
+        .interact();
+    match answer {
+        Ok(Some(always)) => {
+            if always {
+                if let Err(e) = sandbox::allow_for_good(writes) {
+                    output::render_error(&format!("Could not keep {places} writable: {e}"));
+                }
+            }
+            Ok(Permission::AllowOnce)
+        }
+        Ok(None) => Ok(Permission::DenyOnce),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(Permission::Cancel),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// rabies: the directories a shell call asks to write outside the sandbox and the user has
+/// not allowed yet, if any.
+fn sandbox_writes(request: &ToolConfirmationRequest) -> Option<Vec<String>> {
+    (request.tool_name == "shell")
+        .then(|| sandbox::writes_to_ask(Some(&request.arguments)))
+        .filter(|writes| !writes.is_empty())
+}
+
 /// rabies: `text` on the clipboard, through pbcopy, macOS's command for it.
 fn copy_to_clipboard(text: &str) -> Result<()> {
     let mut pbcopy = std::process::Command::new("pbcopy")
@@ -2992,6 +3043,9 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// rabies: the answers to a presented plan, as the mode to carry it out in. Yes goes back
+/// to the mode the session was in before planning; unless that was auto, a second yes
+/// carries the plan out in auto mode, so nothing asks again. `None` keeps planning.
 fn plan_choices(return_mode: GooseMode) -> Vec<(Option<GooseMode>, &'static str, String)> {
     let mut choices = vec![(
         Some(return_mode),

@@ -206,7 +206,24 @@ impl ToolInspector for PermissionInspector {
             if let Ok(tool_call) = &request.tool_call {
                 let tool_name = &tool_call.name;
 
+                // rabies: a shell command that asks to write outside the sandbox asks the
+                // user in every mode, auto too, where the sandbox is all that stands; plan
+                // mode writes nothing. See `sandbox`.
+                let writes = if tool_name == "shell" {
+                    crate::agents::platform_extensions::developer::sandbox::writes_to_ask(
+                        tool_call.arguments.as_ref(),
+                    )
+                } else {
+                    Vec::new()
+                };
                 let action = match goose_mode {
+                    _ if !writes.is_empty() && goose_mode == GooseMode::Plan => {
+                        InspectionAction::Deny
+                    }
+                    _ if !writes.is_empty() => InspectionAction::RequireApproval(Some(format!(
+                        "This command asks to write outside the sandbox, to {}",
+                        writes.join(", ")
+                    ))),
                     GooseMode::Auto => InspectionAction::Allow,
                     GooseMode::Plan => {
                         plan_mode_action(tool_name, self.is_readonly_annotated_tool(tool_name))
@@ -411,6 +428,55 @@ mod tests {
 
         assert_eq!(action, expected);
         assert_eq!(cache, Some(PermissionLevel::AlwaysAllow));
+    }
+
+    #[tokio::test]
+    async fn writing_outside_the_sandbox_asks_in_every_mode_and_plan_mode_refuses() {
+        let session_manager = Arc::new(crate::session::SessionManager::new(
+            tempfile::tempdir().unwrap().keep(),
+        ));
+        let pm = Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep()));
+        let inspector = PermissionInspector::new(pm, Default::default(), session_manager);
+        let shell = |writable: serde_json::Value| ToolRequest {
+            id: "req".into(),
+            tool_call: Ok(CallToolRequestParams::new("shell").with_arguments(object!({
+                "command": "aws sso login",
+                "writable": writable,
+            }))),
+            metadata: None,
+            tool_meta: None,
+        };
+        let action = |request: ToolRequest, mode| {
+            let inspector = &inspector;
+            async move {
+                inspector
+                    .inspect(goose_test_support::TEST_SESSION_ID, &[request], &[], mode)
+                    .await
+                    .unwrap()
+                    .remove(0)
+                    .action
+            }
+        };
+        let outside = serde_json::json!(["~/.aws"]);
+        assert_eq!(
+            action(shell(outside.clone()), GooseMode::Auto).await,
+            InspectionAction::RequireApproval(Some(
+                "This command asks to write outside the sandbox, to ~/.aws".to_string()
+            ))
+        );
+        assert_eq!(
+            action(shell(outside), GooseMode::Plan).await,
+            InspectionAction::Deny
+        );
+        // A cache is writable already, and nothing named is nothing to ask about.
+        assert_eq!(
+            action(shell(serde_json::json!(["~/.cache/tool"])), GooseMode::Auto).await,
+            InspectionAction::Allow
+        );
+        assert_eq!(
+            action(shell(serde_json::json!([])), GooseMode::Auto).await,
+            InspectionAction::Allow
+        );
     }
 
     #[tokio::test]
