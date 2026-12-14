@@ -1537,8 +1537,10 @@ async fn successful_mutation_is_persisted_when_another_mutation_fails() {
         .unwrap();
 
     let successful = manager.apply_extension_mutation(
+        // An extension every build has: analyze needs the tree-sitter feature, and
+        // without it this passed only where the user's own config listed analyze.
         ExtensionMutation::Enable {
-            name: "analyze".to_string(),
+            name: "todo".to_string(),
         },
         &session.id,
     );
@@ -1550,7 +1552,7 @@ async fn successful_mutation_is_persisted_when_another_mutation_fails() {
     );
     let (successful, failed) = tokio::join!(successful, failed);
 
-    assert!(successful.is_ok());
+    assert!(successful.is_ok(), "{successful:?}");
     assert!(failed.is_err());
     let stored_session = manager
         .platform_context()
@@ -1563,7 +1565,7 @@ async fn successful_mutation_is_persisted_when_another_mutation_fails() {
     assert!(stored_extensions
         .extensions
         .iter()
-        .any(|config| config.key() == "analyze"));
+        .any(|config| config.key() == "todo"));
 }
 
 #[test]

@@ -4,6 +4,29 @@ use std::path::PathBuf;
 
 pub struct Paths;
 
+/// rabies: goose's unit tests keep to files of their own. Where `GOOSE_PATH_ROOT` is not
+/// set, as between tests that set and unset it, a test build has a root of its own in the
+/// temp directory, made once per run, and never the user's config, sessions or plugins.
+/// Before this, a run's global config could be the user's own: a test resolved a skill
+/// through it while it had pointed `GOOSE_PATH_ROOT` at a temporary directory, and plugin
+/// discovery recorded that directory's plugin in the user's config.yaml on every run that
+/// left the variable unset.
+#[cfg(test)]
+fn test_root() -> Option<PathBuf> {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    Some(
+        ROOT.get_or_init(|| {
+            std::env::temp_dir().join(format!("goose-unit-tests-{}", std::process::id()))
+        })
+        .clone(),
+    )
+}
+
+#[cfg(not(test))]
+fn test_root() -> Option<PathBuf> {
+    None
+}
+
 impl Paths {
     fn get_dir(dir_type: DirType) -> PathBuf {
         if let Some(base) = Self::path_root() {
@@ -43,7 +66,7 @@ impl Paths {
     }
 
     pub(crate) fn path_root() -> Option<PathBuf> {
-        Self::validated_path_root(crate::config::env_var_os("GOOSE_PATH_ROOT"))
+        Self::validated_path_root(crate::config::env_var_os("GOOSE_PATH_ROOT")).or_else(test_root)
     }
 
     fn validated_path_root(value: Option<OsString>) -> Option<PathBuf> {

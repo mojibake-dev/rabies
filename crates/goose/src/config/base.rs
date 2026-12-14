@@ -216,7 +216,10 @@ impl Default for Config {
             generation: AtomicU64::new(0),
         };
 
-        let keyring_disabled = super::names::env_var("GOOSE_DISABLE_KEYRING").is_ok()
+        // rabies: a test build keeps its secrets in its own root (see `Paths`), never in
+        // the user's keychain.
+        let keyring_disabled = cfg!(test)
+            || super::names::env_var("GOOSE_DISABLE_KEYRING").is_ok()
             || no_secrets_config
                 .get_param::<serde_yaml::Value>("GOOSE_DISABLE_KEYRING")
                 .is_ok_and(|v| keyring_disabled_value(&v));

@@ -214,7 +214,9 @@ The binary is `rabies`. Config lives in `~/.config/rabies/config.yaml` and
 sessions in `~/.local/share/rabies`. Both are kept apart from an installed goose.
 
 A debug build plus the test binaries takes about 20 GB in `target/`. Run
-`cargo clean` when you are done.
+`cargo clean` when you are done. goose's unit tests keep to files of their own: without
+`RABIES_PATH_ROOT` a test build uses a temporary root, never your config, sessions,
+plugins or keychain.
 
 ## Configuration
 
