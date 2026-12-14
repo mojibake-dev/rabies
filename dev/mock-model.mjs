@@ -12,7 +12,8 @@
 // run direct, run worktrees (in a git repository), a /goal naming fib.py, make notes
 // (then /rewind), list tools, show context FILE, show ui (the status line, collapsed
 // output, excerpt and the shell's guards; it answers slowly so the status line shows,
-// and logs any message typed during the turn that contains "steer:").
+// and logs any message typed during the turn that contains "steer:"). A model list request
+// gets an empty list.
 import http from 'http';
 import fs from 'fs';
 
@@ -257,6 +258,11 @@ http.createServer((req, res) => {
   let raw = '';
   req.on('data', (c) => (raw += c));
   req.on('end', async () => {
+    // A model list (GET /v1/models, as /model asks): none, so rabies lists its known ones.
+    if (req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ data: [], has_more: false }));
+    }
     const body = JSON.parse(raw);
     const sub = flat(body.system).includes('specialized subagent');
     if (sub) {

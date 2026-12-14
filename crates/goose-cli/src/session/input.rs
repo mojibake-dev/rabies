@@ -37,6 +37,8 @@ pub enum InputResult {
     Rename(String),
     /// rabies: continue an earlier session, by name or id, or picked from a list.
     Resume(Option<String>),
+    /// rabies: draw the screen again, then go on with what was typed.
+    Redraw(String),
     /// rabies: continue in a copy of this session, with the copy's name if one was given.
     Fork(Option<String>),
     /// rabies: where to write the conversation; with none, ask.
@@ -189,6 +191,28 @@ impl rustyline::ConditionalEventHandler for MenuTabHandler {
     }
 }
 
+/// rabies: the key the host sends when the terminal's width has changed (see
+/// [`crate::host`]): the input returns what was typed, to come back once the screen has
+/// been drawn again. Pressed by hand, it does the same.
+pub const REDRAW_KEY: rustyline::KeyCode = rustyline::KeyCode::F(12);
+
+struct RedrawHandler {
+    completion_cache: Arc<std::sync::RwLock<CompletionCache>>,
+}
+
+impl rustyline::ConditionalEventHandler for RedrawHandler {
+    fn handle(
+        &self,
+        _event: &rustyline::Event,
+        _n: u16,
+        _positive: bool,
+        _ctx: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        self.completion_cache.write().unwrap().redraw = true;
+        Some(rustyline::Cmd::AcceptLine)
+    }
+}
+
 /// The Ctrl-modified character that inserts a newline instead of submitting the
 /// prompt. Configurable via `GOOSE_CLI_NEWLINE_KEY`, defaulting to `j` (Ctrl+J).
 /// Characters already bound to other actions are rejected: `m` (Ctrl+M is Enter)
@@ -300,6 +324,13 @@ pub fn get_input(
     }
 
     editor.bind_sequence(
+        rustyline::KeyEvent(REDRAW_KEY, rustyline::Modifiers::NONE),
+        rustyline::EventHandler::Conditional(Box::new(RedrawHandler {
+            completion_cache: completion_cache.clone(),
+        })),
+    );
+
+    editor.bind_sequence(
         rustyline::KeyEvent(rustyline::KeyCode::Tab, rustyline::Modifiers::NONE),
         rustyline::EventHandler::Conditional(Box::new(MenuTabHandler {
             completion_cache: completion_cache.clone(),
@@ -332,6 +363,10 @@ pub fn get_input(
             _ => return Err(e.into()),
         },
     };
+    if std::mem::take(&mut completion_cache.write().unwrap().redraw) {
+        return Ok(InputResult::Redraw(input));
+    }
+    let input = super::paste::ends_lines(&input);
     // rabies: Enter runs the command picked in the menu, the first until Up or Down moves.
     let picked = completion_cache.write().unwrap().menu.take(&input);
     let input = picked.unwrap_or(input);
@@ -610,7 +645,8 @@ fn help_text() -> String {
 /resume [name or id] - Continue an earlier session, picked from a list if not named
 /fork [name] - Continue in a copy of this session and leave this one as it is
 /export [file] - Save this conversation as Markdown, or copy it to the clipboard
-/model [name] - Show the current model, or switch models for this session while keeping the same provider
+/model - Pick a model for this session from the provider's list, filtered as you type, or from another provider's
+/model [name] - Switch models for this session while keeping the same provider
 /model --provider <name> [model] - Switch to a different provider (optionally specifying a model)
 /compact - Compact the current conversation to reduce context length while preserving key information.
 {additional_builtin_help}/status - Show session status: session ID, model, provider, mode, and token usage.
@@ -623,7 +659,7 @@ fn help_text() -> String {
 
 Navigation:
 Enter - Send message
-Ctrl+{newline_key} or Option+Enter - Add a newline (Option as Meta; Ctrl+ key: GOOSE_CLI_NEWLINE_KEY)
+Ctrl+{newline_key}, Option+Enter or \\ then Enter - Add a newline (Option+Enter needs Option as Meta; Ctrl+ key: GOOSE_CLI_NEWLINE_KEY)
 Typing / - Show the commands that match; Up/Down pick one, Tab completes it, Enter runs it
 Ctrl+C - Clear current line if text is entered, otherwise exit the session
 Up/Down arrows - Navigate through command history

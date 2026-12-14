@@ -293,7 +293,9 @@ impl rustyline::ConditionalEventHandler for PasteCaptureHandler {
 }
 
 /// Handles Enter: a newline that begins a paste burst is folded into the pasted
-/// block; a genuine keystroke accepts the line.
+/// block; a genuine keystroke accepts the line. rabies: after a `\`, Enter adds a
+/// line instead, as in Claude Code, where it works in any terminal; the `\` stays in
+/// the buffer, drawn as a space, and goes when the line is sent ([`ends_lines`]).
 pub(super) struct PasteAwareEnterHandler {
     paste_state: Arc<std::sync::RwLock<PasteState>>,
 }
@@ -310,9 +312,32 @@ impl rustyline::ConditionalEventHandler for PasteAwareEnterHandler {
         _event: &rustyline::Event,
         _n: u16,
         _positive: bool,
-        _ctx: &rustyline::EventContext,
+        ctx: &rustyline::EventContext,
     ) -> Option<rustyline::Cmd> {
-        Some(capture_paste(&self.paste_state, '\n').unwrap_or(rustyline::Cmd::AcceptLine))
+        if let Some(paste) = capture_paste(&self.paste_state, '\n') {
+            return Some(paste);
+        }
+        let before = ctx.line().get(..ctx.pos()).unwrap_or_default();
+        Some(if before.ends_with('\\') {
+            rustyline::Cmd::Insert(1, "\n".to_string())
+        } else {
+            rustyline::Cmd::AcceptLine
+        })
+    }
+}
+
+/// rabies: the line as sent, without the `\` that made each Enter a new line.
+pub(super) fn ends_lines(line: &str) -> String {
+    line.replace("\\\n", "\n")
+}
+
+/// rabies: the line as drawn, a `\` before a line break shown as a space, which keeps
+/// rustyline's columns.
+pub(super) fn hide_line_ends(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.contains("\\\n") {
+        std::borrow::Cow::Owned(line.replace("\\\n", " \n"))
+    } else {
+        std::borrow::Cow::Borrowed(line)
     }
 }
 

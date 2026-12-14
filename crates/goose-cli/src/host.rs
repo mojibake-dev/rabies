@@ -5,6 +5,12 @@
 //! it the one thing a program can't ask a terminal: where something it drew has scrolled
 //! to. The host uses that to keep the startup bat flapping ([`bat_art`]).
 //!
+//! A terminal rewraps its lines when its width changes, which breaks the session's rules
+//! and input box and loses the model's place. So once the width has stopped changing, the
+//! host sends the session [`REDRAW_KEY`], and the session clears the screen and draws it
+//! again at the new width, as Claude Code does. A cleared screen is one the model knows
+//! exactly, so the host starts watching it again, and the bat drawn again flaps again.
+//!
 //! Otherwise the host stays out of the way. The pty's size follows the terminal's, signals
 //! pass through to the session, Ctrl+Z suspends both, and the host exits with the
 //! session's status. `RABIES_HOST=off` runs a session unhosted; the host sets it for its
@@ -29,6 +35,14 @@ use crate::session::bat_art;
 const HOST: &str = "RABIES_HOST";
 /// How long the host waits for the last output once the session has exited.
 const DRAIN: Duration = Duration::from_millis(100);
+/// F12 as Terminal.app and xterm send it; the session's input binds it to drawing the
+/// screen again ([`crate::session`]).
+const REDRAW_KEY: &[u8] = b"\x1b[24~";
+/// How long the width must hold before the screen is drawn again, so dragging a window's
+/// edge draws it once.
+const SETTLE: Duration = Duration::from_millis(150);
+/// What the session writes to clear the screen before drawing it again.
+const CLEARED: &[u8] = b"\x1b[H\x1b[2J";
 
 /// Runs this invocation as a hosted session when it starts an interactive one on a
 /// terminal, and returns the session's exit code. `None` means run it here, unhosted.
@@ -58,6 +72,11 @@ struct Host {
     raw: libc::termios,
     events: Receiver<Event>,
     watch: Option<Watch>,
+    /// The terminal's width, and when to ask for the screen at a new one.
+    cols: u16,
+    redraw_at: Option<Instant>,
+    /// Whether a full-screen program, such as the pager, has the screen.
+    alternate: bool,
 }
 
 impl Host {
@@ -133,13 +152,20 @@ impl Host {
             raw,
             events: rx,
             watch: Some(Watch::new(rows, cols, (cursor_row, cursor_col))),
+            cols: cols.get(),
+            redraw_at: None,
+            alternate: false,
         })
     }
 
     fn run(mut self) -> i32 {
         let mut out = ManuallyDrop::new(unsafe { File::from_raw_fd(libc::STDOUT_FILENO) });
         let status = loop {
-            let event = match self.watch.as_ref().and_then(Watch::due) {
+            let due = [self.watch.as_ref().and_then(Watch::due), self.redraw_at]
+                .into_iter()
+                .flatten()
+                .min();
+            let event = match due {
                 Some(due) => match self
                     .events
                     .recv_timeout(due.saturating_duration_since(Instant::now()))
@@ -155,6 +181,10 @@ impl Host {
             };
             match event {
                 Some(Event::Output(bytes)) => {
+                    self.alternate = alternate_screen(&bytes, self.alternate);
+                    if contains(&bytes, CLEARED) {
+                        self.watch = fresh_watch();
+                    }
                     if let Some(rest) = self.watch.as_mut().and_then(|watch| watch.output(&bytes)) {
                         let _ = out.write_all(rest.as_bytes());
                     }
@@ -164,15 +194,31 @@ impl Host {
                     // A terminal may rewrap its lines on a resize, which the model can't follow.
                     self.watch = None;
                     self.follow_size();
+                    let cols =
+                        window_size(libc::STDOUT_FILENO).map_or(self.cols, |size| size.ws_col);
+                    if cols != self.cols {
+                        self.cols = cols;
+                        self.redraw_at = Some(Instant::now() + SETTLE);
+                    }
                 }
                 Some(Event::Suspend) => {
                     if let Some(watch) = self.watch.take() {
                         watch.settle(&mut *out);
                     }
                     self.suspend();
+                    // The shell drew over the screen meanwhile.
+                    self.redraw_at = Some(Instant::now());
                 }
                 Some(Event::Exited(status)) => break Some(status),
                 None => {}
+            }
+            if self.redraw_at.is_some_and(|at| Instant::now() >= at) {
+                self.redraw_at = None;
+                // A full-screen program gets the resize as it is; the session's screen is
+                // drawn again when the size next changes over it.
+                if !self.alternate {
+                    let _ = (&self.master).write_all(REDRAW_KEY);
+                }
             }
             if self
                 .watch
@@ -220,6 +266,43 @@ impl Host {
             // The shell drew over the screen meanwhile; a size change makes the input redraw.
             libc::kill(self.pid, libc::SIGWINCH);
         }
+    }
+}
+
+/// A model of the screen as it is just cleared, at the terminal's size now.
+fn fresh_watch() -> Option<Watch> {
+    let size = window_size(libc::STDOUT_FILENO).ok()?;
+    let rows = NonZeroU16::new(size.ws_row)?;
+    let cols = NonZeroU16::new(size.ws_col)?;
+    Some(Watch::new(rows, cols, (0, 0)))
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// Whether the alternate screen is on after `bytes`, given whether it was before: the
+/// later of the last switch on and the last switch off decides.
+fn alternate_screen(bytes: &[u8], was: bool) -> bool {
+    let last = |codes: &[&[u8]]| {
+        codes
+            .iter()
+            .filter_map(|code| {
+                bytes
+                    .windows(code.len())
+                    .rposition(|window| window == *code)
+            })
+            .max()
+    };
+    let on = last(&[b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"]);
+    let off = last(&[b"\x1b[?1049l", b"\x1b[?1047l", b"\x1b[?47l"]);
+    match (on, off) {
+        (Some(on), Some(off)) => on > off,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => was,
     }
 }
 
@@ -617,6 +700,17 @@ mod tests {
         assert!(alive && out.is_empty());
         let _ = watch.output(b"\x80");
         assert!(!frame(&mut watch).1.is_empty());
+    }
+
+    #[test]
+    fn the_alternate_screen_follows_the_last_switch() {
+        assert!(alternate_screen(b"x\x1b[?1049hy", false));
+        assert!(!alternate_screen(b"\x1b[?1049h less \x1b[?1049l", true));
+        assert!(alternate_screen(b"\x1b[?1049l\x1b[?47h", false));
+        assert!(alternate_screen(b"plain", true));
+        assert!(!alternate_screen(b"plain", false));
+        assert!(contains(b"ab\x1b[H\x1b[2Jcd", CLEARED));
+        assert!(!contains(b"\x1b[2J\x1b[H", CLEARED));
     }
 
     #[test]

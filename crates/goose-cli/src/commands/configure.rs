@@ -703,7 +703,7 @@ fn try_store_secret(config: &Config, key_name: &str, value: String) -> anyhow::R
     }
 }
 
-async fn configure_single_key(
+pub(crate) async fn configure_single_key(
     config: &Config,
     provider_name: &str,
     display_name: &str,

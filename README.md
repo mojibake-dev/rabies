@@ -15,8 +15,9 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   The agent may read, search and run the shell read-only. It leaves through
   `present_plan`: the CLI shows the plan as markdown and asks whether to carry it
   out. Yes goes back to the mode the session came from, and "Yes, in auto mode"
-  carries the plan out without asking first; no keeps planning, and what you say
-  should change goes to the agent as your next message. Shift+Tab at the prompt
+  carries the plan out without asking first; no keeps planning and returns to the
+  prompt, as in Claude Code, where what you say should change goes to the agent as
+  your next message. Shift+Tab at the prompt
   cycles the modes and `/plan [task]` enters plan mode, both for this session
   only, as in Claude Code. `/mode` also saves the mode for later sessions;
   `RABIES_MODE=auto` in the environment runs in auto mode whatever is saved. With the
@@ -106,12 +107,20 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     `rabies session --resume` would, history and all; `/fork [name]` continues in a
     copy and leaves the session as it was; `/export [file]` writes the conversation as
     Markdown, or copies it to the clipboard;
+  - `/model` alone lists the models the provider offers, filtered as you type, as
+    Claude Code's does; "Another provider…" lists the providers, asks for the key of
+    one that has none the way `rabies configure` does, then lists its models. The
+    pick holds for the session; `/model <name>` still switches by name;
   - Claude Code's custom commands, `.claude/commands/*.md` in the project and in
     `~/.claude/commands`, are skills here, as Claude Code itself now treats them:
     `/name args` runs one with `$ARGUMENTS` filled in. A skill of the same name wins.
     Claude Code's `` !`command` `` lines and `allowed-tools` are not supported;
   - Option+Enter adds a newline (with "Use Option as Meta key" on, as Claude Code
-    has Terminal.app set), as Ctrl+J does;
+    has Terminal.app set), as Ctrl+J and `\` then Enter do, in the prompt and in the
+    box under a running turn. Terminal.app sends Shift+Enter as a plain Enter, so no
+    program there can tell the two apart; Claude Code's [terminal
+    notes](https://code.claude.com/docs/en/terminal-config) leave Terminal.app off the
+    list where Shift+Enter works;
   - a status line at the bottom of every turn that says what the turn is doing
     (waiting for the model, writing, running a command, editing a file) and for how
     long, with output scrolling above it;
@@ -131,6 +140,12 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     interactive session in a pseudo-terminal it hosts, as script(1) and tmux do, and
     tracks the screen itself. `RABIES_HOST=off` runs a session unhosted, with a still
     bat;
+  - the screen drawn again when the terminal's width changes, as Claude Code draws
+    it: a terminal rewraps its lines, which breaks the rules and the input box. Once
+    the width holds, the host has the session clear the screen and draw the session
+    info, the conversation and the input again, with what was typed kept, and the
+    bat drawn again flaps again. A resize during a turn is caught up at the next
+    prompt;
   - Nerd Font glyphs where goose used emoji, so the terminal font should be a
     [Nerd Font](https://www.nerdfonts.com/).
 - **No telemetry.** The CLI is built without goose's usage telemetry and its

@@ -516,7 +516,10 @@ const PROMPT_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/help", "Show the commands and keys"),
     ("/mode", "Set the mode for this session and the next ones"),
-    ("/model", "Show or switch the model"),
+    (
+        "/model",
+        "Pick a model from a list, from this provider or another",
+    ),
     (
         "/new",
         "Start a fresh session with this provider, model and extensions",
@@ -667,6 +670,7 @@ impl Hinter for GooseCompleter {
         let cache = self.completion_cache.read().unwrap();
         let notice = match cache.hint_status {
             HintStatus::Interrupted => Some("Interrupted. What should Lyssa work on instead?"),
+            HintStatus::PlanDeclined => Some("What should change in the plan?"),
             HintStatus::MaybeExit => Some("Ctrl+C again to exit, or type to continue"),
             HintStatus::Default => None,
         };
@@ -697,7 +701,7 @@ impl Highlighter for GooseCompleter {
     }
 
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
-        Cow::Borrowed(line)
+        super::paste::hide_line_ends(line)
     }
 
     fn highlight_char(&self, _line: &str, _pos: usize, _cmd_kind: CmdKind) -> bool {

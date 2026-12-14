@@ -84,8 +84,12 @@ impl Draft {
             KeyCode::Esc => return Action::Interrupt,
             KeyCode::Char('c') if ctrl => return Action::Interrupt,
             // Enter and Ctrl+J are the same byte here; Alt+Enter is the newline, as it is
-            // at the prompt.
+            // at the prompt, and so is Enter after a `\`, as in Claude Code.
             KeyCode::Enter if alt => text.insert('\n'),
+            KeyCode::Enter if text.split().0.ends_with('\\') => {
+                text.delete_left();
+                text.insert('\n');
+            }
             KeyCode::Enter => {
                 let typed = text.to_string();
                 // A slash command runs at the prompt, so it waits for the turn to end.
@@ -320,6 +324,20 @@ mod tests {
             Action::Interrupt
         );
         assert_eq!(draft.into_leftovers().1, "half typed");
+    }
+
+    #[test]
+    fn enter_after_a_backslash_adds_a_line() {
+        let mut draft = Draft::new("first\\");
+        assert_eq!(
+            draft.on(key(KeyCode::Enter, KeyModifiers::NONE)),
+            Action::Redraw
+        );
+        typed(&mut draft, "second");
+        assert_eq!(
+            draft.on(key(KeyCode::Enter, KeyModifiers::NONE)),
+            Action::Send("first\nsecond".to_string())
+        );
     }
 
     #[test]

@@ -349,9 +349,12 @@ pub fn notice(text: &str) {
 /// A message typed during a turn, printed when the model takes it, the way a prompt stays
 /// in the scrollback: under a rule, after `> `.
 pub fn print_steered(text: &str) {
+    let cols = terminal_cols();
     println!();
-    println!("{}", rule(terminal_cols()));
-    for (i, line) in text.lines().enumerate() {
+    println!("{}", rule(cols));
+    // Wrapped as the input box wraps it, under the text rather than under the `> `.
+    let wrapped = wrap_input(text.trim_end(), cols - 3, None, &console::Style::new());
+    for (i, line) in wrapped.iter().enumerate() {
         println!("{}{line}", if i == 0 { "> " } else { "  " });
     }
 }

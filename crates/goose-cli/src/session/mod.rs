@@ -6,6 +6,7 @@ mod elicitation;
 #[cfg(unix)]
 mod inbox;
 mod input;
+mod model_picker;
 mod output;
 mod paste;
 mod program_status;
@@ -285,6 +286,11 @@ pub struct CliSession {
     started_with: Option<SessionBuilderConfig>,
     /// rabies: the session /resume or /fork picked, to start when this one closes.
     handoff: Option<Handoff>,
+    /// rabies: the terminal's width when the screen was last drawn; the screen is drawn
+    /// again at a new one, as Claude Code draws it again.
+    drawn_cols: Option<u16>,
+    /// rabies: the host asked for the screen to be drawn again.
+    redraw_due: bool,
 }
 
 /// rabies: the session to continue in once the current one closes.
@@ -299,6 +305,8 @@ pub enum HintStatus {
     Default,
     Interrupted,
     MaybeExit,
+    /// rabies: a plan was declined; what should change goes in at the prompt.
+    PlanDeclined,
 }
 
 // Cache structure for completion data
@@ -318,6 +326,8 @@ pub struct CompletionCache {
     pub status: rabies_ui::Status,
     /// The command menu's picked row.
     pub menu: completion::MenuPick,
+    /// rabies: the host's redraw key came, so the input returned to draw the screen again.
+    pub redraw: bool,
 }
 
 impl CompletionCache {
@@ -334,6 +344,7 @@ impl CompletionCache {
             mode_changed: false,
             status: rabies_ui::Status::Off,
             menu: completion::MenuPick::default(),
+            redraw: false,
         }
     }
 }
@@ -392,6 +403,8 @@ impl CliSession {
             draft: None,
             started_with: None,
             handoff: None,
+            drawn_cols: None,
+            redraw_due: false,
         }
     }
 
@@ -793,6 +806,14 @@ impl CliSession {
                 self.ensure_extensions_loaded(true).await?;
             }
 
+            // rabies: a terminal rewraps its lines when its width changes, which breaks
+            // the rules and the input box; the screen is drawn again at the new width.
+            let cols = console::Term::stdout().size().1;
+            if self.redraw_due || self.drawn_cols.is_some_and(|drawn| drawn != cols) {
+                self.redraw().await;
+            }
+            (self.redraw_due, self.drawn_cols) = (false, Some(cols));
+
             self.display_status_line().await?;
 
             let conversation_strings: Vec<String> = self
@@ -933,6 +954,10 @@ impl CliSession {
             InputResult::Rename(name) => {
                 history.save(editor);
                 self.handle_rename(&name).await?;
+            }
+            InputResult::Redraw(typed) => {
+                self.draft = Some(typed).filter(|typed| !typed.is_empty());
+                self.redraw_due = true;
             }
             InputResult::Resume(target) => {
                 history.save(editor);
@@ -1321,14 +1346,21 @@ impl CliSession {
             .await?;
         let current_model_name = current_model_config.model_name.clone();
 
-        if options.provider.is_none() && options.model.is_none() {
-            output::goose_mode_message(&format!(
-                "Current session model: '{}' (provider '{}')\n\
-                 Tip: use '/model <name>' to switch model, or '/model --provider <name> [model]' to switch provider.",
-                current_model_name, current_provider_name
-            ));
-            return Ok(());
-        }
+        // rabies: Claude Code's /model, a list of the models to pick from.
+        let options = if options.provider.is_none() && options.model.is_none() {
+            let picked = model_picker::pick(
+                provider.clone(),
+                &current_provider_name,
+                &current_model_name,
+            )
+            .await?;
+            match picked {
+                Some(picked) => picked,
+                None => return Ok(()),
+            }
+        } else {
+            options
+        };
 
         let requested_provider = options
             .provider
@@ -1808,7 +1840,8 @@ impl CliSession {
         let mut running_tools: Vec<(String, String)> = Vec::new();
         // rabies: a plan the user declined, and what they want changed. The turn stops
         // once the decline is answered, and the change goes as the next message.
-        let mut revising_plan: Option<(String, String)> = None;
+        // rabies: the plan the user declined, by its request's id.
+        let mut revising_plan: Option<String> = None;
         let mut progress_bars = output::McpSpinners::new();
         let cancel_token_clone = cancel_token.clone();
         let mut markdown_buffer = streaming_buffer::MarkdownBuffer::new();
@@ -1864,10 +1897,7 @@ impl CliSession {
                                                 Permission::AllowOnce
                                             }
                                             None => {
-                                                revising_plan = Some((
-                                                    confirmation_request.id.clone(),
-                                                    prompt_plan_revision()?,
-                                                ));
+                                                revising_plan = Some(confirmation_request.id.clone());
                                                 Permission::DenyOnce
                                             }
                                         }
@@ -2021,11 +2051,14 @@ impl CliSession {
                                     status::set(&doing_now(&message, &mut running_tools));
                                     let declined = revising_plan
                                         .as_ref()
-                                        .is_some_and(|(id, _)| has_tool_response(&self.messages, id));
-                                    if let Some((_, change)) = revising_plan.take_if(|_| declined) {
+                                        .is_some_and(|id| has_tool_response(&self.messages, id));
+                                    // What should change is said at the prompt, as in Claude
+                                    // Code, where every key the prompt takes works.
+                                    if revising_plan.take_if(|_| declined).is_some() {
                                         cancel_token_clone.cancel();
                                         drain_stopped_run(&mut stream, &mut self.messages, &mut last_usage).await;
-                                        self.next_prompt = Some(change).filter(|text| !text.trim().is_empty());
+                                        self.completion_cache.write().unwrap().hint_status =
+                                            HintStatus::PlanDeclined;
                                         break;
                                     }
                                     maybe_open_credits_top_up_url(
@@ -2479,7 +2512,35 @@ impl CliSession {
             console::style("↻").cyan(),
             console::style(format!("{} messages restored", messages.len())).dim()
         );
+        self.render_transcript();
+    }
 
+    /// rabies: the screen drawn again from the top: the session info with the bat, then
+    /// the conversation. The host sees the screen cleared and watches the new bat.
+    async fn redraw(&self) {
+        print!("\x1b[H\x1b[2J\x1b[3J");
+        let provider = self
+            .services
+            .provider(&self.session_id)
+            .await
+            .map(|provider| provider.get_name().to_string())
+            .unwrap_or_default();
+        let model = self
+            .services
+            .model_config_for_session(&self.session_id)
+            .await
+            .map(|config| config.model_name)
+            .unwrap_or_default();
+        let resumed = self
+            .started_with
+            .as_ref()
+            .is_some_and(|config| config.resume);
+        output::display_session_info(resumed, &provider, &model, &Some(self.session_id.clone()));
+        self.render_transcript();
+    }
+
+    /// The conversation as the session printed it.
+    fn render_transcript(&self) {
         let mut output_limit = OutputTokenLimitTracker::default();
         for message in self.messages.iter() {
             // rabies: what was typed shows as the prompt left it, under a rule after `> `.
@@ -2953,20 +3014,6 @@ fn prompt_plan_approval(
     match select.interact() {
         Ok(mode) => Ok(mode),
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// rabies: what the user wants changed in a plan they declined; empty when they would
-/// rather say it at the prompt.
-fn prompt_plan_revision() -> Result<String> {
-    let answer = cliclack::input("What should change?")
-        .placeholder("Enter to answer at the prompt instead")
-        .required(false)
-        .interact::<String>();
-    match answer {
-        Ok(text) => Ok(text),
-        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(String::new()),
         Err(e) => Err(e.into()),
     }
 }

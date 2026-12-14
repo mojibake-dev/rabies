@@ -61,10 +61,12 @@ pub(crate) fn lines(index: usize, info: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Prints the bat at rest with `info` beside it.
+/// Prints the bat at rest with `info` beside it, each line cut to the terminal's width:
+/// a line that wrapped would run under the bat, and the host would no longer see it.
 pub fn show(info: &[String]) {
+    let cols = usize::from(console::Term::stdout().size().1);
     for line in lines(REST, info) {
-        println!("{line}");
+        println!("{}", console::truncate_str(&line, cols - 1, "\u{2026}"));
     }
 }
 
