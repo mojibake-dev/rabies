@@ -1,8 +1,10 @@
-//! rabies: typing while a turn runs, as in Claude Code. The input box stays at the bottom
-//! under the status line ([`super::status`]), and keys go into it while the agent works.
-//! Enter steers the turn: goose's steer queue puts the message in before the model's next
-//! call. Esc interrupts, as Ctrl+C does. Whatever is left unsent when the turn ends goes
-//! back into the prompt.
+//! rabies: typing while a turn runs, as in Claude Code
+//! (<https://code.claude.com/docs/en/interactive-mode.md>). The input box stays at the
+//! bottom under the status line ([`super::status`]), and keys go into it while the agent
+//! works. Enter queues a message, and goose's steer queue puts it in before the model's
+//! next call; a slash command queues to run once the turn ends. Esc interrupts, as Ctrl+C
+//! does, and what is queued goes next. Ctrl+X Ctrl+S, or Ctrl+Enter where the terminal
+//! tells it from Enter, sends what is queued and typed now, interrupting the turn.
 
 use cliclack::StringCursor;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -20,8 +22,11 @@ const POLL: Duration = Duration::from_millis(50);
 pub enum Action {
     Nothing,
     Redraw,
+    /// A message to steer the turn with.
     Send(String),
     Interrupt,
+    /// Interrupt, and send what is queued and typed at once.
+    SendNow,
 }
 
 /// What is typed in the box during a turn, and what was sent and has not reached the
@@ -29,7 +34,16 @@ pub enum Action {
 #[derive(Default)]
 pub struct Draft {
     text: StringCursor,
-    queued: VecDeque<String>,
+    queued: VecDeque<Queued>,
+    /// Ctrl+X was pressed, and the next key finishes the chord.
+    chord: bool,
+}
+
+struct Queued {
+    text: String,
+    /// In goose's steer queue, for the model to take mid-turn. Commands and what is sent
+    /// now wait for the turn to end instead.
+    steered: bool,
 }
 
 impl Draft {
@@ -43,24 +57,47 @@ impl Draft {
         &self.text
     }
 
-    /// Sent and not yet seen by the model, oldest first.
+    /// Queued and not yet seen by the model, oldest first.
     pub fn queued(&self) -> impl Iterator<Item = &str> {
-        self.queued.iter().map(String::as_str)
+        self.queued.iter().map(|queued| queued.text.as_str())
     }
 
     /// `text` went to the steer queue.
     pub fn queue(&mut self, text: String) {
-        self.queued.push_back(text);
+        self.queued.push_back(Queued {
+            text,
+            steered: true,
+        });
     }
 
-    /// The model got the oldest queued message; it is returned for the transcript.
+    /// The model got the oldest steered message; it is returned for the transcript.
     pub fn delivered(&mut self) -> Option<String> {
-        self.queued.pop_front()
+        let at = self.queued.iter().position(|queued| queued.steered)?;
+        self.queued.remove(at).map(|queued| queued.text)
     }
 
-    /// What never reached the model, oldest first, and what was typed and not sent.
+    /// What never reached the model, in the order it was queued, and what was typed and
+    /// not sent.
     pub fn into_leftovers(self) -> (Vec<String>, String) {
-        (self.queued.into(), self.text.to_string())
+        let queued = self.queued.into_iter().map(|queued| queued.text).collect();
+        (queued, self.text.to_string())
+    }
+
+    /// What is typed joins the queue, unsteered, and all of it goes now.
+    fn send_now(&mut self) -> Action {
+        let typed = self.text.to_string();
+        if !typed.trim().is_empty() {
+            self.text.clear();
+            self.queued.push_back(Queued {
+                text: typed,
+                steered: false,
+            });
+        }
+        if self.queued.is_empty() {
+            Action::Nothing
+        } else {
+            Action::SendNow
+        }
     }
 
     pub fn on(&mut self, event: Event) -> Action {
@@ -79,10 +116,21 @@ impl Draft {
     fn on_key(&mut self, key: KeyEvent) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Claude Code's chords: Ctrl+X Ctrl+S sends now, in any terminal. Its Ctrl+X Enter
+        // queues, which Enter does here already.
+        if std::mem::take(&mut self.chord) && ctrl && key.code == KeyCode::Char('s') {
+            return self.send_now();
+        }
         let text = &mut self.text;
         match key.code {
             KeyCode::Esc => return Action::Interrupt,
             KeyCode::Char('c') if ctrl => return Action::Interrupt,
+            KeyCode::Char('x') if ctrl => {
+                self.chord = true;
+                return Action::Nothing;
+            }
+            // Only where the terminal tells Ctrl+Enter from Enter; Terminal.app doesn't.
+            KeyCode::Enter if ctrl => return self.send_now(),
             // Enter and Ctrl+J are the same byte here; Alt+Enter is the newline, as it is
             // at the prompt, and so is Enter after a `\`, as in Claude Code.
             KeyCode::Enter if alt => text.insert('\n'),
@@ -92,12 +140,18 @@ impl Draft {
             }
             KeyCode::Enter => {
                 let typed = text.to_string();
-                // A slash command runs at the prompt, so it waits for the turn to end.
-                if typed.trim().is_empty() || is_command(&typed) {
+                if typed.trim().is_empty() {
                     return Action::Nothing;
                 }
                 text.clear();
-                return Action::Send(typed);
+                if !is_command(&typed) {
+                    return Action::Send(typed);
+                }
+                // A slash command runs at the prompt, so it waits for the turn to end.
+                self.queued.push_back(Queued {
+                    text: typed,
+                    steered: false,
+                });
             }
             KeyCode::Char('a') if ctrl => text.move_home(),
             KeyCode::Char('e') if ctrl => text.move_end(),
@@ -124,6 +178,25 @@ impl Draft {
 /// Whether `text` is a slash command, which only the prompt runs.
 pub fn is_command(text: &str) -> bool {
     text.trim_start().starts_with('/')
+}
+
+/// What was queued, as the prompt takes it in turn: each command alone, and the messages
+/// between them as one.
+pub fn batches(queued: Vec<String>) -> VecDeque<String> {
+    let mut batches: VecDeque<String> = VecDeque::new();
+    let mut joining = false;
+    for text in queued.into_iter().filter(|text| !text.trim().is_empty()) {
+        let command = is_command(&text);
+        match batches.back_mut() {
+            Some(last) if joining && !command => {
+                last.push_str("\n\n");
+                last.push_str(&text);
+            }
+            _ => batches.push_back(text),
+        }
+        joining = !command;
+    }
+    batches
 }
 
 #[derive(Default)]
@@ -246,12 +319,14 @@ fn set_termios(termios: &Termios) -> Option<()> {
     (unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, termios) } == 0).then_some(())
 }
 
-/// The terminal's settings with no echo and no line editing: each key arrives as it is
-/// pressed. Signals stay on.
+/// The terminal's settings with no echo, no line editing and no flow control: each key
+/// arrives as it is pressed. Signals stay on.
 #[cfg(unix)]
 fn key_at_a_time(cooked: &Termios) -> Termios {
     let mut keys = *cooked;
     keys.c_lflag &= !(libc::ICANON | libc::ECHO);
+    // Without flow control, so Ctrl+S reaches the box instead of pausing the screen.
+    keys.c_iflag &= !libc::IXON;
     keys.c_cc[libc::VMIN] = 1;
     keys.c_cc[libc::VTIME] = 0;
     keys
@@ -303,13 +378,65 @@ mod tests {
     }
 
     #[test]
-    fn a_slash_command_waits_in_the_box_for_the_prompt() {
+    fn a_slash_command_queues_for_the_prompt_and_is_never_steered() {
         let mut draft = Draft::new("/mode auto");
         assert_eq!(
             draft.on(key(KeyCode::Enter, KeyModifiers::NONE)),
-            Action::Nothing
+            Action::Redraw
         );
-        assert_eq!(draft.into_leftovers().1, "/mode auto");
+        assert_eq!(draft.queued().collect::<Vec<_>>(), ["/mode auto"]);
+        draft.queue("steered".to_string());
+        assert_eq!(draft.delivered().as_deref(), Some("steered"));
+        assert_eq!(draft.delivered(), None);
+        assert_eq!(
+            draft.into_leftovers(),
+            (vec!["/mode auto".to_string()], String::new())
+        );
+    }
+
+    #[test]
+    fn ctrl_x_ctrl_s_and_ctrl_enter_send_what_is_queued_and_typed_now() {
+        let ctrl = |c| key(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let mut draft = Draft::new("");
+        assert_eq!(draft.on(ctrl('x')), Action::Nothing);
+        assert_eq!(draft.on(ctrl('s')), Action::Nothing, "nothing to send");
+
+        draft.queue("first".to_string());
+        typed(&mut draft, "second");
+        assert_eq!(draft.on(ctrl('x')), Action::Nothing);
+        assert_eq!(draft.on(ctrl('s')), Action::SendNow);
+        assert_eq!(draft.text().to_string(), "");
+        assert_eq!(draft.delivered().as_deref(), Some("first"));
+        assert_eq!(draft.delivered(), None, "what is sent now is not steered");
+
+        let mut draft = Draft::new("now");
+        assert_eq!(
+            draft.on(key(KeyCode::Enter, KeyModifiers::CONTROL)),
+            Action::SendNow
+        );
+        assert_eq!(
+            draft.into_leftovers(),
+            (vec!["now".to_string()], String::new())
+        );
+
+        // A chord another key breaks leaves that key to do what it does.
+        let mut draft = Draft::new("");
+        draft.on(ctrl('x'));
+        assert_eq!(
+            draft.on(key(KeyCode::Char('s'), KeyModifiers::NONE)),
+            Action::Redraw
+        );
+        assert_eq!(draft.text().to_string(), "s");
+    }
+
+    #[test]
+    fn queued_messages_go_together_and_commands_alone() {
+        let texts = |list: &[&str]| list.iter().map(|text| text.to_string()).collect();
+        assert_eq!(
+            batches(texts(&["one", "two", "/model x", "three", " ", "/plan"])),
+            ["one\n\ntwo", "/model x", "three", "/plan"]
+        );
+        assert!(batches(Vec::new()).is_empty());
     }
 
     #[test]

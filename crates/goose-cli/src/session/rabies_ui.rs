@@ -26,7 +26,7 @@ pub fn mode_label(mode: GooseMode) -> &'static str {
 /// Riskier modes are warmer: auto runs everything unasked.
 pub fn mode_color(mode: GooseMode) -> Color {
     match mode {
-        GooseMode::Auto => Color::Yellow,
+        GooseMode::Auto => Color::Red,
         GooseMode::Approve => Color::Green,
         GooseMode::SmartApprove => Color::Cyan,
         GooseMode::Plan => Color::Magenta,
@@ -281,6 +281,7 @@ pub fn typing_box<'a>(
             console::truncate_str(&line, cols - 1, "\u{2026}").into_owned()
         })
         .collect();
+    let waiting = !lines.is_empty();
     lines.push(String::new());
     lines.push(rule(cols));
     let (left, at, right) = typed.split();
@@ -291,15 +292,30 @@ pub fn typing_box<'a>(
         lines.push(format!("{}{line}", if i == 0 { "> " } else { "  " }));
     }
     lines.push(rule(cols));
-    let send = if super::typing::is_command(&plain) {
-        "commands run after the turn"
-    } else {
-        "enter to send"
-    };
-    let keys = style(format!("{send} \u{00B7} esc to interrupt"))
-        .dim()
-        .to_string();
-    lines.push(beside(&status_row(status, mode), &keys, cols - 1, false));
+    // The keys that do something now: Enter for what is typed, sending now once anything
+    // could go (Ctrl+X Ctrl+S, which every terminal sends), and Esc. Where they don't all
+    // fit beside the status, the first go, and Esc stays.
+    let mut keys = Vec::new();
+    let typed_any = !plain.trim().is_empty();
+    let command = super::typing::is_command(&plain);
+    if typed_any {
+        keys.push(if command {
+            "enter to run after the turn"
+        } else {
+            "enter to queue"
+        });
+    }
+    if (typed_any || waiting) && !command {
+        keys.push("ctrl+x ctrl+s to send now");
+    }
+    keys.push("esc to interrupt");
+    let row = status_row(status, mode);
+    let room = (cols - 1).saturating_sub(console::measure_text_width(&row) + 2);
+    while keys.len() > 1 && keys.join(" \u{00B7} ").chars().count() > room {
+        keys.remove(0);
+    }
+    let keys = style(keys.join(" \u{00B7} ")).dim().to_string();
+    lines.push(beside(&row, &keys, cols - 1, false));
     lines.join("\n")
 }
 
@@ -349,10 +365,15 @@ pub fn notice(text: &str) {
 /// A message typed during a turn, printed when the model takes it, the way a prompt stays
 /// in the scrollback: under a rule, after `> `.
 pub fn print_steered(text: &str) {
-    let cols = terminal_cols();
     println!();
-    println!("{}", rule(cols));
-    // Wrapped as the input box wraps it, under the text rather than under the `> `.
+    println!("{}", rule(terminal_cols()));
+    print_typed(text);
+}
+
+/// `text` as the prompt leaves what was typed in it, under the rule the prompt stands on:
+/// wrapped as the input box wraps it, under the text rather than under the `> `.
+pub fn print_typed(text: &str) {
+    let cols = terminal_cols();
     let wrapped = wrap_input(text.trim_end(), cols - 3, None, &console::Style::new());
     for (i, line) in wrapped.iter().enumerate() {
         println!("{}{line}", if i == 0 { "> " } else { "  " });

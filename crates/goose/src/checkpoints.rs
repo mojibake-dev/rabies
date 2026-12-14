@@ -131,6 +131,12 @@ impl ShadowRepo {
 
     async fn snapshot_once(&self, label: &str) -> Result<String> {
         self.ensure_init().await?;
+        // A snapshot cut short (its turn interrupted, git killed with it) leaves git's lock
+        // on this session's index, and every later snapshot would fail on it. Only this
+        // session writes that index, one snapshot at a time, so a lock here is that one.
+        let mut lock = self.index.clone().into_os_string();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(lock);
         if !self.index.exists() {
             let listing = self
                 .run(&["ls-files", "--others", "--exclude-standard", "-z"])
@@ -350,6 +356,22 @@ mod tests {
         assert_eq!(fs::read_to_string(w.join("kept.txt")).unwrap(), "edited");
         assert!(w.join("created.txt").exists());
         assert!(!w.join("deleted.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_cut_short_does_not_stop_the_next() {
+        let store = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        fs::write(work.path().join("a.txt"), "a").unwrap();
+        let shadow = repo(store.path(), work.path());
+        shadow.snapshot("prompt 1").await.unwrap();
+        // What git leaves when it is killed while it writes the index.
+        let mut lock = shadow.index.clone().into_os_string();
+        lock.push(".lock");
+        fs::write(&lock, "").unwrap();
+        fs::write(work.path().join("a.txt"), "b").unwrap();
+        shadow.snapshot("prompt 2").await.unwrap();
+        assert!(!Path::new(&lock).exists());
     }
 
     #[tokio::test]

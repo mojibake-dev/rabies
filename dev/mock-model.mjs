@@ -226,13 +226,19 @@ function decide(body) {
       () => call(tool('write'), { path: 'planned.txt', content: 'should not exist' }),
       () => call(tool('shell'), { command: 'touch shell-wrote.txt && echo touched' }),
       () => call(tool('shell'), { command: 'ls | head -3 && echo listed' }),
+      () => call(tool('shell'), { command: `curl -s -o /dev/null -w 'dialed %{http_code}' http://127.0.0.1:${port}/v1/models` }),
       () => call(tool('present_plan'), { plan: '1. create planned.txt\n2. verify it' }),
     ];
+    // The plan-mode lines of the turn's reminder, which flat() leaves out.
+    const reminder = JSON.stringify(msgs.at(-1).content).match(/<turn-context>[\s\S]*?<\\?\/turn-context>/)?.[0] || '';
+    if (reminder.includes('Plan mode is on')) {
+      log(`PLAN reminder: online=${reminder.includes('may use\\nthe network') || reminder.includes('may use the network')} revising=${reminder.includes('declined your last plan')}`);
+    }
     const done = msgs.filter(
       (m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use'),
     ).length;
     if (done > 0) log(`PLAN step ${done} result: ${JSON.stringify(last.slice(0, 220))}`);
-    if (done >= 4) {
+    if (done >= steps.length) {
       const shape = msgs.slice(-3).map((m) => `${m.role}[${(Array.isArray(m.content) ? m.content : [{ type: 'text', text: m.content }]).map((b) => b.type === 'tool_result' ? `tool_result(${JSON.stringify(flat(b.content).slice(0, 90))})` : b.type === 'text' ? `text(${JSON.stringify(b.text.slice(0, 40))})` : b.type).join(', ')}]`);
       log(`PLAN after present_plan: ${shape.join(' ; ')}`);
     }

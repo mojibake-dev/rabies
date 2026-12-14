@@ -106,14 +106,16 @@ impl DeveloperClient {
         })
     }
 
-    async fn in_plan_mode(&self, session_id: &str) -> bool {
-        let Some(sessions) = &self.sessions else {
-            return false;
-        };
-        sessions
-            .get_session(session_id, false)
-            .await
-            .is_ok_and(|session| session.goose_mode == crate::config::GooseMode::Plan)
+    /// The sandbox the shell runs in during plan mode, or `None` outside it.
+    async fn plan_sandbox(&self, session_id: &str) -> Option<sandbox::SandboxPolicy> {
+        let sessions = self.sessions.as_ref()?;
+        let session = sessions.get_session(session_id, false).await.ok()?;
+        if session.goose_mode != crate::config::GooseMode::Plan {
+            return None;
+        }
+        let network =
+            crate::agents::platform_extensions::plan::shell_network(sessions, &session).await;
+        Some(sandbox::SandboxPolicy::ReadOnly { network })
     }
 
     fn schema<T: JsonSchema>() -> JsonObject {
@@ -254,8 +256,8 @@ impl PlatformExtension for DeveloperClient {
         cancel_token: CancellationToken,
     ) -> Result<CallToolResult, Error> {
         let working_dir = ctx.working_dir.as_deref();
-        let plan_mode = self.in_plan_mode(&ctx.session_id).await;
-        if plan_mode && matches!(name, "write" | "edit" | "splice") {
+        let plan_sandbox = self.plan_sandbox(&ctx.session_id).await;
+        if plan_sandbox.is_some() && matches!(name, "write" | "edit" | "splice") {
             return Ok(CallToolResult::error(vec![visible_text(
                 "Plan mode is read-only: no files were changed. Present the plan with \
                  present_plan; once it is approved, make the change.",
@@ -268,11 +270,7 @@ impl PlatformExtension for DeveloperClient {
                     if let Some(reason) = code_tools::refusal(&params.command, working_dir).await {
                         return Ok(ShellTool::error_result(&reason, None));
                     }
-                    let policy = if plan_mode {
-                        sandbox::SandboxPolicy::ReadOnly
-                    } else {
-                        sandbox::SandboxPolicy::configured()
-                    };
+                    let policy = plan_sandbox.unwrap_or_else(sandbox::SandboxPolicy::configured);
                     Ok(self
                         .shell_tool
                         .shell_with_policy(

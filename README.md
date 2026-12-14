@@ -19,12 +19,16 @@ extensions, recipes and the rest. This file covers only what rabies changes.
 ## What it adds
 
 - **Plan mode.** This is a fourth mode beside `auto`, `approve` and `smart_approve`.
-  The agent may read, search and run the shell read-only. It leaves through
+  The agent may read, search, read web pages with `web_fetch` and run the shell
+  read-only. Each turn reminds it, as Claude Code's plan mode does, to explore until
+  it understands the task, to ask where what you want is unclear, and to end the turn
+  with a question or a plan. It leaves through
   `present_plan`: the CLI shows the plan as markdown and asks whether to carry it
   out. Yes goes back to the mode the session came from, and "Yes, in auto mode"
   carries the plan out without asking first; no keeps planning and returns to the
   prompt, as in Claude Code, where what you say should change goes to the agent as
-  your next message. Shift+Tab at the prompt
+  your next message, and the turn's reminder tells it to revise the plan and present
+  it again rather than only answer. Shift+Tab at the prompt
   cycles the modes and `/plan [task]` enters plan mode, both for this session
   only, as in Claude Code. `/mode` also saves the mode for later sessions;
   `RABIES_MODE=auto` in the environment runs in auto mode whatever is saved. With the
@@ -34,7 +38,11 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   (`sandbox-exec`).
   - Writes are limited to the working directory, the temp directories, tool caches
     and any paths you add. Dotfiles, keys and launch agents can't be written.
-  - In plan mode there is no writing and no network.
+  - In plan mode there is no writing. The shell reaches the network only when the
+    session came from `auto`, where it has the network anyway, so the agent can read
+    what a plan rests on (an issue tracker, a results page) with the tools it would
+    use after approval. Plan mode from `approve` or `smart_approve` stays offline, so
+    nothing runs there unasked that those modes would ask about.
   - It may write the repository's git metadata, so commits work, but not the files
     git runs code from or follows elsewhere: config, hooks, the `.git` entry and the
     worktree pointers. Changes there never show in `git diff`.
@@ -131,10 +139,14 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - a status line at the bottom of every turn that says what the turn is doing
     (waiting for the model, writing, running a command, editing a file) and for how
     long, with output scrolling above it;
-  - the input box stays under it while the agent works. Enter sends what you type
-    into the running turn through goose's steer queue, so the model reads it before
-    its next call; Esc interrupts, as Ctrl+C does. A message the model never took
-    is sent next, and text left unsent comes back in the prompt;
+  - the input box stays under it while the agent works, and queues as Claude Code's
+    does ([its docs](https://code.claude.com/docs/en/interactive-mode.md)). Enter
+    queues what you type, and goose's steer queue puts it in before the model's next
+    call; a slash command queues to run when the turn ends. Esc interrupts, as Ctrl+C
+    does, and what is queued goes next. Ctrl+X Ctrl+S sends what is queued and typed
+    now, interrupting the turn; Ctrl+Enter does too in terminals that tell it from
+    Enter, which Terminal.app doesn't. Text typed and not sent comes back in the
+    prompt;
   - tool output collapsed as in Claude Code: a read shows how many lines it read,
     anything else its first four lines and how many more there are. Ctrl+O at the
     prompt opens all of it in `$PAGER` (`less -R` by default), newest first, and

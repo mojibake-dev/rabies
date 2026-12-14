@@ -69,7 +69,7 @@ use goose::session::SessionManager;
 use rustyline::EditMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -276,9 +276,9 @@ pub struct CliSession {
     /// gate.
     extension_loading: Option<AbortOnDropHandle<Result<Vec<ExtensionFailure>>>>,
     loading_announced: bool,
-    /// rabies: a message to send as if typed at the next prompt, such as what the user
-    /// wants changed in a plan they declined.
-    next_prompt: Option<String>,
+    /// rabies: what the next prompts take as if typed, oldest first: what was queued during
+    /// a turn and never reached the model, and the task `/plan` was given.
+    pending: VecDeque<String>,
     /// rabies: what was typed during a turn and not sent, to start the next input with.
     draft: Option<String>,
     /// rabies: what this session was built from, which a session /resume or /fork picks
@@ -399,7 +399,7 @@ impl CliSession {
             stats,
             extension_loading,
             loading_announced: false,
-            next_prompt: None,
+            pending: VecDeque::new(),
             draft: None,
             started_with: None,
             handoff: None,
@@ -831,8 +831,14 @@ impl CliSession {
 
             output::run_status_hook("waiting");
             program_status::report_idle();
-            let input = match self.next_prompt.take() {
-                Some(text) => InputResult::Message(text),
+            let input = match self.pending.pop_front() {
+                Some(text) => {
+                    // What was queued answers whatever notice an interrupt left, and shows
+                    // in the transcript as if typed there.
+                    self.completion_cache.write().unwrap().hint_status = HintStatus::Default;
+                    rabies_ui::print_typed(&text);
+                    input::queued_input(&text)
+                }
                 None => input::get_input(
                     &mut editor,
                     Some(&conversation_strings),
@@ -949,7 +955,9 @@ impl CliSession {
             InputResult::Plan(task) => {
                 history.save(editor);
                 self.handle_goose_mode("plan", false).await?;
-                self.next_prompt = task;
+                if let Some(task) = task {
+                    self.pending.push_front(task);
+                }
             }
             InputResult::Rename(name) => {
                 history.save(editor);
@@ -1794,8 +1802,13 @@ impl CliSession {
             .last()
             .ok_or_else(|| anyhow::anyhow!("No user message"))?;
         let cancel_token_interrupt = cancel_token.clone();
+        // rabies: whether the user stopped the turn (Esc, Ctrl+C, sending now), so what
+        // they queued goes next, rather than the turn stopping for its own reasons.
+        let stopped_by_user = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopping = stopped_by_user.clone();
         let handle = tokio::spawn(async move {
             if ctrl_c().await.is_ok() {
+                stopping.store(true, std::sync::atomic::Ordering::SeqCst);
                 cancel_token_interrupt.cancel();
             }
         });
@@ -2121,7 +2134,11 @@ impl CliSession {
                         draft.queue(text);
                         show_draft(&draft, &footer);
                     }
-                    typing::Action::Interrupt => cancel_token_clone.cancel(),
+                    typing::Action::Interrupt | typing::Action::SendNow => {
+                        stopped_by_user.store(true, std::sync::atomic::Ordering::SeqCst);
+                        show_draft(&draft, &footer);
+                        cancel_token_clone.cancel();
+                    }
                 },
                 _ = cancel_token_clone.cancelled() => {
                     status::end();
@@ -2136,20 +2153,23 @@ impl CliSession {
         }
 
         drop(status_turn);
-        // rabies: messages typed during the turn that the model never took go out next,
-        // unless the turn was interrupted; then they wait in the input with the rest.
+        // rabies: what was queued during the turn and never reached the model goes next,
+        // as in Claude Code, also when the user stopped the turn. When the turn stopped
+        // for its own reasons, such as a declined plan, it waits in the input instead.
         let (queued, unsent) = draft.into_leftovers();
         if !queued.is_empty() {
             self.services.discard_pending_steers(&self.session_id);
         }
         let some = |text: String| Some(text).filter(|text| !text.trim().is_empty());
-        if cancel_token_clone.is_cancelled() || self.next_prompt.is_some() {
+        let stopped_itself = cancel_token_clone.is_cancelled()
+            && !stopped_by_user.load(std::sync::atomic::Ordering::SeqCst);
+        if stopped_itself || !self.pending.is_empty() {
             let mut leftover = queued;
             leftover.push(unsent);
             leftover.retain(|text| !text.trim().is_empty());
             self.draft = some(leftover.join("\n"));
         } else {
-            self.next_prompt = some(queued.join("\n\n"));
+            self.pending = typing::batches(queued);
             self.draft = some(unsent);
         }
         let failed = input_failed

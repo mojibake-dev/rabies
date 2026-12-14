@@ -399,6 +399,16 @@ pub fn get_input(
     }
 }
 
+/// rabies: what was queued during a turn, taken as the prompt takes a line: a slash
+/// command runs, and anything else is a message, even one that reads "exit".
+pub fn queued_input(text: &str) -> InputResult {
+    if super::typing::is_command(text) {
+        handle_slash_command(text).unwrap_or_else(|| InputResult::Message(text.trim().to_string()))
+    } else {
+        InputResult::Message(text.to_string())
+    }
+}
+
 fn handle_slash_command(input: &str) -> Option<InputResult> {
     let input = input.trim();
 
@@ -663,6 +673,11 @@ Ctrl+{newline_key}, Option+Enter or \\ then Enter - Add a newline (Option+Enter 
 Typing / - Show the commands that match; Up/Down pick one, Tab completes it, Enter runs it
 Ctrl+C - Clear current line if text is entered, otherwise exit the session
 Up/Down arrows - Navigate through command history
+
+While Lyssa works:
+Enter - Queue a message for the model's next call, or a /command to run when the turn ends
+Esc or Ctrl+C - Interrupt; what is queued goes next
+Ctrl+X Ctrl+S or Ctrl+Enter - Send what is queued and typed now (Ctrl+Enter only where the terminal tells it from Enter)
 GOOSE_CLI_BELL=true - Ring the terminal bell when goose finishes a turn or needs approval"
     )
 }

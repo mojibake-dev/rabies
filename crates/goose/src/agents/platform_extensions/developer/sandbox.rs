@@ -3,8 +3,9 @@
 //! - `Workspace`: commands may write only under the working directory, the temp
 //!   directories and common tool caches (plus `GOOSE_SHELL_SANDBOX_WRITABLE`).
 //!   Network is allowed. Writes to dotfiles, keys and launch agents are refused.
-//! - `ReadOnly` (plan mode): no writes outside the per-user temp directory, no
-//!   network.
+//! - `ReadOnly` (plan mode): no writes outside the per-user temp directory. Network
+//!   only where the plan, once approved, returns to auto mode, where the shell has it
+//!   anyway: plan mode takes writing away from the mode it came from and adds nothing.
 //!
 //! Both policies also keep the shell away from other agents and from the routes out of
 //! the sandbox: it can neither read nor connect to other sessions' transcripts, memory
@@ -62,7 +63,7 @@ const ESCAPES: &str = "(deny mach-lookup\n  \
 pub enum SandboxPolicy {
     Off,
     Workspace,
-    ReadOnly,
+    ReadOnly { network: bool },
 }
 
 impl SandboxPolicy {
@@ -319,7 +320,8 @@ fn profile(policy: SandboxPolicy, places: &Places) -> Option<String> {
                 text.push_str(")\n");
             }
         }
-        SandboxPolicy::ReadOnly => text.push_str("(deny network*)\n"),
+        SandboxPolicy::ReadOnly { network: false } => text.push_str("(deny network*)\n"),
+        SandboxPolicy::ReadOnly { network: true } => {}
     }
     if private > 0 {
         let hidden: String = (0..private)
@@ -388,7 +390,11 @@ mod tests {
 
     #[test]
     fn no_profile_ever_allows_or_denies_every_write() {
-        for policy in [SandboxPolicy::Workspace, SandboxPolicy::ReadOnly] {
+        for policy in [
+            SandboxPolicy::Workspace,
+            SandboxPolicy::ReadOnly { network: false },
+            SandboxPolicy::ReadOnly { network: true },
+        ] {
             for n in [0, 2] {
                 let text = profile(policy, &counted(n, 1, n)).unwrap();
                 assert!(!text.contains("(allow file-write*)"), "{text}");
@@ -399,8 +405,14 @@ mod tests {
             }
         }
         assert!(profile(SandboxPolicy::Off, &counted(3, 3, 3)).is_none());
-        let read_only = profile(SandboxPolicy::ReadOnly, &counted(0, 0, 0)).unwrap();
+        let read_only = profile(
+            SandboxPolicy::ReadOnly { network: false },
+            &counted(0, 0, 0),
+        )
+        .unwrap();
         assert!(read_only.contains("(deny network*)"));
+        let online = profile(SandboxPolicy::ReadOnly { network: true }, &counted(0, 0, 0)).unwrap();
+        assert!(!online.contains("network"), "{online}");
         assert!(
             !read_only.contains("/private/tmp"),
             "a project may live in /tmp"
@@ -609,7 +621,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn read_only_refuses_writes_and_network() {
+        async fn read_only_refuses_writes_and_network_unless_bound_for_auto() {
             if !available() {
                 return;
             }
@@ -618,24 +630,32 @@ mod tests {
             };
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
-            let wrote = runs(SandboxPolicy::ReadOnly, &work, "echo hi > plan.txt").await;
-            let read = runs(SandboxPolicy::ReadOnly, &work, "ls >/dev/null").await;
-            let dialed = runs(
-                SandboxPolicy::ReadOnly,
-                &work,
-                &format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}"),
-            )
-            .await;
-            let dialed_outside_plan = runs(
-                SandboxPolicy::Workspace,
-                &work,
-                &format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}"),
-            )
-            .await;
+            let dial = format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}");
+            let (offline, online) = (
+                SandboxPolicy::ReadOnly { network: false },
+                SandboxPolicy::ReadOnly { network: true },
+            );
+            let wrote = runs(offline, &work, "echo hi > plan.txt").await;
+            let wrote_online = runs(online, &work, "echo hi > plan.txt").await;
+            let read = runs(offline, &work, "ls >/dev/null").await;
+            let dialed = runs(offline, &work, &dial).await;
+            let dialed_online = runs(online, &work, &dial).await;
+            let dialed_outside_plan = runs(SandboxPolicy::Workspace, &work, &dial).await;
             std::fs::remove_dir_all(&work).unwrap();
             assert!(read, "plan mode must still read");
             assert!(!wrote, "plan mode must not write");
-            assert!(!dialed, "plan mode must not reach the network");
+            assert!(
+                !wrote_online,
+                "plan mode with network must not write either"
+            );
+            assert!(
+                !dialed,
+                "plan mode bound for approval must not reach the network"
+            );
+            assert!(
+                dialed_online,
+                "plan mode bound for auto reaches the network"
+            );
             assert!(dialed_outside_plan, "the workspace policy allows network");
         }
     }
