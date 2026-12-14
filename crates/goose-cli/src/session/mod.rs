@@ -2937,6 +2937,7 @@ fn prompt_tool_confirmation(request: &ToolConfirmationRequest) -> Result<Permiss
         &request.arguments,
         request.prompt.as_deref(),
     );
+    settle_keys();
     let prompt = if request.prompt.is_some() {
         "Do you allow this tool call?".to_string()
     } else {
@@ -2996,6 +2997,7 @@ fn prompt_sandbox_writes(
         &request.arguments,
         request.prompt.as_deref(),
     );
+    settle_keys();
     let places = writes.join(", ");
     let answer = cliclack::select(format!("Let this command write to {places}?"))
         .item(Some(false), "Yes, this once", "")
@@ -3018,6 +3020,23 @@ fn prompt_sandbox_writes(
         Ok(None) => Ok(Permission::DenyOnce),
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(Permission::Cancel),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// rabies: how long an approval prompt takes no keys after it appears.
+const PROMPT_GUARD: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// rabies: keys typed before an approval prompt could be seen never answer it. Its first
+/// choice is preselected, so a stray Enter would choose it: an Enter typed during the turn
+/// and still queued, or one pressed as the prompt appeared, mid-sentence in the input box.
+/// Both are dropped. Firefox holds the buttons of its install and download dialogs for a
+/// moment for the same reason (`security.dialog_enable_delay`).
+fn settle_keys() {
+    std::thread::sleep(PROMPT_GUARD);
+    #[cfg(unix)]
+    // SAFETY: tcflush on our own stdin only discards input not yet read.
+    unsafe {
+        libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
     }
 }
 
@@ -3081,6 +3100,7 @@ fn prompt_plan_approval(
         .and_then(Value::as_str)
         .unwrap_or_default();
     output::render_plan(plan);
+    settle_keys();
     let mut select = cliclack::select("Carry out this plan?");
     for (mode, label, hint) in plan_choices(return_mode) {
         select = select.item(mode, label, hint);

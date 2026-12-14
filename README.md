@@ -31,7 +31,11 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   it again rather than only answer. Shift+Tab at the prompt
   cycles the modes and `/plan [task]` enters plan mode, both for this session
   only, as in Claude Code. `/mode` also saves the mode for later sessions;
-  `RABIES_MODE=auto` in the environment runs in auto mode whatever is saved. With the
+  `RABIES_MODE=auto` in the environment runs in auto mode whatever is saved. A
+  resumed session (`--resume`, `/resume`, `/fork`) keeps the mode it was in, so a
+  plan in progress stays in plan mode. Approval prompts take no keys for half a
+  second after they appear and drop what was typed before, so an Enter meant for
+  the input box never approves a plan. With the
   Claude Code and Codex providers, plan mode maps to their own plan mode and
   read-only sandbox.
 - **A sandboxed shell (macOS).** Shell commands run under Seatbelt

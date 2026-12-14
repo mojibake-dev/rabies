@@ -843,8 +843,21 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
             process::exit(1);
         });
 
+    // rabies: a resumed session (`--resume`, /resume, /fork) keeps the mode it was in, so
+    // a plan in progress stays in plan mode; only RABIES_MODE in the environment overrides
+    // it. A new session starts in the saved mode. This used to set the saved mode on every
+    // session, which took a resumed session out of plan mode without a plan approved.
+    let saved_mode = config.get_goose_mode().unwrap_or_default();
+    let mode = if session_config.resume && goose::config::env_var("GOOSE_MODE").is_err() {
+        session_manager
+            .get_session(&session_id, false)
+            .await
+            .map_or(saved_mode, |session| session.goose_mode)
+    } else {
+        saved_mode
+    };
     services
-        .update_goose_mode(config.get_goose_mode().unwrap_or_default(), &session_id)
+        .update_goose_mode(mode, &session_id)
         .await
         .unwrap_or_else(|e| {
             output::render_error(&format!("Failed to set session mode: {}", e));
