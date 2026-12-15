@@ -4,17 +4,21 @@
 //!   (see [`crate::checkpoints`]), recorded in the session against that prompt.
 //! - `/rewind` lists them; `/rewind N` puts files and conversation back to before the
 //!   Nth most recent prompt; `/rewind N code` or `/rewind N chat` does one half;
-//!   `/rewind undo` puts the files back as they were before the last rewind.
+//!   `/rewind undo` puts the files back as they were before the last rewind;
+//!   `/rewind N summarize-up-to` summarizes the conversation before that prompt and
+//!   keeps what followed in the context; `/rewind N summarize-from` summarizes it
+//!   from that prompt on and keeps what came before.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use rmcp::model::Role;
 
 use crate::agents::state_machine::{
-    applied, messages_since_kickoff, not_applicable, yielded_with, Command, ConversationEffect,
-    Emitter, GooseEffect, Operation, OperationResult,
+    applied, messages_since_kickoff, not_applicable, yielded_with, Command, CompactionOperation,
+    ConversationEffect, Emitter, GooseEffect, Operation, OperationResult,
 };
 use crate::checkpoints::ShadowRepo;
 use crate::conversation::message::{Message, SystemNotificationType};
@@ -28,6 +32,9 @@ const KEEP: usize = 100;
 pub struct CheckpointOperation {
     store: PathBuf,
     enabled: bool,
+    /// rabies: what summarizes part of the conversation; none where the provider
+    /// manages the context itself.
+    compaction: Option<Arc<CompactionOperation>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -35,11 +42,13 @@ enum Part {
     Both,
     Code,
     Chat,
+    SummarizeUpTo,
+    SummarizeFrom,
 }
 
 impl CheckpointOperation {
     /// Checkpoints live in `store`; `GOOSE_CHECKPOINTS=off` or a missing git turns them off.
-    pub fn new(store: PathBuf) -> Self {
+    pub fn new(store: PathBuf, compaction: Option<Arc<CompactionOperation>>) -> Self {
         let setting = crate::config::Config::global()
             .get_param::<String>("GOOSE_CHECKPOINTS")
             .unwrap_or_default();
@@ -50,6 +59,7 @@ impl CheckpointOperation {
         Self {
             store,
             enabled: !off && which::which("git").is_ok(),
+            compaction,
         }
     }
 
@@ -71,8 +81,11 @@ impl CheckpointOperation {
             None | Some("both" | "all") => Ok(Part::Both),
             Some("code" | "files") => Ok(Part::Code),
             Some("chat" | "conversation") => Ok(Part::Chat),
+            Some("summarize-up-to" | "summarize") => Ok(Part::SummarizeUpTo),
+            Some("summarize-from") => Ok(Part::SummarizeFrom),
             Some(other) => Err(format!(
-                "Unknown part `{other}`: use `code`, `chat`, or nothing for both."
+                "Unknown part `{other}`: use `code`, `chat`, `summarize-up-to`, \
+                 `summarize-from`, or nothing for both."
             )),
         };
 
@@ -96,6 +109,17 @@ impl CheckpointOperation {
                     },
                 },
             },
+            (Some(n), Ok(part @ (Part::SummarizeUpTo | Part::SummarizeFrom))) => {
+                match n.parse::<usize>() {
+                    Ok(n) if n >= 1 && n <= state.entries.len() => {
+                        let index = state.entries.len() - n;
+                        let checkpoint = state.entries[index].clone();
+                        self.summarize(part, &checkpoint, conversation, emit, &mut effects)
+                            .await
+                    }
+                    _ => format!("`{n}` is not a checkpoint number. Run `/rewind` to list them."),
+                }
+            }
             (Some(n), Ok(part)) => match n.parse::<usize>() {
                 Ok(n) if n >= 1 && n <= state.entries.len() => {
                     let index = state.entries.len() - n;
@@ -215,9 +239,79 @@ fn list(state: &CheckpointState) -> String {
     }
     text.push_str(
         "\n\n`/rewind N` restores files and conversation to before prompt N; add `code` or \
-         `chat` for one half.",
+         `chat` for one half, `summarize-up-to` to summarize what came before it and keep \
+         the rest, or `summarize-from` to summarize it and what followed and keep what \
+         came before.",
     );
     text
+}
+
+impl CheckpointOperation {
+    /// rabies: summarize the conversation up to a prompt, keeping what followed in the
+    /// context, or from that prompt on, keeping what came before.
+    async fn summarize(
+        &self,
+        part: Part,
+        checkpoint: &Checkpoint,
+        conversation: &Conversation,
+        emit: &Emitter,
+        effects: &mut Vec<GooseEffect>,
+    ) -> String {
+        let Some(compaction) = &self.compaction else {
+            return "This session's context is managed by its provider, so it cannot be \
+                    summarized here."
+                .to_string();
+        };
+        let messages = conversation.messages();
+        let Some(at) = messages
+            .iter()
+            .position(|message| message.id.as_deref() == Some(checkpoint.message_id.as_str()))
+        else {
+            return "That prompt is no longer in the conversation, so nothing was \
+                    summarized."
+                .to_string();
+        };
+        let up_to = part == Part::SummarizeUpTo;
+        let (start, end) = if up_to { (0, at) } else { (at, messages.len()) };
+        let answered = messages[start..end].iter().any(|message| {
+            message.is_agent_visible()
+                && message.role == Role::Assistant
+                && !message.is_turn_context()
+        });
+        if !answered {
+            return format!(
+                "Nothing to summarize {} that prompt yet.",
+                if up_to { "before" } else { "from" }
+            );
+        }
+        match compaction
+            .summarize_window(messages, start, end, emit)
+            .await
+        {
+            Ok(mut summarized) => {
+                effects.append(&mut summarized);
+                format!(
+                    "The conversation is summarized {}:\n\n> {}\n\nand leaves the \
+                     context; {} as it was.",
+                    if up_to {
+                        "up to before the prompt"
+                    } else {
+                        "from the prompt"
+                    },
+                    checkpoint.prompt,
+                    if up_to {
+                        "what followed it stays"
+                    } else {
+                        "what came before it stays"
+                    }
+                )
+            }
+            Err(failure) => {
+                effects.push(failure);
+                "The conversation was not summarized.".to_string()
+            }
+        }
+    }
 }
 
 fn changes(lines: &[String]) -> String {
@@ -256,7 +350,7 @@ impl Operation<Session, GooseEffect> for CheckpointOperation {
     async fn commands(&self, _session: &Session) -> Result<Vec<Command<'_, Session, GooseEffect>>> {
         Ok(vec![Command::new(
             "rewind",
-            "Restore files and conversation to before an earlier prompt: /rewind [N [code|chat] | undo]",
+            "Restore files and conversation to before an earlier prompt, or summarize part of it: /rewind [N [code|chat|summarize-up-to|summarize-from] | undo]",
             move |call| {
                 Box::pin(self.rewind(call.arguments, call.session, call.conversation, call.emit))
             },
