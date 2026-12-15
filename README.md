@@ -42,7 +42,16 @@ extensions, recipes and the rest. This file covers only what rabies changes.
 - **A sandboxed shell (macOS).** Shell commands run under Seatbelt
   (`sandbox-exec`).
   - Writes are limited to the working directory, the temp directories, tool caches
-    and any paths you add. Dotfiles, keys and launch agents can't be written.
+    and any paths you add. Dotfiles, keys and launch agents can't be written; a
+    session started in your home folder or `/` doesn't make it writable, since that
+    would open all of them.
+  - Files other programs run or obey can't be written anywhere, by name, so renaming
+    a folder above one doesn't help: shell start-up files, `.envrc`, git hooks,
+    `.vscode` and `.idea`, Claude Code's settings, commands, agents, skills and hooks,
+    `.mcp.json`, and rabies's project plugins. `git init` still works: it may make the
+    hooks folder and the samples git never runs. The list follows Anthropic's
+    [sandbox-runtime](https://github.com/anthropics/sandbox-runtime), the sandbox
+    Claude Code runs commands in.
   - A command that needs to write elsewhere, such as `aws sso login` into `~/.aws`,
     asks you, in every mode. The agent names the directory in the shell's `writable`
     after the sandbox refuses the write, and you allow it once, allow it for good
@@ -51,8 +60,11 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     between a command and your keys. Claude Code asks the same way before it runs a
     refused command [outside its
     sandbox](https://code.claude.com/docs/en/sandbox-reference.md), where the whole
-    command leaves the sandbox; here only that directory opens. Plan mode refuses,
-    and a headless run refuses too, since nobody is there to ask.
+    command leaves the sandbox; here only that directory opens. You're asked about
+    where a directory really is: a symlink named `build` that points at `~/.ssh` is
+    asked about as `~/.ssh`, and a relative directory that leads outside the working
+    directory is refused. Plan mode refuses, and a headless run refuses too, since
+    nobody is there to ask.
   - In plan mode there is no writing. The shell reaches the network only when the
     session came from `auto`, where it has the network anyway, so the agent can read
     what a plan rests on (an issue tracker, a results page) with the tools it would
@@ -61,9 +73,13 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - It may write the repository's git metadata, so commits work, but not the files
     git runs code from or follows elsewhere: config, hooks, the `.git` entry and the
     worktree pointers. Changes there never show in `git diff`.
-  - In every mode the shell can neither read nor connect to other agents' sessions
-    or inbox sockets. It also can't reach `authd` (admin password prompts), Launch
-    Services or Apple Events.
+  - In every mode the shell can neither read, write nor connect to other agents'
+    sessions, scratch folders or inbox sockets. It also has no way out of the
+    sandbox, after sandbox-runtime: no `authd` (admin password prompts), no opening
+    apps or documents, Apple Events or launchd jobs, no signalling or debugging
+    processes outside the sandbox, no typing into the terminal (`TIOCSTI`), and no
+    connecting to programs that run what they're sent: tmux (`TMUX` isn't passed on),
+    Docker and its desktop runtimes, and the Emacs, Neovim and kitty servers.
 - **`/goal`.** `/goal <condition>` keeps the agent working across turns. After each
   turn, a separate evaluator judges the condition met, not met or impossible. The
   evaluator is a model call with no tools that sees only the transcript.

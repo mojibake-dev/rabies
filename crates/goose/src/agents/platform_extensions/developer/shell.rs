@@ -344,14 +344,28 @@ impl ShellTool {
             );
         }
 
-        // What the user allowed this command to write besides (see `sandbox`).
+        // What the user allowed this command to write besides (see `sandbox`). A relative
+        // one only where it resolves inside the working directory: the user was asked
+        // about it as written, so a symlink may not take it elsewhere.
         let also_writable: Vec<std::path::PathBuf> = params
             .writable
             .iter()
             .map(|path| sandbox::expand(path))
-            .map(|path| match working_dir {
-                Some(dir) if path.is_relative() => dir.join(path),
-                _ => path,
+            .filter_map(|path| match working_dir {
+                Some(dir) if path.is_relative() => {
+                    let joined = dir.join(&path);
+                    let inside = match (joined.canonicalize(), dir.canonicalize()) {
+                        (Ok(resolved), Ok(dir)) => resolved.starts_with(dir),
+                        // Not made yet: its folder is checked when it is.
+                        (Err(_), Ok(dir)) => joined
+                            .parent()
+                            .and_then(|parent| parent.canonicalize().ok())
+                            .is_some_and(|parent| parent.starts_with(dir)),
+                        _ => false,
+                    };
+                    inside.then_some(joined)
+                }
+                _ => Some(path),
             })
             .collect();
         let execution = match run_command(

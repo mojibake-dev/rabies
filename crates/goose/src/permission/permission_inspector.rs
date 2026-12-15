@@ -515,11 +515,15 @@ mod tests {
             }
         };
         let outside = serde_json::json!(["~/.aws"]);
+        // Asked about where it really is.
+        let home = dirs::home_dir().unwrap();
+        let aws = home.canonicalize().unwrap_or(home).join(".aws");
         assert_eq!(
             action(shell(outside.clone()), GooseMode::Auto).await,
-            InspectionAction::RequireApproval(Some(
-                "This command asks to write outside the sandbox, to ~/.aws".to_string()
-            ))
+            InspectionAction::RequireApproval(Some(format!(
+                "This command asks to write outside the sandbox, to {}",
+                aws.display()
+            )))
         );
         assert_eq!(
             action(shell(outside), GooseMode::Plan).await,
