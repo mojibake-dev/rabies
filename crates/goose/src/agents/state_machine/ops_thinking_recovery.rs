@@ -53,15 +53,30 @@ fn is_thinking_only_turn(messages: &[Message]) -> bool {
     produced_thinking
 }
 
-/// Asking the model to continue cannot help once the provider says the output
-/// budget ran out; clients warn instead and leave resending or compacting to
-/// the user.
+/// Whether the reply that ended the turn stopped at the output limit.
 fn reached_output_token_limit(messages: &[Message]) -> bool {
     messages
         .iter()
         .rev()
         .take_while(|message| message.role == Role::Assistant)
         .any(|message| message.metadata.output_token_limit_reached)
+}
+
+/// Whether that reply produced anything to pick up from: text, tool calls or
+/// thinking. One with nothing at all cannot be resumed, so the turn ends with
+/// the client's warning instead.
+fn produced_something(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .rev()
+        .take_while(|message| message.role == Role::Assistant)
+        .any(|message| {
+            message.content.iter().any(|content| match content {
+                MessageContent::Text(text) => !text.text.trim().is_empty(),
+                MessageContent::ToolRequest(_) => true,
+                _ => is_thinking_content(content),
+            })
+        })
 }
 
 /// The output-limit continuations already made in this turn.
@@ -98,7 +113,7 @@ impl Operation<Session, GooseEffect> for ThinkingRecoveryOperation {
 
         let recoveries = output_limit_recoveries(messages);
         if reached_output_token_limit(messages) {
-            if recoveries >= MAX_OUTPUT_LIMIT_RECOVERIES {
+            if recoveries >= MAX_OUTPUT_LIMIT_RECOVERIES || !produced_something(messages) {
                 return not_applicable();
             }
             warn!(

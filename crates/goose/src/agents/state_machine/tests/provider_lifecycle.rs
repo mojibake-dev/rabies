@@ -322,10 +322,34 @@ async fn provider_lifecycle() -> Result<()> {
     let result = pipeline.run(["after empty reply"]).await?;
     result.assert_message(-1, Agent, "recovered from empty reply");
 
+    // A reply with nothing at all cannot be resumed, so the turn ends at the limit.
+    api.on("stopped with nothing").output_limit();
+    let calls_before = api.call_count();
+    let result = pipeline.run(["stopped with nothing"]).await?;
+    assert_eq!(
+        api.call_count() - calls_before,
+        1,
+        "a reply that produced nothing is not resumed"
+    );
+    let marker = result
+        .conversation()
+        .messages()
+        .iter()
+        .rev()
+        .find(|message| message.metadata.output_token_limit_reached)
+        .expect("output-limit marker");
+    assert!(marker.metadata.output_token_limit_reached);
+    assert!(marker.content.is_empty());
+    assert!(result.events.iter().any(|event| {
+        matches!(event, AgentEvent::Message(message) if message.metadata.output_token_limit_reached)
+    }));
+
     // The limit answers the first call only; the resume that follows gets the reply.
     api.on("hit the output limit")
         .reply("resumed after the cut");
-    api.on("hit the output limit").output_limit().times(1);
+    api.on("hit the output limit")
+        .cut_reply("The first part of an answer")
+        .times(1);
     let calls_before = api.call_count();
     let result = pipeline.run(["hit the output limit"]).await?;
     assert_eq!(
@@ -346,11 +370,7 @@ async fn provider_lifecycle() -> Result<()> {
         .rev()
         .find(|message| message.metadata.output_token_limit_reached)
         .expect("output-limit marker");
-    assert!(marker.metadata.output_token_limit_reached);
-    assert!(marker.content.is_empty());
-    assert!(result.events.iter().any(|event| {
-        matches!(event, AgentEvent::Message(message) if message.metadata.output_token_limit_reached)
-    }));
+    assert_eq!(marker.as_concat_text(), "The first part of an answer");
 
     api.on("hit the reasoning output limit")
         .reply("answered after the reasoning limit");
