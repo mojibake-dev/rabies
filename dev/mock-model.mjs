@@ -58,12 +58,18 @@ function decide(body) {
   if (system.includes('An llm context limit was reached') || last.includes('being compacted to free up context')) {
     const asked = system + ' ' + msgs.map((m) => flat(m.content)).join(' ');
     const held = [...new Set(asked.match(/run \w+(?: \w+)?/g) || [])];
-    log(`SUMMARIZE system=${system.includes('An llm context limit') ? 'standalone' : 'in-band'} holds=${JSON.stringify(held)}`);
+    const focus = (asked.match(/focus this way:[^\n]{0,60}/i) || asked.match(/focus on the tables/) || [''])[0];
+    log(`SUMMARIZE system=${system.includes('An llm context limit') ? 'standalone' : 'in-band'} holds=${JSON.stringify(held)} focus=${JSON.stringify(focus)}`);
     return say(`SUMMARY of a stretch that held ${held.join(', ') || 'no scenario'}`);
+  }
+  // `/btw`: a side question, answered without tools.
+  if (system.includes('side question')) {
+    log(`BTW asked=${JSON.stringify(last.slice(-80))} tools=${tools.length}`);
+    return say('BTW: you ran the table and cut scenarios.');
   }
   // `show context`: each message the model sees, role and opening words.
   if (flat(msgs.at(-1).content).includes('show context') && !system.includes('title')) {
-    log(`CONTEXT\n${msgs.map((m) => `  ${m.role}: ${JSON.stringify(flat(m.content).slice(0, 70))}`).join('\n')}`);
+    log(`CONTEXT\n${msgs.map((m) => { const t = flat(m.content); const named = [...new Set(t.match(/\b(run \w+(?: once)?|SUMMARY|Files you read)/g) || [])]; return `  ${m.role}: ${JSON.stringify(t.slice(0, 70))}${named.length ? ' holds ' + named.join(' + ') : ''}`; }).join('\n')}`);
     return say('context shown');
   }
   if (system.includes('specialized subagent')) {
