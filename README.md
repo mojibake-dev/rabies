@@ -206,6 +206,12 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     interactive session in a pseudo-terminal it hosts, as script(1) and tmux do, and
     tracks the screen itself. `RABIES_HOST=off` runs a session unhosted, with a still
     bat;
+  - no flicker from the status line and the box under it: each redraw, and each
+    lift-print-redraw around output, is one [synchronized
+    update](https://gist.github.com/christianparpart/d8a62cc1ab659194337d73e399004036)
+    (mode 2026), which a terminal that supports it shows at once. The host holds
+    output while an update is open, up to 50 ms, and writes it whole, so a terminal
+    that ignores the mode gets whole redraws too;
   - the screen drawn again when the terminal's width changes, as Claude Code draws
     it: a terminal rewraps its lines, which breaks the rules and the input box. Once
     the width holds, the host has the session clear the screen and draw the session
