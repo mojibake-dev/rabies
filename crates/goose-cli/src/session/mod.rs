@@ -2261,7 +2261,7 @@ impl CliSession {
                                         .unwrap_or_else(|| message.as_concat_text());
                                     status::print(|| rabies_ui::print_steered(&text));
                                     show_draft(&draft, &footer);
-                                } else if !is_json_mode {
+                                } else if !is_json_mode && !answers_cleared_plan(&ending_plan, &message) {
                                     let debug = self.debug;
                                     status::print(|| {
                                         if message.is_user_visible() && message.id != streamed.0 {
@@ -3048,6 +3048,18 @@ async fn drain_stopped_run(
     }
 }
 
+/// rabies: the declined answer that stops a turn whose plan goes on from a clear context.
+/// It isn't shown: the user approved the plan, and the conversation is cleared next, so
+/// "the user did not approve this plan" would be wrong on screen and unread by the model.
+fn answers_cleared_plan(exit: &Option<PlanExit>, message: &Message) -> bool {
+    let Some(PlanExit::Clear { id, .. }) = exit else {
+        return false;
+    };
+    message.content.iter().any(
+        |content| matches!(content, MessageContent::ToolResponse(response) if &response.id == id),
+    )
+}
+
 fn has_tool_response(messages: &Conversation, request_id: &str) -> bool {
     messages.iter().any(|message| {
         message.content.iter().any(
@@ -3455,18 +3467,13 @@ fn prompt_plan_approval(
 fn prompt_plan_entry(request: &ToolConfirmationRequest) -> Result<Permission> {
     output::hide_thinking();
     output::emit_attention_bell();
-    output::render_tool_confirmation(
-        &request.tool_name,
-        &request.arguments,
-        request.prompt.as_deref(),
-    );
+    // The call has no arguments to show; what it means is the sentence above the question.
+    if let Some(prompt) = request.prompt.as_deref() {
+        println!("  {}", console::style(prompt).dim());
+    }
     settle_keys();
     let answer = cliclack::select("Enter plan mode?")
-        .item(
-            Permission::AllowOnce,
-            "Yes",
-            "only reading is allowed until you approve a plan",
-        )
+        .item(Permission::AllowOnce, "Yes", "plan first")
         .item(Permission::DenyOnce, "No", "carry on without a plan")
         .interact();
     match answer {
@@ -4170,6 +4177,30 @@ mod tests {
         let answered = Conversation::new_unvalidated(answered);
         assert!(revise.answered_in(&answered));
         assert!(clear.answered_in(&answered));
+    }
+
+    #[test]
+    fn the_declined_answer_of_a_cleared_plan_is_not_shown() {
+        let answer = Message::user().with_tool_response(
+            "p",
+            Ok(rmcp::model::CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text("declined"),
+            ])),
+        );
+        let clear = Some(PlanExit::Clear {
+            id: "p".to_string(),
+            mode: GooseMode::Auto,
+            plan: "1. change x".to_string(),
+        });
+        assert!(answers_cleared_plan(&clear, &answer));
+        let revise = Some(PlanExit::Revise {
+            id: "p".to_string(),
+        });
+        assert!(
+            !answers_cleared_plan(&revise, &answer),
+            "a decline is shown"
+        );
+        assert!(!answers_cleared_plan(&None, &answer));
     }
 
     #[test]

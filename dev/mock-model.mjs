@@ -241,6 +241,18 @@ function decide(body) {
     if (done < steps.length) return steps[done]();
     return say(`${name} scenario finished`);
   };
+  // `run plan entry`: the model asks to plan, then presents a plan; after "Yes, with a
+  // clear context" the next request starts from the plan alone.
+  if (first.includes('cleared the context')) {
+    log(`CLEARED messages=${msgs.filter((m) => m.role !== 'system').length} present_plan_offered=${!!tool('present_plan')} first=${JSON.stringify(first.slice(0, 100))}`);
+    return say('carrying out the plan from a clear context');
+  }
+  if (first.includes('run plan entry')) {
+    return script('ENTRY', [
+      () => call(tool('enter_plan_mode'), {}),
+      () => call(tool('present_plan'), { plan: '1. Add a line to NOTES.md.\n2. Say it is done.' }),
+    ]);
+  }
   if (first.includes('run web')) {
     return script('WEB', [
       () => call(tool('web_search'), { query: 'tokio select cancellation safety', limit: 6 }),

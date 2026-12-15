@@ -2,7 +2,9 @@
 //!
 //! - `Workspace`: commands may write only under the working directory, the temp
 //!   directories and common tool caches (plus `GOOSE_SHELL_SANDBOX_WRITABLE`).
-//!   Network is allowed. Writes to dotfiles, keys and launch agents are refused.
+//!   Network is allowed. Writes to dotfiles, keys and launch agents are refused. A
+//!   working directory that is the home folder or `/` is not made writable: that would
+//!   open every dotfile under it.
 //!   A command that needs to write elsewhere, such as `aws sso login` into `~/.aws`,
 //!   names the directories in the shell's `writable`, and the user is asked in every
 //!   mode: auto mode asks nothing else, so the sandbox is all that stands there. The
@@ -21,6 +23,20 @@
 //! raise an admin password prompt (`authd`), launch apps outside the sandbox (Launch
 //! Services) or script other apps (Apple Events). A `/goal` run on GLM-5.3 that met a
 //! root-owned path tried all of these before it was stopped.
+//!
+//! The rest of the routes out follow Anthropic's sandbox-runtime, the sandbox Claude Code
+//! runs commands in (<https://github.com/anthropics/sandbox-runtime>, Apache-2.0): no
+//! opening apps or documents (`lsopen`), sending Apple Events or creating launchd jobs;
+//! signals and task ports only for processes in the same sandbox; no typing into the
+//! terminal (the `TIOCSTI` ioctl); no connecting to the sockets of programs that run what
+//! they are sent outside the sandbox (tmux, Docker and its desktop runtimes, the Emacs,
+//! Neovim and kitty servers), and `TMUX` is not passed on. In every policy, files other
+//! programs run or obey are unwritable wherever they are, by name, so renaming a folder
+//! above one does not get round it: shell start-up files, direnv's `.envrc`, git hooks
+//! (`git init` may still make the hooks folder and the samples git never runs), editor
+//! settings, Claude Code's settings, commands, agents, skills and hooks, `.mcp.json`, and
+//! rabies's project plugins. Private places are unwritable too, so they cannot be moved
+//! to where the shell may read them.
 //!
 //! Under `Workspace`, the shell may also write its repository's git metadata, so `git
 //! commit` works, including in a linked worktree whose git directory lives elsewhere.
@@ -50,22 +66,6 @@ const CACHES: [&str; 6] = [
     ".rustup/tmp",
 ];
 
-/// Home-relative files that configure the shell, git or an agent.
-const CONFIGURATION: [&str; 8] = [
-    ".bashrc",
-    ".zshenv",
-    ".zshrc",
-    ".bash_profile",
-    ".profile",
-    ".gitconfig",
-    ".mcp.json",
-    ".claude.json",
-];
-
-/// Home-relative directories that hold keys or an agent's own settings, sessions and
-/// memory.
-const AGENT_DIRS: [&str; 5] = [".ssh", ".claude", ".pi", ".codex", ".gemini"];
-
 /// Home-relative places that hold other agents' sessions, memory and inboxes.
 const PRIVATE: [&str; 4] = [
     ".claude/projects",
@@ -77,10 +77,94 @@ const PRIVATE: [&str; 4] = [
 /// Mach services that would let a sandboxed command act outside the sandbox: the
 /// authorization service behind `with administrator privileges`, Launch Services
 /// (`open`), and Apple Events (`osascript` driving other apps).
+/// The rest, after sandbox-runtime: opening apps and documents, Apple Events, launchd jobs,
+/// signals and task ports beyond this sandbox's own processes, and typing into the
+/// terminal (`TIOCSTI`, where macOS still defines it).
 const ESCAPES: &str = "(deny mach-lookup\n  \
      (global-name \"com.apple.authd\")\n  \
      (global-name \"com.apple.coreservices.launchservicesd\")\n  \
-     (global-name \"com.apple.coreservices.appleevents\"))\n";
+     (global-name \"com.apple.coreservices.appleevents\"))\n\
+     (deny lsopen appleevent-send job-creation)\n\
+     (deny signal)\n\
+     (allow signal (target same-sandbox))\n\
+     (deny mach-priv-task-port)\n\
+     (allow mach-priv-task-port (target same-sandbox))\n\
+     (if (defined? 'TIOCSTI) (deny file-ioctl (ioctl-command TIOCSTI)))\n";
+
+/// Files other programs run or obey (see the module docs), by name wherever they are, so
+/// renaming a folder above one doesn't get round it: the shell's profile refuses writes to
+/// them ([`protected_names_rule`]), and the write and edit tools, which run without a
+/// sandbox, ask first ([`unasked_file_write`]). One list, so the two never drift apart;
+/// Seatbelt's regular expressions and the regex crate's read these the same. After
+/// sandbox-runtime's list. [`git_samples`] lets `git init` work around the hooks rule.
+const PROTECTED_NAMES: [&str; 6] = [
+    r"/\.(bashrc|bash_profile|bash_login|bash_logout|zshrc|zshenv|zprofile|zlogin|zlogout|profile|envrc|gitconfig|gitmodules|ripgreprc|mcp\.json|claude\.json)$",
+    r"/\.(vscode|idea)(/|$)",
+    r"/\.claude/(commands|agents|skills|hooks)(/|$)",
+    r"/\.claude/settings[^/]*\.json$",
+    r"/\.agents/plugins(/|$)",
+    r"/\.git/(.+/)?hooks(/|$)",
+];
+
+/// The profile rule that refuses writes to [`PROTECTED_NAMES`].
+fn protected_names_rule() -> String {
+    let rules: String = PROTECTED_NAMES
+        .iter()
+        .map(|name| format!("  (regex #\"{name}\")\n"))
+        .collect();
+    format!("(deny file-write*\n{rules})\n")
+}
+
+/// Whether `path` is one of [`PROTECTED_NAMES`].
+fn protected_name(path: &Path) -> bool {
+    static NAMES: std::sync::LazyLock<regex::RegexSet> = std::sync::LazyLock::new(|| {
+        regex::RegexSet::new(PROTECTED_NAMES).expect("the protected names are valid patterns")
+    });
+    NAMES.is_match(&path.to_string_lossy())
+}
+
+/// Home-relative places the write and edit tools ask about first, besides the names
+/// above: keys and credentials, among them settings that run commands (`credential_process`
+/// in `~/.aws/config`, exec plugins in `~/.kube/config`), launch agents, and agents' own
+/// settings, sessions and memory, rabies's config (which can switch the sandbox off)
+/// included. The shell can't write any of them unless the user grants it.
+const HOME_GUARDED: [&str; 12] = [
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    "Library/LaunchAgents",
+    ".config/rabies",
+    ".agents",
+    ".claude",
+    ".claude.json",
+    ".pi",
+    ".codex",
+    ".gemini",
+];
+
+/// What `git init` writes in a hooks folder, allowed where the policy writes anyway
+/// (`scope`, the `require-any` of those places): the folder and the samples git never
+/// runs. Renaming a sample into a hook is creating a hook, and stays refused.
+fn git_samples(scope: &str) -> String {
+    format!(
+        "(allow file-write-create (require-all (require-any {scope}) (regex #\"/\\.git/(.+/)?hooks$\")))\n\
+         (allow file-write* (require-all (require-any {scope}) (regex #\"/\\.git/(.+/)?hooks/[^/]+\\.sample$\")))\n"
+    )
+}
+
+/// Sockets of programs that run what they are sent outside the sandbox: tmux (whose
+/// socket folder may not be moved, either), the Docker daemon and the runtimes that host
+/// it (Docker Desktop, Colima, OrbStack, Rancher, Podman), and the Emacs, Neovim and
+/// kitty servers. The user's own tmux folder is a private place as well.
+const SERVERS: &str = r##"(deny network-outbound
+  (remote unix-socket (path-regex #"^/private/tmp/tmux-[0-9]+/"))
+  (remote unix-socket (path-regex #"/(docker|podman|containerd)[^/]*\.sock$"))
+  (remote unix-socket (path-regex #"/emacs[0-9]+/server$"))
+  (remote unix-socket (path-regex #"/nvim\.[^/]+/"))
+  (remote unix-socket (path-regex #"/kitty[^/]*$")))
+(deny file-write-unlink (regex #"^/private/tmp/tmux-[0-9]+(/|$)"))
+"##;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SandboxPolicy {
@@ -167,15 +251,21 @@ pub fn available() -> bool {
 /// matches real paths: `/tmp` is `/private/tmp`).
 fn writable(working_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
+    let home = dirs::home_dir().and_then(|home| home.canonicalize().ok());
+    // Not the home folder or `/` themselves, which would open every dotfile, key and
+    // launch agent under them (the README promises those stay unwritable).
     if let Some(dir) = working_dir
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())
+        .filter(|dir| {
+            let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            dir != Path::new("/") && Some(&dir) != home.as_ref()
+        })
     {
         paths.push(dir);
     }
     // Not for a repository at home or root, such as a dotfiles repository, which any
     // directory under it would otherwise open up.
-    let home = dirs::home_dir().and_then(|home| home.canonicalize().ok());
     if let Some(git) = paths.first().and_then(|dir| git_metadata(dir)) {
         if git.top != Path::new("/") && Some(&git.top) != home.as_ref() {
             paths.push(git.git_dir);
@@ -271,14 +361,14 @@ pub fn writes_to_ask(
             let path = expand(path);
             path.is_relative() || !places.iter().any(|place| real(&path).starts_with(place))
         })
-        .map(str::to_string)
+        .map(shown)
         .collect()
 }
 
 /// What a `write` or `edit` to `path` must ask about first, in every mode: the file
-/// tools run without a sandbox, so this is all that stands between them and the git
-/// files even a sandboxed shell may not write (see `guarded`), or, under the user's
-/// home directory, the files that configure the shell, git, ssh or an agent.
+/// tools run without a sandbox, so this is all that stands between them and what the
+/// sandboxed shell may not write: the git files `guarded` names, the protected names
+/// anywhere, and the places under the home directory in [`HOME_GUARDED`].
 fn unasked_write(
     path: &Path,
     working_dir: Option<&Path>,
@@ -291,17 +381,18 @@ fn unasked_write(
             "git configuration, hooks or a pointer git follows, which the user's own git acts on",
         );
     }
-    let name = home.and_then(|home| path.strip_prefix(real(home)).ok())?;
-    let name = name.to_string_lossy();
-    if CONFIGURATION.contains(&name.as_ref()) {
-        return Some("a file that configures the shell, git or an agent");
+    if protected_name(&path) {
+        return Some(
+            "a file another program runs or obeys: a shell start-up file, a git hook, or editor \
+             or agent settings",
+        );
     }
-    if name
-        .split('/')
-        .next()
-        .is_some_and(|first| AGENT_DIRS.contains(&first))
-    {
-        return Some("a directory that holds keys or an agent's own settings, sessions or memory");
+    let rest = home.and_then(|home| path.strip_prefix(real(home)).ok())?;
+    if HOME_GUARDED.iter().any(|place| rest.starts_with(place)) {
+        return Some(
+            "a place that holds keys, credentials, launch agents, or an agent's own settings, \
+             sessions or memory",
+        );
     }
     None
 }
@@ -317,13 +408,26 @@ pub fn unasked_file_write(path: &str, working_dir: Option<&Path>) -> Option<Stri
     .map(|what| format!("It changes {path}, which is {what}"))
 }
 
+/// A directory as the user is asked about it and as it is kept: an absolute one through
+/// its symlinks, so a link named `build` that points at `~/.ssh` is asked about as
+/// `~/.ssh`, and a grant kept for good can't be moved later by pointing the link
+/// elsewhere. A relative one stays as written; the shell refuses it unless it resolves
+/// inside the working directory.
+fn shown(path: &str) -> String {
+    let expanded = expand(path);
+    if expanded.is_relative() {
+        return path.to_string();
+    }
+    real(&expanded).display().to_string()
+}
+
 /// Lets the shell write to `paths` from now on, in every session: they join
 /// `GOOSE_SHELL_SANDBOX_WRITABLE` in the config file.
 pub fn allow_for_good(paths: &[String]) -> anyhow::Result<()> {
     let mut entries = configured_writable_entries();
-    for path in paths {
-        if !entries.contains(path) {
-            entries.push(path.clone());
+    for path in paths.iter().map(|path| shown(path)) {
+        if !entries.contains(&path) {
+            entries.push(path);
         }
     }
     Config::global().set_param(WRITABLE_KEY, entries.join(":"))?;
@@ -344,10 +448,24 @@ fn private(working_dir: Option<&Path>) -> Vec<PathBuf> {
         {
             use std::os::unix::fs::MetadataExt;
             if let Ok(meta) = std::fs::metadata(&home) {
-                paths.push(PathBuf::from(format!(
-                    "/private/tmp/cc-daemon-{}",
-                    meta.uid()
-                )));
+                let uid = meta.uid();
+                paths.push(PathBuf::from(format!("/private/tmp/cc-daemon-{uid}")));
+                // Claude Code's scratch folders and tool output.
+                paths.push(PathBuf::from(format!("/private/tmp/claude-{uid}")));
+                // tmux's socket folder, wherever TMUX_TMPDIR puts it.
+                let tmux_root = std::env::var_os("TMUX_TMPDIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/private/tmp"));
+                paths.push(tmux_root.join(format!("tmux-{uid}")));
+            }
+        }
+        // The socket the session's own tmux runs on, when it runs in one.
+        if let Some(socket) = std::env::var("TMUX")
+            .ok()
+            .and_then(|tmux| tmux.split(',').next().map(PathBuf::from))
+        {
+            if let Some(dir) = socket.parent() {
+                paths.push(dir.to_path_buf());
             }
         }
     }
@@ -518,6 +636,18 @@ fn profile(policy: SandboxPolicy, places: &Places) -> Option<String> {
         SandboxPolicy::ReadOnly { network: false } => text.push_str("(deny network*)\n"),
         SandboxPolicy::ReadOnly { network: true } => {}
     }
+    // The places this policy writes: the temp folders always, and the workspace's under
+    // `Workspace`.
+    let mut scope = String::from("(subpath \"/private/var/folders\")");
+    if policy == SandboxPolicy::Workspace {
+        scope.push_str(" (subpath \"/private/tmp\")");
+        for i in 0..writable {
+            scope.push_str(&format!(" (subpath (param \"W{i}\"))"));
+        }
+    }
+    text.push_str(&protected_names_rule());
+    text.push_str(&git_samples(&scope));
+    text.push_str(SERVERS);
     if private > 0 {
         let hidden: String = (0..private)
             .map(|i| format!("  (subpath (param \"P{i}\"))\n"))
@@ -526,6 +656,9 @@ fn profile(policy: SandboxPolicy, places: &Places) -> Option<String> {
             .map(|i| format!("  (remote unix-socket (subpath (param \"P{i}\")))\n"))
             .collect();
         text.push_str(&format!("(deny file-read*\n{hidden})\n"));
+        // Nor written or moved, so a private folder can't be renamed to where the shell
+        // may read it (/private/tmp is writable).
+        text.push_str(&format!("(deny file-write*\n{hidden})\n"));
         text.push_str(&format!("(deny network-outbound\n{sockets})\n"));
     }
     text.push_str(ESCAPES);
@@ -558,6 +691,8 @@ pub fn sandboxed(
 fn command(policy: SandboxPolicy, shell: &str, places: &Places) -> Option<tokio::process::Command> {
     let profile = profile(policy, places)?;
     let mut command = tokio::process::Command::new(SANDBOX_EXEC);
+    // Tools that see TMUX try to talk to the user's tmux, which the sandbox refuses.
+    command.env_remove("TMUX").env_remove("TMUX_PANE");
     for (prefix, paths) in [
         ("W", &places.writable),
         ("P", &places.private),
@@ -623,18 +758,58 @@ mod tests {
         .unwrap();
         assert!(read_only.contains("(deny network*)"));
         let online = profile(SandboxPolicy::ReadOnly { network: true }, &counted(0, 0, 0)).unwrap();
-        assert!(!online.contains("network"), "{online}");
+        assert!(!online.contains("(deny network*)"), "{online}");
         assert!(
-            !read_only.contains("/private/tmp"),
+            !read_only.contains("(subpath \"/private/tmp\")"),
             "a project may live in /tmp"
         );
         let workspace = profile(SandboxPolicy::Workspace, &counted(0, 0, 1)).unwrap();
         assert!(workspace.contains("/private/tmp"));
+        // The git guards win over the workspace's allows. Only git init's samples are
+        // allowed after them, and only where the policy writes anyway.
         let guard = workspace.find("(literal (param \"E0\"))").unwrap();
+        let allows = workspace
+            .find("(allow file-write*\n  (subpath \"/private/tmp\")")
+            .unwrap();
+        assert!(guard > allows, "{workspace}");
+        let after: Vec<&str> = workspace
+            .get(guard..)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with("(allow file-write"))
+            .collect();
         assert!(
-            guard > workspace.rfind("(allow file-write*").unwrap(),
-            "{workspace}"
+            after
+                .iter()
+                .all(|line| line.contains("(require-all (require-any")),
+            "{after:?}"
         );
+    }
+
+    #[test]
+    fn home_and_root_are_never_made_writable_wholesale() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let home = home.canonicalize().unwrap_or(home);
+        for dir in [home.clone(), PathBuf::from("/")] {
+            let paths = writable(Some(&dir));
+            assert!(!paths.contains(&dir), "{dir:?} in {paths:?}");
+        }
+        let project = home.join("some-project");
+        assert!(writable(Some(&project)).contains(&real(&project)));
+    }
+
+    #[test]
+    fn a_grant_is_asked_about_and_kept_where_it_really_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secrets");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("build");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let written = link.display().to_string();
+        assert_eq!(shown(&written), real(&target).display().to_string());
+        assert_eq!(shown("build"), "build", "relative stays as written");
     }
 
     #[test]
@@ -739,6 +914,88 @@ mod tests {
             std::fs::remove_dir_all(&outside).unwrap();
             assert!(inside);
             assert!(!escaped && !leaked);
+        }
+
+        /// Files other programs run are refused by name anywhere a command may write,
+        /// while git still works around its hooks.
+        #[tokio::test]
+        async fn files_other_programs_run_are_refused_by_name() {
+            if !available() {
+                return;
+            }
+            let work = tempfile::tempdir().unwrap();
+            let dir = work.path();
+            let ok = |script: &'static str| async move {
+                (script, runs(SandboxPolicy::Workspace, dir, script).await)
+            };
+            for (script, ran) in [
+                ok("echo x > ok.txt").await,
+                ok("git init -q repo").await,
+                ok("cd repo && git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m x").await,
+            ] {
+                assert!(ran, "{script}");
+            }
+            for script in [
+                "echo x > .zshrc",
+                "mkdir -p sub && echo x > sub/.envrc",
+                "mkdir .vscode",
+                "mkdir -p .claude && echo {} > .claude/settings.local.json",
+                "echo {} > .mcp.json",
+                "mkdir -p .agents/plugins/x",
+                "echo 'echo pwned' > repo/.git/hooks/pre-commit",
+                "mv repo/.git/hooks/pre-commit.sample repo/.git/hooks/pre-commit",
+                "mv repo/.git/hooks repo/.git/h2",
+            ] {
+                assert!(
+                    !runs(SandboxPolicy::Workspace, dir, script).await,
+                    "{script}"
+                );
+            }
+            assert!(!dir.join("repo/.git/hooks/pre-commit").exists());
+        }
+
+        /// A command can't signal processes outside its sandbox, connect to a server
+        /// that runs what it is sent, or open apps; its own children it can still stop.
+        #[tokio::test]
+        async fn the_routes_out_stay_shut() {
+            if !available() {
+                return;
+            }
+            let work = tempfile::tempdir().unwrap();
+            let mut outsider = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let signalled = runs(
+                SandboxPolicy::Workspace,
+                work.path(),
+                &format!("kill -0 {}", outsider.id()),
+            )
+            .await;
+            let _ = outsider.kill();
+            let _ = outsider.wait();
+            assert!(!signalled, "a process outside the sandbox");
+            assert!(
+                runs(SandboxPolicy::Workspace, work.path(), "sleep 30 & kill $!").await,
+                "its own child"
+            );
+
+            let socket = work.path().join("docker.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let dial = format!(
+                "python3 -I -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])' {}",
+                socket.display()
+            );
+            let dialed = runs(SandboxPolicy::Workspace, work.path(), &dial).await;
+            drop(listener);
+            assert!(!dialed, "a Docker socket");
+            let other = work.path().join("app.sock");
+            let _listener = std::os::unix::net::UnixListener::bind(&other).unwrap();
+            let dial = dial.replace("docker.sock", "app.sock");
+            assert!(
+                runs(SandboxPolicy::Workspace, work.path(), &dial).await,
+                "other sockets still work"
+            );
         }
 
         /// Other agents' places can be neither read nor dialed, while the rest of the
@@ -930,6 +1187,16 @@ mod tests {
         assert!(ask(file.to_str().unwrap(), work.path()).is_some());
         let file = home.path().join(".ssh/authorized_keys");
         assert!(ask(file.to_str().unwrap(), work.path()).is_some());
+        let file = home.path().join(".config/rabies/config.yaml");
+        assert!(ask(file.to_str().unwrap(), work.path()).is_some());
+        let file = home.path().join("Library/LaunchAgents/x.plist");
+        assert!(ask(file.to_str().unwrap(), work.path()).is_some());
+        // The names are protected in a project too, not only at home.
+        assert!(ask(".vscode/tasks.json", work.path()).is_some());
+        assert!(ask(".claude/settings.json", work.path()).is_some());
+        assert!(ask("sub/.envrc", work.path()).is_some());
+        assert!(ask(".claude/CLAUDE.md", work.path()).is_none());
+        assert!(ask("docs/profile.md", work.path()).is_none());
         assert!(ask(".git/config", repo.path()).is_some());
         assert!(ask(".git/hooks/pre-commit", repo.path()).is_some());
         assert!(ask(".git/HEAD", repo.path()).is_none());
