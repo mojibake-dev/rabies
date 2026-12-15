@@ -1372,88 +1372,170 @@ fn extract_markdown_table(content: &str) -> Option<(String, Vec<&str>, &str)> {
     Some((before, table, after))
 }
 
+/// rabies: a markdown table, read as GitHub reads one (escaped pipes, alignment and the
+/// inline markdown in its cells, by pulldown-cmark) and drawn with box-drawing borders no
+/// wider than the terminal. comfy-table wraps the cells to fit, so a row wider than the
+/// window keeps its columns instead of being folded by the terminal.
 fn print_table(table_lines: &[&str], theme: Theme) {
-    use comfy_table::{presets, Cell, CellAlignment, ContentArrangement, Table};
+    let source = table_lines.join("\n");
+    // One column short of the edge, as the input box, so no terminal wraps a full row.
+    let width = usize::from(Term::stdout().size().1).saturating_sub(1);
+    match render_table(&source, width, env_no_color()) {
+        Some(table) => println!("{table}"),
+        None => print_markdown_raw(&source, theme),
+    }
+}
 
+/// The markdown table `source` drawn no wider than `width`, its cells' bold, italics,
+/// strikethrough and code styled when `colored` and each link followed by its address;
+/// `None` when `source` holds no table. A rule parts the rows only when a cell wraps.
+fn render_table(source: &str, width: usize, colored: bool) -> Option<String> {
+    use comfy_table::{presets, Cell, ContentArrangement, Table};
+
+    let (alignments, rows) = table_cells(source, colored)?;
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let natural: usize = (0..columns)
+        .map(|column| {
+            rows.iter()
+                .filter_map(|row| row.get(column))
+                .flat_map(|cell| cell.lines())
+                .map(measure_text_width)
+                .max()
+                .unwrap_or(0)
+        })
+        .sum();
+    // Each column adds a space either side and a border, and the table one more border.
+    let fits = natural + 3 * columns < width;
     let mut table = Table::new();
-    table.set_content_arrangement(ContentArrangement::Dynamic);
+    table
+        .load_style(
+            if fits {
+                presets::UTF8_FULL_CONDENSED
+            } else {
+                presets::UTF8_FULL
+            }
+            .with_rounded_corners(),
+        )
+        .set_content_arrangement(ContentArrangement::Dynamic)
+        .set_width(u16::try_from(width).unwrap_or(u16::MAX));
+    let mut rows = rows.into_iter().map(|row| {
+        row.into_iter()
+            .enumerate()
+            .map(|(column, text)| {
+                let cell = Cell::new(text);
+                match alignments.get(column) {
+                    Some(alignment) => cell.set_alignment(*alignment),
+                    None => cell,
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    table.set_header(rows.next()?);
+    for row in rows {
+        table.add_row(row);
+    }
+    Some(table.to_string())
+}
 
-    table.load_style(presets::ASCII_MARKDOWN);
+/// Each column's alignment, and the cells of each row, header first, with the inline
+/// markdown read and styled (the header bold) when `colored`, or as plain text.
+type TableCells = (Vec<comfy_table::CellAlignment>, Vec<Vec<String>>);
 
+fn table_cells(source: &str, colored: bool) -> Option<TableCells> {
+    use comfy_table::CellAlignment;
+    use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
+
+    #[derive(Default)]
+    struct Marks {
+        head: bool,
+        strong: usize,
+        emphasis: usize,
+        strike: usize,
+    }
+    let paint = |text: &str, marks: &Marks, code: bool| {
+        if !colored {
+            return text.to_string();
+        }
+        let mut look = console::Style::new().force_styling(true);
+        if code {
+            look = look.cyan();
+        }
+        if marks.head || marks.strong > 0 {
+            look = look.bold();
+        }
+        if marks.emphasis > 0 {
+            look = look.italic();
+        }
+        if marks.strike > 0 {
+            look = look.strikethrough();
+        }
+        look.apply_to(text).to_string()
+    };
+
+    let mut alignments = None;
     let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut alignments: Vec<CellAlignment> = Vec::new();
-    let mut separator_idx = None;
-
-    for (i, line) in table_lines.iter().enumerate() {
-        let cells: Vec<String> = line
-            .trim()
-            .trim_matches('|')
-            .split('|')
-            .map(|s| s.trim().to_string())
-            .collect();
-
-        let is_separator = cells.iter().all(|c| {
-            let t = c.trim();
-            t.chars().all(|ch| ch == '-' || ch == ':') && t.contains('-')
-        });
-        if is_separator {
-            separator_idx = Some(i);
-            alignments = cells
-                .iter()
-                .map(|c| {
-                    let t = c.trim();
-                    if t.starts_with(':') && t.ends_with(':') {
-                        CellAlignment::Center
-                    } else if t.ends_with(':') {
-                        CellAlignment::Right
-                    } else {
-                        CellAlignment::Left
+    let mut row: Vec<String> = Vec::new();
+    let mut cell = String::new();
+    let mut marks = Marks::default();
+    // Each open link's address and where its text starts in the cell.
+    let mut links: Vec<(String, usize)> = Vec::new();
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
+    for event in Parser::new_ext(source, options) {
+        match event {
+            Event::Start(Tag::Table(columns)) => {
+                alignments = Some(
+                    columns
+                        .iter()
+                        .map(|alignment| match alignment {
+                            Alignment::Center => CellAlignment::Center,
+                            Alignment::Right => CellAlignment::Right,
+                            Alignment::Left | Alignment::None => CellAlignment::Left,
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Event::Start(Tag::TableHead) => marks.head = true,
+            Event::End(TagEnd::TableHead) => {
+                marks.head = false;
+                rows.push(std::mem::take(&mut row));
+            }
+            Event::End(TagEnd::TableRow) => rows.push(std::mem::take(&mut row)),
+            Event::End(TagEnd::TableCell) => row.push(std::mem::take(&mut cell)),
+            Event::Start(Tag::Strong) => marks.strong += 1,
+            Event::End(TagEnd::Strong) => marks.strong = marks.strong.saturating_sub(1),
+            Event::Start(Tag::Emphasis) => marks.emphasis += 1,
+            Event::End(TagEnd::Emphasis) => marks.emphasis = marks.emphasis.saturating_sub(1),
+            Event::Start(Tag::Strikethrough) => marks.strike += 1,
+            Event::End(TagEnd::Strikethrough) => marks.strike = marks.strike.saturating_sub(1),
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                links.push((dest_url.to_string(), cell.len()));
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some((url, from)) = links.pop() {
+                    let text = cell.get(from..).unwrap_or_default();
+                    if !url.is_empty() && console::strip_ansi_codes(text) != url.as_str() {
+                        let address = format!(" ({url})");
+                        cell.push_str(&if colored {
+                            style(address).dim().force_styling(true).to_string()
+                        } else {
+                            address
+                        });
                     }
-                })
-                .collect();
-        } else {
-            rows.push(cells);
+                }
+            }
+            Event::Text(text) => cell.push_str(&paint(&text, &marks, false)),
+            Event::Code(code) => cell.push_str(&paint(&code, &marks, true)),
+            Event::InlineHtml(html) if html.trim().to_lowercase().starts_with("<br") => {
+                cell.push('\n');
+            }
+            Event::InlineHtml(html) => cell.push_str(&paint(&html, &marks, false)),
+            Event::SoftBreak => cell.push(' '),
+            Event::HardBreak => cell.push('\n'),
+            _ => {}
         }
     }
-
-    if separator_idx.is_none() && !rows.is_empty() {
-        alignments = vec![CellAlignment::Left; rows[0].len()];
-    }
-
-    if let Some(header) = rows.first() {
-        let header_cells: Vec<Cell> = header
-            .iter()
-            .enumerate()
-            .map(|(i, text)| {
-                let cell = Cell::new(text);
-                if let Some(align) = alignments.get(i) {
-                    cell.set_alignment(*align)
-                } else {
-                    cell
-                }
-            })
-            .collect();
-        table.set_header(header_cells);
-    }
-
-    for row in rows.iter().skip(1) {
-        let cells: Vec<Cell> = row
-            .iter()
-            .enumerate()
-            .map(|(i, text)| {
-                let cell = Cell::new(text);
-                if let Some(align) = alignments.get(i) {
-                    cell.set_alignment(*align)
-                } else {
-                    cell
-                }
-            })
-            .collect();
-        table.add_row(cells);
-    }
-
-    let table_str = table.to_string();
-    print_markdown_raw(&table_str, theme);
+    let alignments = alignments?;
+    (!rows.is_empty()).then_some((alignments, rows))
 }
 
 const INDENT: &str = "    ";
@@ -1828,6 +1910,60 @@ fn update_recent_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// rabies: Lyssa's tables put paragraphs in cells, inline code and bold among them.
+    const WIDE_TABLE: &str = "| Commit | What it does |\n|---|---|\n| `547a3abbe` | **File writes take turns.** `write`, `edit` and `splice` hold one lock for the call, so two edits made together to one file both land. |\n| a \\| b | [the docs](https://example.com/x) and <https://example.com/y> |";
+
+    #[test]
+    fn a_wide_table_is_wrapped_to_the_terminal_with_its_markdown_read() {
+        let table = render_table(WIDE_TABLE, 60, false).expect("a table");
+        for line in table.lines() {
+            assert!(measure_text_width(line) <= 60, "{line}");
+        }
+        assert!(
+            table.starts_with('\u{256D}'),
+            "rounded box-drawing borders:\n{table}"
+        );
+        assert!(table.contains("547a3abbe") && !table.contains('`') && !table.contains("**"));
+        assert!(
+            table.contains("a | b"),
+            "an escaped pipe stays in its cell:\n{table}"
+        );
+        assert!(
+            table.contains("the docs (https://example.com/x)"),
+            "{table}"
+        );
+        assert!(
+            !table.contains("(https://example.com/y)"),
+            "an autolink isn't repeated"
+        );
+        assert!(
+            table.contains('\u{251C}'),
+            "wrapped rows are parted by a rule"
+        );
+    }
+
+    #[test]
+    fn a_table_that_fits_has_no_rules_between_rows_and_keeps_its_alignment() {
+        let table = render_table("| a | b |\n|---|--:|\n| 1 | 22 |\n| 3 | 4 |", 80, false)
+            .expect("a table");
+        assert_eq!(table.lines().count(), 6, "{table}");
+        assert!(table.contains("  4 \u{2502}\n"), "right-aligned:\n{table}");
+        assert!(render_table("no table here", 80, false).is_none());
+    }
+
+    #[test]
+    fn styled_cells_keep_the_columns_aligned() {
+        let table = render_table(WIDE_TABLE, 60, true).expect("a table");
+        assert!(table.contains("\u{1b}["), "styled");
+        let widths: std::collections::HashSet<usize> =
+            table.lines().map(measure_text_width).collect();
+        assert_eq!(
+            widths.len(),
+            1,
+            "every line as wide as the others:\n{table}"
+        );
+    }
     use serde_json::json;
     use std::env;
     use tempfile::NamedTempFile;

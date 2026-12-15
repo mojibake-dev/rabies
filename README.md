@@ -256,6 +256,14 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     info, the conversation and the input again, with what was typed kept, and the
     bat drawn again flaps again. A resize during a turn is caught up at the next
     prompt;
+  - markdown tables drawn with box-drawing borders and wrapped to the terminal's
+    width by [comfy-table](https://crates.io/crates/comfy-table), so a row longer
+    than the window keeps its columns instead of being folded by the terminal.
+    [pulldown-cmark](https://crates.io/crates/pulldown-cmark) reads each table as
+    GitHub does ([GFM tables](https://github.github.com/gfm/#tables-extension-)):
+    escaped pipes stay in their cells, columns keep their alignment, bold, italics
+    and code are styled, and a link shows its address. A rule parts the rows only
+    when a cell wraps;
   - Nerd Font glyphs where goose used emoji, so the terminal font should be a
     [Nerd Font](https://www.nerdfonts.com/).
 - **No telemetry.** The CLI is built without goose's usage telemetry and its

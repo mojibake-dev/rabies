@@ -270,7 +270,7 @@ function decide(body) {
   }
   // The scenarios below run several to a session, so they go by the latest prompt that
   // names one, and count only what followed it.
-  const at = msgs.findLastIndex((m) => m.role === 'user' && /\brun (cut|stale)\b/.test(flat(m.content)));
+  const at = msgs.findLastIndex((m) => m.role === 'user' && /\brun (cut|stale|table)\b/.test(flat(m.content)));
   // A prompt after an empty reply arrives merged with the one before it: take the last.
   const merged = at < 0 ? '' : flat(msgs[at].content);
   const latest = merged.slice(merged.lastIndexOf('run ')).trim();
@@ -286,6 +286,21 @@ function decide(body) {
   }
   // `run stale`: writes a file, changes it from the shell three seconds later, then
   // writes it whole again, which rabies should refuse; then edits it and writes again.
+  // `run table`: an answer with a table whose cells hold paragraphs, code and links,
+  // as Lyssa writes them, between two paragraphs.
+  if (latest.startsWith('run table')) {
+    return say([
+      'Here is what changed:',
+      '',
+      '| Commit | What it does | Tests |',
+      '|---|---|--:|',
+      '| `547a3abbe` | **File writes take turns.** `write`, `edit` and `splice` hold one lock for the call. The server answers each tool call of a turn in its own task, so two edits to one file could both read it before either wrote it. | 3 |',
+      '| `1409c4237` | *A skill loaded before a compaction is loaded again after it*, cut at 20,000 characters; see [the README](https://github.com/mojibake-dev/rabies#readme). | 12 |',
+      '| `a6c89b43f` | An answer the output limit cut off is resumed, up to three times \\| a turn. | 2 |',
+      '',
+      'All three passed.',
+    ].join('\n'));
+  }
   if (latest.startsWith('run stale')) {
     const done = since.filter((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')).length;
     if (done > 0) log(`STALE step ${done} result:\n${last.slice(0, 400)}\n`);
@@ -421,7 +436,10 @@ http.createServer((req, res) => {
         ev('content_block_delta', { index: i, delta: { type: 'input_json_delta', partial_json: JSON.stringify(c.input) } });
       } else {
         ev('content_block_start', { index: i, content_block: { type: 'text', text: '' } });
-        ev('content_block_delta', { index: i, delta: { type: 'text_delta', text: c.text } });
+        // In pieces of 24 characters, as providers stream, so rabies's buffer is exercised.
+        for (let at = 0; at < c.text.length || at === 0; at += 24) {
+          ev('content_block_delta', { index: i, delta: { type: 'text_delta', text: c.text.slice(at, at + 24) } });
+        }
       }
       ev('content_block_stop', { index: i });
     });
