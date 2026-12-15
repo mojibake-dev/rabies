@@ -50,6 +50,22 @@ const CACHES: [&str; 6] = [
     ".rustup/tmp",
 ];
 
+/// Home-relative files that configure the shell, git or an agent.
+const CONFIGURATION: [&str; 8] = [
+    ".bashrc",
+    ".zshenv",
+    ".zshrc",
+    ".bash_profile",
+    ".profile",
+    ".gitconfig",
+    ".mcp.json",
+    ".claude.json",
+];
+
+/// Home-relative directories that hold keys or an agent's own settings, sessions and
+/// memory.
+const AGENT_DIRS: [&str; 5] = [".ssh", ".claude", ".pi", ".codex", ".gemini"];
+
 /// Home-relative places that hold other agents' sessions, memory and inboxes.
 const PRIVATE: [&str; 4] = [
     ".claude/projects",
@@ -257,6 +273,48 @@ pub fn writes_to_ask(
         })
         .map(str::to_string)
         .collect()
+}
+
+/// What a `write` or `edit` to `path` must ask about first, in every mode: the file
+/// tools run without a sandbox, so this is all that stands between them and the git
+/// files even a sandboxed shell may not write (see `guarded`), or, under the user's
+/// home directory, the files that configure the shell, git, ssh or an agent.
+fn unasked_write(
+    path: &Path,
+    working_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<&'static str> {
+    let path = real(path);
+    let (trees, entries) = guarded(working_dir);
+    if trees.iter().any(|tree| path.starts_with(tree)) || entries.contains(&path) {
+        return Some(
+            "git configuration, hooks or a pointer git follows, which the user's own git acts on",
+        );
+    }
+    let name = home.and_then(|home| path.strip_prefix(real(home)).ok())?;
+    let name = name.to_string_lossy();
+    if CONFIGURATION.contains(&name.as_ref()) {
+        return Some("a file that configures the shell, git or an agent");
+    }
+    if name
+        .split('/')
+        .next()
+        .is_some_and(|first| AGENT_DIRS.contains(&first))
+    {
+        return Some("a directory that holds keys or an agent's own settings, sessions or memory");
+    }
+    None
+}
+
+/// Whether the `write` or `edit` tools must ask before changing `path`, and why.
+/// `working_dir` is the session's, since the tools resolve a relative path against it.
+pub fn unasked_file_write(path: &str, working_dir: Option<&Path>) -> Option<String> {
+    unasked_write(
+        &super::edit::resolve_path(path, working_dir),
+        working_dir,
+        dirs::home_dir().as_deref(),
+    )
+    .map(|what| format!("It changes {path}, which is {what}"))
 }
 
 /// Lets the shell write to `paths` from now on, in every session: they join
@@ -847,5 +905,33 @@ mod tests {
             );
             assert!(dialed_outside_plan, "the workspace policy allows network");
         }
+    }
+
+    #[test]
+    fn file_tools_ask_before_changing_what_configures() {
+        let home = tempfile::TempDir::new().unwrap();
+        let work = tempfile::TempDir::new().unwrap();
+        let repo = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git/hooks")).unwrap();
+        std::fs::write(repo.path().join(".git/config"), "[core]\n").unwrap();
+        let ask = |path: &str, working_dir: &Path| {
+            unasked_write(
+                &super::super::edit::resolve_path(path, Some(working_dir)),
+                Some(working_dir),
+                Some(home.path()),
+            )
+        };
+        assert!(ask("src/main.rs", work.path()).is_none());
+        assert!(ask("/etc/hosts", work.path()).is_none());
+        assert!(ask("CLAUDE.md", home.path()).is_none());
+        let file = home.path().join(".bashrc");
+        assert!(ask(file.to_str().unwrap(), work.path()).is_some());
+        let file = home.path().join(".claude/settings.json");
+        assert!(ask(file.to_str().unwrap(), work.path()).is_some());
+        let file = home.path().join(".ssh/authorized_keys");
+        assert!(ask(file.to_str().unwrap(), work.path()).is_some());
+        assert!(ask(".git/config", repo.path()).is_some());
+        assert!(ask(".git/hooks/pre-commit", repo.path()).is_some());
+        assert!(ask(".git/HEAD", repo.path()).is_none());
     }
 }
