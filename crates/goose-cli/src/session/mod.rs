@@ -789,7 +789,7 @@ impl CliSession {
             println!(
                 "{}",
                 console::style(format!(
-                    "  {} inbox open at {} (pi-send --pid {})",
+                    "  {} inbox open at {} (rabies:{})",
                     goose::glyphs::MAIL,
                     inbox.path().display(),
                     std::process::id()
@@ -1218,6 +1218,8 @@ impl CliSession {
                 return Ok(());
             }
         };
+        // Plan mode ends in the mode it came from, so it is never saved as the default.
+        let save = save && mode != GooseMode::Plan;
         self.services
             .update_goose_mode(mode, &self.session_id)
             .await?;

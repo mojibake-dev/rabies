@@ -649,7 +649,7 @@ fn help_text() -> String {
 /builtin <names> - Add builtin extensions by name (comma-separated)
 /prompts [--extension <name>] - List all available prompts, optionally filtered by extension
 /prompt <n> [--info] [key=value...] - Get prompt info or execute a prompt
-/mode <name> - Set the mode, for this session and the next ones ({modes})
+/mode <name> - Set the mode, for this session and the next ones; plan, for this session only ({modes})
 /plan [task] - Plan mode for this session, optionally starting on a task
 /rename <name> - Rename this session
 /resume [name or id] - Continue an earlier session, picked from a list if not named

@@ -188,7 +188,7 @@ function decide(body) {
   };
   if (first.includes('run web')) {
     return script('WEB', [
-      () => call(tool('web_search'), { query: 'goose AI agent Agentic AI Foundation', limit: 3 }),
+      () => call(tool('web_search'), { query: 'tokio select cancellation safety', limit: 6 }),
       () => call(tool('web_fetch'), { url: 'https://www.rust-lang.org/', max_chars: 1200 }),
     ]);
   }
@@ -200,22 +200,14 @@ function decide(body) {
       }),
     ]);
   }
-  if (first.includes('run relay')) {
-    return script('RELAY', [
-      () => call(tool('peer_send'), {
-        to: 'pi',
-        text: 'Please deliver this to the core session and relay its reply. Message for core: Hello from rabies, the Rust agent harness (a goose fork) Eli is building. rabies reached you through the pi embassy, speaking the pi channel protocol natively. Please reply with one line confirming you received it.',
-        wait_seconds: 280,
-      }),
-    ]);
-  }
   if (first.includes('run peers')) {
+    // `run peers PID`: list the peers, then message the rabies session PID.
+    const pid = first.match(/run peers (\d+)/)?.[1];
     return script('PEERS', [
       () => call(tool('peers'), {}),
       () => call(tool('peer_send'), {
-        to: 'core',
-        text: 'Hello from rabies, the Rust agent harness (a goose fork) Eli is building. This message travels over the pi channel protocol, spoken natively by rabies. Please reply with one line confirming you received it.',
-        wait_seconds: 150,
+        to: `rabies:${pid}`,
+        text: 'Hello from another rabies session. Reply with one line if this arrived.',
       }),
     ]);
   }

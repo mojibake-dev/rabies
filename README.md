@@ -19,8 +19,8 @@ extensions, recipes and the rest. This file covers only what rabies changes.
 ## What it adds
 
 - **Plan mode.** This is a fourth mode beside `auto`, `approve` and `smart_approve`.
-  The agent may read, search, read web pages with `web_fetch` and run the shell
-  read-only. Each turn reminds it, as Claude Code's plan mode does, to explore until
+  The agent may read, search the code and the web (`web_search`, `web_fetch`),
+  start read-only subagents and run the shell read-only. Each turn reminds it, as Claude Code's plan mode does, to explore until
   it understands the task, to ask where what you want is unclear, and to end the turn
   with a question or a plan. It leaves through
   `present_plan`: the CLI shows the plan as markdown and asks whether to carry it
@@ -30,7 +30,8 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   your next message, and the turn's reminder tells it to revise the plan and present
   it again rather than only answer. Shift+Tab at the prompt
   cycles the modes and `/plan [task]` enters plan mode, both for this session
-  only, as in Claude Code. `/mode` also saves the mode for later sessions;
+  only, as in Claude Code. `/mode` also saves the mode for later sessions, except
+  plan, which always returns to the mode it came from and so is never the default;
   `RABIES_MODE=auto` in the environment runs in auto mode whatever is saved. A
   resumed session (`--resume`, `/resume`, `/fork`) keeps the mode it was in, so a
   plan in progress stays in plan mode. Approval prompts take no keys for half a
@@ -114,13 +115,15 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   `head`, `tail` or `cat`, or editing in place with `sed -i`, `perl -i` or a one-off
   script, is refused with the excerpt or splice command to use instead. Without the
   binaries the tools say how to install them and the guards stand aside.
-- **Web tools.** `web_search` queries a SearXNG instance. `web_fetch` returns a page
+- **Web tools.** `web_search` queries a SearXNG instance, asking for the `general`
+  and `it` categories and ranking by SearXNG's own score. `web_fetch` returns a page
   as markdown.
 - **Peer messaging.**
-  - `peers` lists the Claude Code and pi sessions on this machine.
-  - `peer_send` writes into their inbox sockets.
-  - An interactive rabies session listens on `~/.pi/inbox/<pid>.sock` for replies
-    and new messages.
+  - `peers` lists the Claude Code and rabies sessions on this machine.
+  - `peer_send` writes into their inbox sockets, in Claude Code's cross-session
+    format whichever kind of session receives it.
+  - An interactive rabies session listens on `~/.local/state/rabies/inbox/<pid>.sock`
+    for replies and new messages; other rabies sessions address it as `rabies:<pid>`.
   - A peer's message reaches the model as a request from another agent, never as the
     user's approval.
 - **Terminal.** The rest of the CLI changes are smaller:

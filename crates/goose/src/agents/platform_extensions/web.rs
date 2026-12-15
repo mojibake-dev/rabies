@@ -1,6 +1,11 @@
 //! Native web tools (rabies): `web_search` against a SearXNG instance and `web_fetch`
 //! for reading a page as markdown.
 //!
+//! A search asks for the `general` and `it` categories (the developer engines are
+//! `it`), and the results are ranked by SearXNG's own `score`: its JSON lists them
+//! grouped by category, so a strong `it` result would otherwise sit below every
+//! `general` one.
+//!
 //! Configuration (config file or environment):
 //! - `SEARXNG_URL`: the instance, e.g. `https://search.example.org`. Without it,
 //!   `web_search` is not offered.
@@ -67,6 +72,9 @@ struct SearxResult {
     url: String,
     #[serde(default)]
     content: String,
+    /// SearXNG's fused rank: weight / position, summed over the engines that found it.
+    #[serde(default)]
+    score: f64,
 }
 
 pub struct WebClient {
@@ -179,7 +187,8 @@ impl WebClient {
             .map_err(|e| format!("SEARXNG_URL is not a valid URL: {e}"))?;
         url.query_pairs_mut()
             .append_pair("q", &params.query)
-            .append_pair("format", "json");
+            .append_pair("format", "json")
+            .append_pair("categories", "general,it");
         let mut request = self.http.get(url);
         if let Some(token) = self.token().await {
             request = request.bearer_auth(token);
@@ -198,10 +207,11 @@ impl WebClient {
         if !status.is_success() {
             return Err(format!("The search instance answered {status}"));
         }
-        let body: SearxResponse = response
+        let mut body: SearxResponse = response
             .json()
             .await
             .map_err(|e| format!("The search instance did not return JSON results: {e}"))?;
+        rank(&mut body.results);
         Ok(format_results(&params.query, &body.results, limit))
     }
 
@@ -258,6 +268,11 @@ impl WebClient {
 fn parse<T: for<'de> Deserialize<'de>>(arguments: Option<JsonObject>) -> Result<T, String> {
     serde_json::from_value(serde_json::Value::Object(arguments.unwrap_or_default()))
         .map_err(|e| format!("Invalid parameters: {e}"))
+}
+
+/// Best first by SearXNG's score; ties keep the instance's order.
+fn rank(results: &mut [SearxResult]) {
+    results.sort_by(|a, b| b.score.total_cmp(&a.score));
 }
 
 fn format_results(query: &str, results: &[SearxResult], limit: usize) -> String {
@@ -383,6 +398,31 @@ mod tests {
              2. https://example.org\n   https://example.org"
         );
         assert_eq!(format_results("x", &[], 5), "No results for: x");
+    }
+
+    #[test]
+    fn results_are_ranked_by_score_across_categories() {
+        let mut results = serde_json::from_value::<SearxResponse>(serde_json::json!({
+            "results": [
+                {"title": "general, weak", "url": "https://a.example", "score": 0.5, "category": "general"},
+                {"title": "general, strong", "url": "https://b.example", "score": 4.0, "category": "general"},
+                {"title": "it, unscored", "url": "https://c.example", "category": "it"},
+                {"title": "it, middling", "url": "https://d.example", "score": 1.0, "category": "it"}
+            ]
+        }))
+        .unwrap()
+        .results;
+        rank(&mut results);
+        let order: Vec<&str> = results.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "https://b.example",
+                "https://d.example",
+                "https://a.example",
+                "https://c.example"
+            ]
+        );
     }
 
     #[test]

@@ -10,17 +10,19 @@
 //!   `{"type":"user","message":{"role":"user","content":"<envelope>"},"priority":"next","from":"uds:<path>"}`.
 //!   The receiver checks the sender's pid itself; a session that bypasses permissions
 //!   holds messages from a sender of another class for its user's approval.
-//! - pi sessions: the pi inbox, `~/.pi/inbox/<pid>.sock`, one line `{"from","text"}`.
+//! - rabies sessions: `<state dir>/inbox/<pid>.sock` (`~/.local/state/rabies/inbox`),
+//!   addressed as `rabies:<pid>`. They read the same line, so every peer message is
+//!   one format whoever receives it.
 //!
 //! Replies are not read on the connection: the receiver sends them to the reply
-//! address, this rabies session's own inbox (`~/.pi/inbox/<pid>.sock`, which reads
-//! both formats), where they show up like any other message.
+//! address, this rabies session's own inbox, where they show up like any other message.
 //!
 //! A peer's message is a request between agents, never the user's approval.
 
 use crate::agents::extension::PlatformExtensionContext;
 use crate::agents::platform_extensions::PlatformExtension;
 use crate::agents::tool_execution::ToolCallContext;
+use crate::config::paths::Paths;
 use crate::config::GooseMode;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -52,8 +54,8 @@ const MAX_NAME_CHARS: usize = 64;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SendParams {
-    /// Who to message: a Claude Code session's name or session id, `pi:<pid>` for a pi
-    /// session, or a `uds:` address a message came from.
+    /// Who to message: a Claude Code session's name or session id, `rabies:<pid>` for a
+    /// rabies session, or a `uds:` address a message came from.
     to: String,
     /// The message.
     text: String,
@@ -82,10 +84,18 @@ fn home_dir(parts: &[&str]) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Where interactive rabies sessions listen, one socket per process.
+pub fn inbox_dir() -> PathBuf {
+    Paths::in_state_dir("inbox")
+}
+
+fn inbox_socket(pid: u32) -> PathBuf {
+    inbox_dir().join(format!("{pid}.sock"))
+}
+
 /// This rabies process's own inbox, the address replies come back to, when it is open.
 pub fn own_inbox() -> Option<PathBuf> {
-    home_dir(&[".pi", "inbox", &format!("{}.sock", std::process::id())])
-        .filter(|path| path.exists())
+    Some(inbox_socket(std::process::id())).filter(|path| path.exists())
 }
 
 /// A sender name as Claude Code would keep it: no control or invisible characters, no
@@ -189,12 +199,9 @@ fn claude_inbox(pid: u32) -> Option<PathBuf> {
         .find(|path| path.exists())
 }
 
-/// Live pi sessions (and other rabies sessions): inbox sockets whose pid still runs.
-async fn pi_sessions() -> Vec<u32> {
-    let Some(dir) = home_dir(&[".pi", "inbox"]) else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// Other live rabies sessions: inbox sockets whose pid still runs.
+async fn rabies_sessions() -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir(inbox_dir()) else {
         return Vec::new();
     };
     let mut pids = Vec::new();
@@ -267,7 +274,7 @@ impl PeersClient {
             Tool::new(
                 PEERS_TOOL_NAME.to_string(),
                 "List the agents on this machine you can message: Claude Code sessions (by \
-                 name) and pi or rabies sessions (by pid)."
+                 name) and rabies sessions (by pid)."
                     .to_string(),
                 empty.as_object().unwrap().clone(),
             )
@@ -281,7 +288,7 @@ impl PeersClient {
             Tool::new(
                 PEER_SEND_TOOL_NAME.to_string(),
                 "Message another agent on this machine through its inbox: a Claude Code \
-                 session by name or id, a pi or rabies session as `pi:<pid>`, or a `uds:` \
+                 session by name or id, a rabies session as `rabies:<pid>`, or a `uds:` \
                  address a message came from. Replies arrive in this session's inbox later."
                     .to_string(),
                 schema.as_object().unwrap().clone(),
@@ -315,8 +322,8 @@ impl PeersClient {
             }
             Err(error) => lines.push(format!("(Claude Code sessions unavailable: {error})")),
         }
-        for pid in pi_sessions().await {
-            lines.push(format!("pi      pi:{pid}"));
+        for pid in rabies_sessions().await {
+            lines.push(format!("rabies  rabies:{pid}"));
         }
         if lines.is_empty() {
             return Ok("No peers found.".to_string());
@@ -337,20 +344,16 @@ impl PeersClient {
         }
         let (name, class) = self.sender(session_id).await;
 
-        if let Some(pid) = params.to.strip_prefix("pi:") {
-            let pid: u32 = pid
-                .parse()
-                .map_err(|_| "pi peers are addressed as pi:<pid>")?;
-            let socket =
-                home_dir(&[".pi", "inbox", &format!("{pid}.sock")]).ok_or("No home directory")?;
-            let line = serde_json::json!({"from": name, "text": params.text}).to_string();
-            deliver(&socket, &line).await?;
-            return Ok(format!("Delivered to the inbox of pi:{pid}."));
-        }
-
-        let (socket, label) = match params.to.strip_prefix("uds:") {
-            Some(path) => (PathBuf::from(path), params.to.clone()),
-            None => {
+        let rabies_pid = params.to.strip_prefix("rabies:");
+        let (socket, label) = match (rabies_pid, params.to.strip_prefix("uds:")) {
+            (Some(pid), _) => {
+                let pid: u32 = pid
+                    .parse()
+                    .map_err(|_| "rabies sessions are addressed as rabies:<pid>")?;
+                (inbox_socket(pid), params.to.clone())
+            }
+            (None, Some(path)) => (PathBuf::from(path), params.to.clone()),
+            (None, None) => {
                 let agents = claude_agents().await?;
                 let agent = agents
                     .iter()
@@ -386,10 +389,15 @@ impl PeersClient {
         } else {
             "This session has no inbox open (only interactive sessions do), so a reply cannot reach it."
         };
+        // A rabies session shows every message; a Claude Code session may hold one.
+        let hold_note = if rabies_pid.is_some() {
+            ""
+        } else {
+            "A Claude Code session in the other class holds it until its user approves. "
+        };
         Ok(format!(
-            "Delivered to {label}'s inbox as \"{name}\" (permission class: {class}). A \
-             Claude Code session in the other class holds it until its user approves. \
-             {reply_note}"
+            "Delivered to {label}'s inbox as \"{name}\" (permission class: {class}). \
+             {hold_note}{reply_note}"
         ))
     }
 }

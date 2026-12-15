@@ -36,7 +36,7 @@ cliclack = { version = "0.5", default-features = false }
 console = { version = "0.16", default-features = false, features = ["std"] }
 # rabies: edit diffs (already in the tree through insta)
 similar = "2.7.0"
-# rabies: the inbox lives under ~/.pi/inbox
+# rabies: the home directory, to shorten paths for display
 dirs = { workspace = true }
 crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "events", "use-dev-tty", "windows"] }
 textwrap = { version = "0.16", default-features = false, features = ["unicode-width"] }

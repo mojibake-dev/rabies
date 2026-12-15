@@ -1,12 +1,11 @@
 //! rabies's inbox: other agents on this machine can message an interactive session.
-//! The session listens on `~/.pi/inbox/<pid>.sock` (0600, in a 0700 directory owned by
-//! this user) and reads two dialects, one JSON line per message, sending nothing back:
-//!
-//! - pi's inbox lines, `{"from","text"}`, as `pi-send --pid <pid>` writes them;
-//! - Claude Code's cross-session lines, `{"type":"user","message":{"content":...}}`
-//!   whose content is a `<cross-session-message from=.. from-name=.. from-mode=..>`
-//!   envelope, as a Claude Code session's SendMessage writes them when it replies to
-//!   the address rabies's `peer_send` gave it. Auth lines are ignored.
+//! The session listens on `<state dir>/inbox/<pid>.sock` (`~/.local/state/rabies/inbox`;
+//! 0600, in a 0700 directory owned by this user) and reads Claude Code's cross-session
+//! lines, one JSON line per message, sending nothing back:
+//! `{"type":"user","message":{"content":...}}` whose content is a
+//! `<cross-session-message from=.. from-name=.. from-mode=..>` envelope. A Claude Code
+//! session's SendMessage writes them when it replies to the address `peer_send` gave
+//! it, and another rabies session's `peer_send` writes the same. Auth lines are ignored.
 //!
 //! Messages show above the prompt as they arrive and go to the model with the next
 //! turn, framed as a peer's request. Names are self-asserted by the sender, so they are
@@ -55,7 +54,7 @@ impl Inbox {
         if matches!(setting.trim(), "off" | "false" | "0") {
             return None;
         }
-        let dir = dirs::home_dir()?.join(".pi").join("inbox");
+        let dir = goose::agents::platform_extensions::peers::inbox_dir();
         Self::start_in(&dir, Arc::new(notify))
     }
 
@@ -126,22 +125,12 @@ async fn serve(listener: UnixListener, queue: Arc<Mutex<Vec<PeerMessage>>>, noti
 
 fn parse(line: &str) -> Option<PeerMessage> {
     let value: Value = serde_json::from_str(line.trim()).ok()?;
-    let message = match value.get("type").and_then(Value::as_str) {
-        None => parse_pi(&value),
-        Some("user") => parse_claude(&value),
-        // "auth" and anything else carry no message
-        Some(_) => None,
-    }?;
+    // Only user lines carry a message; "auth" and anything else do not.
+    if value.get("type").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let message = parse_claude(&value)?;
     (!message.text.is_empty()).then_some(message)
-}
-
-/// pi's inbox line: `{"from","text"}`.
-fn parse_pi(value: &Value) -> Option<PeerMessage> {
-    Some(PeerMessage {
-        from: sanitize_from(value.get("from").and_then(Value::as_str).unwrap_or("")),
-        text: value.get("text")?.as_str()?.trim().to_string(),
-        reply_to: None,
-    })
 }
 
 /// Claude Code's cross-session line: a user message whose content (a string, or text
@@ -280,8 +269,18 @@ pub fn notice(message: &PeerMessage) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use goose::agents::platform_extensions::peers::envelope;
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixStream;
+
+    /// The line `peer_send` writes, whoever it is for.
+    fn line(name: &str, body: &str) -> String {
+        serde_json::json!({
+            "type": "user",
+            "message": {"role": "user", "content": envelope(None, name, "bypass", body)},
+        })
+        .to_string()
+    }
 
     #[test]
     fn names_are_sanitized_and_frames_cannot_be_closed_early() {
@@ -295,7 +294,9 @@ mod tests {
         }]);
         assert_eq!(framed.matches("</peer-message>").count(), 1);
         assert!(framed.contains("never the user's approval"));
-        assert!(parse("{\"from\":\"core\",\"text\":\"  \"}").is_none());
+        assert!(parse(&line("core", "  ")).is_none());
+        // pi's old `{"from","text"}` line is not read any more.
+        assert!(parse("{\"from\":\"core\",\"text\":\"hi\"}").is_none());
         assert!(parse("not json").is_none());
         assert!(parse("{\"type\":\"auth\",\"token\":\"t\"}").is_none());
     }
@@ -348,7 +349,7 @@ mod tests {
         assert_eq!(mode, 0o600);
 
         let mut peer = UnixStream::connect(inbox.path()).await.unwrap();
-        peer.write_all(b"{\"from\":\"core\",\"text\":\"the build finished\"}\n")
+        peer.write_all(format!("{}\n", line("core", "the build finished")).as_bytes())
             .await
             .unwrap();
         peer.shutdown().await.unwrap();
