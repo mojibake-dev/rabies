@@ -370,9 +370,12 @@ Two workflows keep it current, and they are the only workflows that run here:
   clippy and the goose and goose-cli tests pass. The workflow also turns off any
   workflow that upstream adds. The script is `.github/rabies/upstream-sync.sh`, and
   `DRY_RUN=1` runs it locally without pushing.
-- **`rabies-release`, Thursdays.** It builds master on macOS, attests the
+- **`rabies-release`, Thursdays.** It builds master for Apple silicon, attests the
   archive's provenance and publishes a release, unless master hasn't changed
-  since the last one. Run it from the Actions tab to release sooner.
+  since the last one. Run it from the Actions tab to release sooner. It builds on
+  an Intel runner (`macos-15-intel`) and cross-compiles for arm64, since GitHub's
+  arm64 runners went short of machines for days, and refuses to publish anything
+  `lipo` doesn't report as arm64.
 
 `dev/mock-model.mjs` is a scripted stand-in for the Anthropic API. It drives the
 real binary through these features without a paid model.
