@@ -107,9 +107,10 @@ extensions, recipes and the rest. This file covers only what rabies changes.
 - **`/deep-research <question>`** follows Claude Code's command of that name: it
   splits the question into angles, researches each from the web in parallel, has
   three voters check every claim against its source, and writes a cited report
-  from what survived. Outside plan mode it saves `reports/<title>.md`; in plan mode
-  the report comes back in the reply. Any skill runs as `/name args`, as in Claude
-  Code.
+  from what survived; a claim the voters could not check is listed as unverified,
+  not dropped as if refuted. Outside plan mode it saves `reports/<title>.md`; in
+  plan mode the report comes back in the reply. Any skill runs as `/name args`, as
+  in Claude Code.
 - **Worktree isolation.** `isolation: "worktree"` on `delegate`, or on an
   `orchestrate` stage, gives each subagent its own git worktree. The worktree lives at
   `.rabies/worktrees/<id>`, on a new branch `rabies/<id>` made from `HEAD`, so
@@ -192,8 +193,9 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     prompt. Any other slash command queues to run when the turn ends. Esc interrupts, as Ctrl+C
     does, and what is queued goes next. Ctrl+X Ctrl+S sends what is queued and typed
     now, interrupting the turn; Ctrl+Enter does too in terminals that tell it from
-    Enter, which Terminal.app doesn't. Text typed and not sent comes back in the
-    prompt;
+    Enter, which Terminal.app doesn't. Up from the box's first line takes back what is
+    queued into it, one entry per line, to edit or drop. Text typed and not sent comes
+    back in the prompt;
   - tool output collapsed as in Claude Code: a read shows how many lines it read,
     anything else its first four lines and how many more there are. Ctrl+O at the
     prompt opens all of it in `$PAGER` (`less -R` by default), newest first, and

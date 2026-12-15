@@ -627,6 +627,12 @@ impl StateMachineServices {
         self.runtime.discard_pending_steers(session_id);
     }
 
+    /// rabies: what was steered and the model has not taken yet is dropped, as when the
+    /// user takes it back into the input box during the turn.
+    pub async fn clear_steers(&self, session_id: &str) {
+        self.runtime.clear_steers(session_id).await;
+    }
+
     #[cfg(test)]
     pub(crate) fn hold_turn_for_test(&self, session_id: &str) -> impl Drop {
         self.runtime

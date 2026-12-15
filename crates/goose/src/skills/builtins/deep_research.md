@@ -61,11 +61,15 @@ Call `orchestrate` with three stages. Put the question and the research rules be
 - **verify** (`each`, `votes: 3`): "Check every claim in the input. Read its URL with
   web_fetch and see whether the quote is on the page and supports the claim as
   stated. Verdict words: SUPPORTED (the page says it), WEAK (it says part of it, or
-  says it loosely), UNSUPPORTED (the quote is missing, the page will not load, or it
-  says something else). Give a one-line reason for each claim. Add no claims."
+  says it loosely), UNSUPPORTED (the page loads and the quote is not on it, or it
+  says something else), UNVERIFIED (the page will not load, so it could not be
+  checked). Give a one-line reason for each claim. Add no claims."
 - **report** (`tasks`, one task): "Write the answer to the question in `context` from
   the inputs. Each input opens with a table of the voters' verdicts: use SUPPORTED
-  claims, WEAK ones only marked as such, and leave out UNSUPPORTED and SPLIT ones.
+  claims, WEAK ones only marked as such, and leave out UNSUPPORTED ones. UNVERIFIED
+  and SPLIT ones are claims the voters could not settle, because the page would not
+  load, a voter did not answer or they disagreed: list them apart at the end, under
+  Not verified, neither as findings nor as refuted.
   Open with a title and a paragraph that answers the question outright, so a reader
   could stop there. Then 3 to 5 sections whose headings state a finding, not a topic,
   in prose rather than lists. Cite inline as [Source](URL) after the claims a reader
@@ -113,7 +117,8 @@ returns, and fold its findings into the answer yourself.
 Read the report before relaying it. If the verify stage failed, say at the top that
 the answer is unverified. Outside plan mode, reply with the path and a summary of
 three to five sentences; in plan mode, give the report itself. Either way, say which
-angles came back thin or failed, so the user knows where the answer is weakest.
+angles came back thin or failed, and how many claims are listed as unverified, so
+the user knows where the answer is weakest.
 
 Research is read-only, so it runs in plan mode too: subagents inherit the mode, the
 web tools still work, and the shell may have no network.

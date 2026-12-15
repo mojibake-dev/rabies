@@ -125,3 +125,36 @@ async fn cancellation_preserves_queued_steering_for_resume() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_steer_taken_back_before_the_model_reads_it_never_reaches_it() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let first_response = api.on("paint it").hold_reply("starting");
+
+    let run = pipeline.run(["paint it"]);
+    let take_back = async {
+        first_response.entered().await;
+        pipeline
+            .steer(Message::user().with_text("first use blue"))
+            .await;
+        assert!(pipeline.has_pending_steers().await);
+        pipeline
+            .services()
+            .await
+            .clear_steers(&pipeline.session_id)
+            .await;
+        assert!(!pipeline.has_pending_steers().await);
+        first_response.release();
+    };
+    let (result, ()) = tokio::join!(run, take_back);
+    let result = result?;
+
+    // With nothing steered, the turn ends at that reply instead of going on to read it.
+    result.assert_message(-1, Agent, "starting");
+    assert!(!pipeline.has_pending_steers().await);
+    let calls = api.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].input_contains("first use blue"));
+
+    Ok(())
+}

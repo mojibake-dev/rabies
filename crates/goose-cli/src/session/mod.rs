@@ -2384,6 +2384,10 @@ impl CliSession {
                         footer = self.footer_now().await?;
                         show_draft(&draft, &footer);
                     }
+                    typing::Action::TakeBack => {
+                        self.services.clear_steers(&self.session_id).await;
+                        show_draft(&draft, &footer);
+                    }
                     typing::Action::Interrupt | typing::Action::SendNow => {
                         stopped_by_user.store(true, std::sync::atomic::Ordering::SeqCst);
                         show_draft(&draft, &footer);

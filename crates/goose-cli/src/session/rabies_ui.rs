@@ -319,6 +319,9 @@ pub fn typing_box<'a>(
             "enter to queue"
         });
     }
+    if waiting {
+        keys.push("up to take back");
+    }
     if (typed_any || waiting) && !command {
         keys.push("ctrl+x ctrl+s to send now");
     }

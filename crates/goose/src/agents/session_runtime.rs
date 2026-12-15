@@ -172,6 +172,12 @@ impl SessionRuntime {
             .remove(session_id);
     }
 
+    /// rabies: empties the steer queue in place. A running turn holds the same queue,
+    /// so it stops carrying what the user took back into the input box.
+    pub(super) async fn clear_steers(&self, session_id: &str) {
+        self.steer_queue(session_id).lock().await.clear();
+    }
+
     /// Whether an eviction candidate must stay: touched again since it was chosen, or busy
     /// (then it goes back to the resident set).
     pub(super) fn keep_resident(&self, session_id: &str) -> bool {

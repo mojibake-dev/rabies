@@ -5,6 +5,8 @@
 //! next call; a slash command queues to run once the turn ends. Esc interrupts, as Ctrl+C
 //! does, and what is queued goes next. Ctrl+X Ctrl+S, or Ctrl+Enter where the terminal
 //! tells it from Enter, sends what is queued and typed now, interrupting the turn.
+//! Up from the first line of the box takes back what is queued into the box, one entry
+//! per line, to edit or drop.
 
 use cliclack::StringCursor;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -27,6 +29,9 @@ pub enum Action {
     Interrupt,
     /// Interrupt, and send what is queued and typed at once.
     SendNow,
+    /// rabies: Up from the first line, with something queued: it all comes back into the
+    /// box. The caller empties the steer queue, which still holds the steered ones.
+    TakeBack,
     /// rabies: a command that only changes a setting, to apply now ([`is_instant`]).
     Command(String),
     /// rabies: Shift+Tab, the next mode, as at the prompt.
@@ -115,6 +120,26 @@ impl Draft {
         }
     }
 
+    /// What is queued and not yet delivered comes back into the box, one per line ahead
+    /// of what was typed, as Up from the first line does in Claude Code. The steered ones
+    /// stay in goose's steer queue until the caller clears it.
+    fn take_back(&mut self) -> Action {
+        let taken = self
+            .queued
+            .drain(..)
+            .map(|queued| queued.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let typed = self.text.to_string();
+        self.text.clear();
+        self.text.extend(&taken);
+        if !typed.is_empty() {
+            self.text.extend("\n");
+            self.text.extend(&typed);
+        }
+        Action::TakeBack
+    }
+
     pub fn on(&mut self, event: Event) -> Action {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
@@ -153,6 +178,14 @@ impl Draft {
                 (0..chip.chars().count()).for_each(|_| self.text.delete_left());
                 return Action::Redraw;
             }
+        }
+        if key.code == KeyCode::Up
+            && !ctrl
+            && !alt
+            && !self.queued.is_empty()
+            && !self.text.split().0.contains('\n')
+        {
+            return self.take_back();
         }
         let text = &mut self.text;
         match key.code {
@@ -591,5 +624,34 @@ mod tests {
             draft.into_leftovers(),
             (vec!["two".to_string()], "unsent".to_string())
         );
+    }
+
+    #[test]
+    fn up_from_the_first_line_takes_back_what_is_queued() {
+        let mut draft = Draft::new("");
+        draft.queue("one".to_string());
+        draft.queue("/compact".to_string());
+        assert_eq!(draft.delivered().as_deref(), Some("one"));
+        typed(&mut draft, "unsent");
+        let up = key(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(draft.on(up.clone()), Action::TakeBack);
+        assert_eq!(draft.text().to_string(), "/compact\nunsent");
+        assert_eq!(draft.queued().count(), 0);
+        assert_eq!(draft.on(up), Action::Redraw);
+    }
+
+    #[test]
+    fn up_below_the_first_line_moves_up_before_taking_anything_back() {
+        let mut draft = Draft::new("");
+        draft.queue("one".to_string());
+        typed(&mut draft, "a");
+        draft.on(key(KeyCode::Enter, KeyModifiers::ALT));
+        typed(&mut draft, "b");
+        let up = key(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(draft.on(up.clone()), Action::Redraw);
+        assert_eq!(draft.queued().count(), 1);
+        assert_eq!(draft.on(up), Action::TakeBack);
+        assert_eq!(draft.text().to_string(), "one\na\nb");
+        assert_eq!(draft.queued().count(), 0);
     }
 }
