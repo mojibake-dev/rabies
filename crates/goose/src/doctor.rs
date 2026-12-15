@@ -49,6 +49,11 @@ pub async fn run(session_manager: &SessionManager, session: &Session) -> anyhow:
         config_path().display(),
     );
 
+    prompt.push_str(&format!(
+        "Shell sandbox: {}\n",
+        crate::agents::platform_extensions::developer::sandbox::summary()
+    ));
+
     if let Some(path) = recent_cli_log_paths().into_iter().next() {
         if let Some(tail) = read_tail(&path, 50) {
             prompt.push_str(&format!("\nRecent CLI log:\n```\n{}\n```\n", tail));

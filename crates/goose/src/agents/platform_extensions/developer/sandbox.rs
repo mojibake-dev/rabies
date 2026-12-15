@@ -70,20 +70,62 @@ const ESCAPES: &str = "(deny mach-lookup\n  \
 pub enum SandboxPolicy {
     Off,
     Workspace,
-    ReadOnly { network: bool },
+    ReadOnly {
+        network: bool,
+    },
+    /// Named in the config and not possible on this machine. The shell refuses to run
+    /// rather than go unconfined; only the unset default falls back to `Off`.
+    Unavailable,
 }
 
 impl SandboxPolicy {
     /// The policy outside plan mode: `GOOSE_SHELL_SANDBOX` is `workspace` (the default)
-    /// or `off`. Where no sandbox exists, it is off.
+    /// or `off`. Where no sandbox exists, the default is off and says so once; a policy
+    /// someone named is refused rather than dropped.
     pub fn configured() -> Self {
         let setting = Config::global()
             .get_param::<String>("GOOSE_SHELL_SANDBOX")
-            .unwrap_or_else(|_| "workspace".to_string());
-        match setting.trim().to_ascii_lowercase().as_str() {
-            "off" | "none" | "false" | "0" => SandboxPolicy::Off,
-            _ if available() => SandboxPolicy::Workspace,
-            _ => SandboxPolicy::Off,
+            .ok();
+        let policy = resolve(setting.as_deref(), available());
+        if setting.is_none() && policy == SandboxPolicy::Off {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "The shell sandbox is on by default but cannot be applied here, so shell \
+                     commands run without it. /doctor says why."
+                );
+            });
+        }
+        policy
+    }
+}
+
+/// The policy for a setting and a machine. A policy someone wrote down is honored or
+/// refused, never dropped: where it cannot run, the shell refuses rather than go
+/// unconfined. Only the unset default falls back to no sandbox.
+fn resolve(setting: Option<&str>, available: bool) -> SandboxPolicy {
+    let setting = setting.map(|setting| setting.trim().to_ascii_lowercase());
+    match setting.as_deref() {
+        Some("off" | "none" | "false" | "0") => SandboxPolicy::Off,
+        _ if available => SandboxPolicy::Workspace,
+        Some(_) => SandboxPolicy::Unavailable,
+        None => SandboxPolicy::Off,
+    }
+}
+
+/// One line for `/doctor`.
+pub fn summary() -> String {
+    match SandboxPolicy::configured() {
+        SandboxPolicy::Off => "off; shell commands run without a sandbox".to_string(),
+        SandboxPolicy::Workspace => {
+            "on; shell commands may write only to the project, temp directories and caches"
+                .to_string()
+        }
+        SandboxPolicy::ReadOnly { .. } => "read-only".to_string(),
+        SandboxPolicy::Unavailable => {
+            "named in the config but not available here, so shell commands are refused until \
+             GOOSE_SHELL_SANDBOX is set to off"
+                .to_string()
         }
     }
 }
@@ -395,7 +437,7 @@ fn profile(policy: SandboxPolicy, places: &Places) -> Option<String> {
            (subpath \"/dev\"))\n",
     );
     match policy {
-        SandboxPolicy::Off => return None,
+        SandboxPolicy::Off | SandboxPolicy::Unavailable => return None,
         // Never an empty `(allow file-write*)`: with no filter it allows every write.
         SandboxPolicy::Workspace => {
             text.push_str("(allow file-write*\n  (subpath \"/private/tmp\")\n");
@@ -486,6 +528,17 @@ mod tests {
             guarded: some(guarded),
             guarded_entries: some(guarded),
         }
+    }
+
+    #[test]
+    fn a_named_policy_is_refused_where_it_cannot_run_and_the_default_degrades() {
+        use SandboxPolicy::*;
+        assert_eq!(resolve(Some("off"), false), Off);
+        assert_eq!(resolve(Some(" OFF "), true), Off);
+        assert_eq!(resolve(None, true), Workspace);
+        assert_eq!(resolve(Some("workspace"), true), Workspace);
+        assert_eq!(resolve(Some("workspace"), false), Unavailable);
+        assert_eq!(resolve(None, false), Off);
     }
 
     #[test]

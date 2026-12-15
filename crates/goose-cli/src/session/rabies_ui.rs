@@ -511,6 +511,19 @@ fn colored_diff(old: &str, new: &str, max_lines: usize) -> String {
         if i > 0 {
             lines.push(style("  ⋯").dim().to_string());
         }
+        let (first, last) = (group[0], group[group.len() - 1]);
+        let (old, new) = (first.old_range(), first.new_range());
+        lines.push(
+            style(format!(
+                "@@ -{},{} +{},{} @@",
+                old.start + 1,
+                last.old_range().end - old.start,
+                new.start + 1,
+                last.new_range().end - new.start
+            ))
+            .dim()
+            .to_string(),
+        );
         for op in group {
             for change in diff.iter_changes(op) {
                 let text = change.value().trim_end_matches('\n');
@@ -722,7 +735,21 @@ mod tests {
     fn diffs_mark_removed_and_added_lines() {
         console::set_colors_enabled(false);
         let diff = colored_diff("a\nb\nc\n", "a\nB\nc\n", 40);
-        assert_eq!(diff, "  a\n- b\n+ B\n  c");
+        assert_eq!(diff, "@@ -1,3 +1,3 @@\n  a\n- b\n+ B\n  c");
+    }
+
+    #[test]
+    fn diffs_name_their_hunks() {
+        console::set_colors_enabled(false);
+        let diff = colored_diff(
+            "a\nb\nc\nd\ne\nf\ng\nh\ni\n",
+            "B\nc\nd\ne\nf\ng\nh\nI\n",
+            40,
+        );
+        assert_eq!(
+            diff,
+            "@@ -1,4 +1,3 @@\n- a\n- b\n+ B\n  c\n  d\n  ⋯\n@@ -7,3 +6,3 @@\n  g\n  h\n- i\n+ I"
+        );
     }
 
     #[test]

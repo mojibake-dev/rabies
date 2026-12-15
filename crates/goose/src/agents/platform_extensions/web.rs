@@ -28,6 +28,7 @@ use rmcp::model::{
 };
 use schemars::{schema_for, JsonSchema};
 use serde::Deserialize;
+use std::net::IpAddr;
 use std::time::Duration;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
@@ -99,10 +100,7 @@ impl WebClient {
                 "}
                 .to_string(),
             );
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("rabies/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(30))
-            .build()?;
+        let http = http_client().build()?;
         Ok(Self {
             info,
             http,
@@ -221,6 +219,10 @@ impl WebClient {
         if !matches!(url.scheme(), "http" | "https") {
             return Err("Only http and https URLs can be fetched".to_string());
         }
+        if let Some(problem) = url_problem(&url) {
+            return Err(problem);
+        }
+        check_address(&url).await?;
         let max_chars = params
             .max_chars
             .unwrap_or(DEFAULT_FETCH_CHARS)
@@ -232,6 +234,22 @@ impl WebClient {
             .await
             .map_err(|e| format!("Fetch failed: {e}"))?;
         let status = response.status();
+        if status.is_redirection() {
+            let from = response.url().clone();
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|location| from.join(location).ok());
+            return Ok(match location {
+                Some(to) => format!(
+                    "{from} answered {status} and points to {to}, which is on another host. \
+                     web_fetch does not follow a redirect to another host on its own; call \
+                     web_fetch on {to} if you want that page."
+                ),
+                None => format!("{from} answered {status} with no Location header."),
+            });
+        }
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -377,9 +395,198 @@ impl PlatformExtension for WebClient {
     }
 }
 
+/// The client the tool and its tests share, so a test exercises the redirect policy.
+fn http_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(concat!("rabies/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let leaves_host = attempt
+                .previous()
+                .last()
+                .is_some_and(|from| !follows_host(from, attempt.url()));
+            if leaves_host || attempt.previous().len() > 5 {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
+}
+
+/// A redirect may stay on its host. One that changes host is handed back to the model as
+/// a URL to fetch itself, so a page cannot point the tool at another server.
+fn follows_host(from: &url::Url, to: &url::Url) -> bool {
+    from.host_str() == to.host_str()
+}
+
+/// What is wrong with a URL before any request is made.
+fn url_problem(url: &url::Url) -> Option<String> {
+    (!url.username().is_empty() || url.password().is_some())
+        .then(|| "The URL carries a username or a password, which web_fetch refuses".to_string())
+}
+
+/// Resolves the host and refuses anything reachable only from inside a network, such as a
+/// cloud metadata service or a router's admin page. The client resolves the name again
+/// when it connects, so this guards against a URL that was mistaken or injected, not
+/// against a name that changes its answer between the two lookups.
+async fn check_address(url: &url::Url) -> Result<(), String> {
+    let host = url.host_str().ok_or("The URL has no host")?;
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addresses: Vec<IpAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|error| format!("Cannot resolve {host}: {error}"))?
+        .map(|address| address.ip())
+        .collect();
+    match addresses.iter().find(|address| !is_public(**address)) {
+        Some(address) => Err(format!(
+            "{host} resolves to {address}, which is not a public address, so web_fetch \
+             refuses it"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Loopback counts as public here: it is the machine the shell already runs on, and a
+/// dev server lives there.
+fn is_public(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => public_v4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => public_v4(v4),
+            None => {
+                let first = v6.segments()[0];
+                v6.is_loopback()
+                    || !((first & 0xfe00) == 0xfc00
+                        || (first & 0xffc0) == 0xfe80
+                        || v6.is_unspecified()
+                        || v6.is_multicast())
+            }
+        },
+    }
+}
+
+fn public_v4(v4: std::net::Ipv4Addr) -> bool {
+    let [first, second, _, _] = v4.octets();
+    v4.is_loopback()
+        || !(v4.is_private()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_multicast()
+            || v4.is_broadcast()
+            || v4.is_documentation()
+            || first == 0
+            || (first == 100 && second & 0xc0 == 64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_url_with_credentials_is_refused() {
+        let with = url::Url::parse("https://user:pw@example.com/").unwrap();
+        assert!(url_problem(&with).is_some());
+        let without = url::Url::parse("https://example.com/").unwrap();
+        assert!(url_problem(&without).is_none());
+    }
+
+    #[test]
+    fn only_public_addresses_are_fetched_and_loopback_counts_as_public() {
+        for allowed in [
+            "127.0.0.1",
+            "127.8.8.8",
+            "::1",
+            "93.184.216.34",
+            "2606:2800:220:1:248:1893:25c8:1946",
+        ] {
+            assert!(is_public(allowed.parse().unwrap()), "{allowed}");
+        }
+        for refused in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.1.2",
+            "::ffff:192.168.1.1",
+            "fd00::1",
+            "fe80::1",
+            "::",
+        ] {
+            assert!(!is_public(refused.parse().unwrap()), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_redirect_may_change_path_but_not_host() {
+        let from = url::Url::parse("https://example.com/a").unwrap();
+        let same = url::Url::parse("https://example.com/b?x=1").unwrap();
+        let other = url::Url::parse("https://www.example.com/a").unwrap();
+        assert!(follows_host(&from, &same));
+        assert!(!follows_host(&from, &other));
+    }
+
+    #[tokio::test]
+    async fn the_client_stops_at_a_redirect_to_another_host() {
+        let (url, server) = answering("302 Found", "localhost").await;
+        let response = http_client()
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_client_follows_a_redirect_on_the_same_host() {
+        let (url, server) = answering("302 Found", "127.0.0.1").await;
+        let response = http_client()
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "final page");
+        server.await.unwrap();
+    }
+
+    /// A server on loopback. The first request gets a redirect to `host` on the same
+    /// port; a second request, if the client follows, gets a page.
+    async fn answering(
+        status: &'static str,
+        host: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 2048];
+            let _ = socket.read(&mut request).await;
+            let redirect = format!(
+                "HTTP/1.1 {status}\r\nLocation: http://{host}:{port}/final\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(redirect.as_bytes()).await.unwrap();
+            let second = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await;
+            if let Ok(Ok((mut socket, _))) = second {
+                let _ = socket.read(&mut request).await;
+                let page = "final page";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{page}",
+                    page.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/"), server)
+    }
 
     #[test]
     fn results_are_numbered_and_limited() {

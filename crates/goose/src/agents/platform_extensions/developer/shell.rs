@@ -308,6 +308,20 @@ impl ShellTool {
         cancellation_token: CancellationToken,
         policy: SandboxPolicy,
     ) -> CallToolResult {
+        if policy == SandboxPolicy::Unavailable {
+            let wanted = crate::config::Config::global()
+                .get_param::<String>("GOOSE_SHELL_SANDBOX")
+                .unwrap_or_default();
+            return Self::error_result(
+                &format!(
+                    "The shell sandbox is set to `{wanted}` in the config and cannot be applied \
+                     here: either this system has none, or rabies is itself running inside a \
+                     sandbox, which macOS will not nest. No command ran. Set GOOSE_SHELL_SANDBOX \
+                     to `off` to run shell commands without a sandbox."
+                ),
+                None,
+            );
+        }
         if policy != SandboxPolicy::Off && !sandbox::available() {
             return Self::error_result(
                 "This command must run in the shell sandbox (plan mode is read-only), and \
