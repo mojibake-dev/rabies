@@ -36,6 +36,8 @@ let maxInflight = 0;
 let n = 0;
 
 const say = (t) => [{ type: 'text', text: t }];
+// A reply the output limit cut off: Anthropic's `max_tokens` stop.
+const cut = (t) => Object.assign(say(t), { stop: 'max_tokens' });
 const call = (name, input) => [{ type: 'tool_use', id: `toolu_${++n}`, name, input }];
 
 function decide(body) {
@@ -51,6 +53,19 @@ function decide(body) {
         m.content.some((b) => b.type === 'tool_use' && b.name.endsWith(name)),
     );
 
+  // A summarization (a compaction, or /rewind's summarize-up-to and summarize-from):
+  // logs which scenario prompts the summarized stretch held.
+  if (system.includes('An llm context limit was reached') || last.includes('being compacted to free up context')) {
+    const asked = system + ' ' + msgs.map((m) => flat(m.content)).join(' ');
+    const held = [...new Set(asked.match(/run \w+(?: \w+)?/g) || [])];
+    log(`SUMMARIZE system=${system.includes('An llm context limit') ? 'standalone' : 'in-band'} holds=${JSON.stringify(held)}`);
+    return say(`SUMMARY of a stretch that held ${held.join(', ') || 'no scenario'}`);
+  }
+  // `show context`: each message the model sees, role and opening words.
+  if (flat(msgs.at(-1).content).includes('show context') && !system.includes('title')) {
+    log(`CONTEXT\n${msgs.map((m) => `  ${m.role}: ${JSON.stringify(flat(m.content).slice(0, 70))}`).join('\n')}`);
+    return say('context shown');
+  }
   if (system.includes('specialized subagent')) {
     const id = (first.match(/Subagent ID: (\S+)/) || [])[1];
     const task = first.split('\n\n')[1] || '';
@@ -253,6 +268,36 @@ function decide(body) {
       () => call(tool('present_plan'), { plan: '1. Add a line to NOTES.md.\n2. Say it is done.' }),
     ]);
   }
+  // The scenarios below run several to a session, so they go by the latest prompt that
+  // names one, and count only what followed it.
+  const at = msgs.findLastIndex((m) => m.role === 'user' && /\brun (cut|stale)\b/.test(flat(m.content)));
+  // A prompt after an empty reply arrives merged with the one before it: take the last.
+  const merged = at < 0 ? '' : flat(msgs[at].content);
+  const latest = merged.slice(merged.lastIndexOf('run ')).trim();
+  const since = at < 0 ? [] : msgs.slice(at);
+  // `run cut once|forever|empty`: replies stopped at the output limit. Each request
+  // logs how many resume requests rabies has sent so far in the turn.
+  if (latest.startsWith('run cut')) {
+    const resumes = since.filter((m) => m.role === 'user' && flat(m.content).includes('hit the output limit and was cut off')).length;
+    log(`CUT ${latest} request resumes=${resumes}`);
+    if (latest.includes('empty')) return cut('');
+    if (latest.includes('forever') || resumes === 0) return cut(`part ${resumes + 1} of a long answer`);
+    return say('the rest of the answer');
+  }
+  // `run stale`: writes a file, changes it from the shell three seconds later, then
+  // writes it whole again, which rabies should refuse; then edits it and writes again.
+  if (latest.startsWith('run stale')) {
+    const done = since.filter((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')).length;
+    if (done > 0) log(`STALE step ${done} result:\n${last.slice(0, 400)}\n`);
+    const steps = [
+      () => call(tool('write'), { path: 'stale.txt', content: 'one\n' }),
+      () => call(tool('shell'), { command: 'sleep 3; echo changed > stale.txt' }),
+      () => call(tool('write'), { path: 'stale.txt', content: 'two\n' }),
+      () => call(tool('edit'), { path: 'stale.txt', before: 'changed', after: 'edited' }),
+      () => call(tool('write'), { path: 'stale.txt', content: 'three\n' }),
+    ];
+    return done < steps.length ? steps[done]() : say('stale scenario finished');
+  }
   if (first.includes('run web')) {
     return script('WEB', [
       () => call(tool('web_search'), { query: 'tokio select cancellation safety', limit: 6 }),
@@ -361,7 +406,7 @@ http.createServer((req, res) => {
       content = say('mock error');
     }
     if (sub) inflight--;
-    const stop = content[0].type === 'tool_use' ? 'tool_use' : 'end_turn';
+    const stop = content.stop || (content[0].type === 'tool_use' ? 'tool_use' : 'end_turn');
     const msg = { id: `msg_${++n}`, type: 'message', role: 'assistant', model: body.model, content, stop_reason: stop, usage: { input_tokens: 1, output_tokens: 1 } };
     if (!body.stream) {
       res.writeHead(200, { 'content-type': 'application/json' });
