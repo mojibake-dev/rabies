@@ -93,7 +93,7 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     to judge when it was done, is gone; `/goal` does that job and can stop.
 - **Checkpoints and `/rewind`.** Before each prompt, the working directory is
   snapshotted into a shadow git repository under rabies's data directory.
-  - `/rewind` lists the checkpoints.
+  - `/rewind` lists the checkpoints, each with the files its prompt's turn changed.
   - `/rewind N` restores files and conversation to before prompt N.
   - `/rewind N code` and `/rewind N chat` restore only one of the two.
   - `/rewind N summarize-up-to` summarizes the conversation before prompt N where

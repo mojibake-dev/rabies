@@ -95,7 +95,10 @@ impl CheckpointOperation {
         let mut effects: Vec<GooseEffect> = Vec::new();
         let text = match (first, part) {
             (_, Err(why)) => why,
-            (None, _) => list(&state),
+            (None, _) => {
+                let repo = self.repo(session).ok();
+                list(&state, repo.as_ref()).await
+            }
             (Some("undo"), _) => match state.undo.take() {
                 None => "Nothing to undo: no rewind has changed files yet.".to_string(),
                 Some(before) => match self.repo(session) {
@@ -231,12 +234,30 @@ impl CheckpointOperation {
     }
 }
 
-fn list(state: &CheckpointState) -> String {
+/// The checkpoints with the files each prompt's turn changed, when the shadow
+/// repository can tell: a snapshot is taken before each prompt, so a prompt's turn is
+/// what differs between its snapshot and the next one, or the working tree for the
+/// newest.
+async fn list(state: &CheckpointState, repo: Option<&ShadowRepo>) -> String {
     if state.entries.is_empty() {
         return "No checkpoints yet. One is taken before each prompt runs.".to_string();
     }
     let mut text = String::from("Checkpoints, newest first:\n");
     for (n, checkpoint) in state.entries.iter().rev().enumerate().take(20) {
+        let index = state.entries.len() - 1 - n;
+        let changed = match repo {
+            Some(repo) => repo
+                .changed_since(
+                    &checkpoint.commit,
+                    state
+                        .entries
+                        .get(index + 1)
+                        .map(|newer| newer.commit.as_str()),
+                )
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
         text.push_str(&format!(
             "\n{}. {}  {}",
             n + 1,
@@ -246,6 +267,9 @@ fn list(state: &CheckpointState) -> String {
                 .format("%b %d %H:%M"),
             checkpoint.prompt
         ));
+        if !changed.is_empty() {
+            text.push_str(&changed_files(&changed));
+        }
     }
     text.push_str(
         "\n\n`/rewind N` restores files and conversation to before prompt N; add `code` or \
@@ -254,6 +278,22 @@ fn list(state: &CheckpointState) -> String {
          came before; either takes instructions for the summary after it.",
     );
     text
+}
+
+fn changed_files(paths: &[String]) -> String {
+    let shown: Vec<&str> = paths.iter().take(5).map(String::as_str).collect();
+    let more = paths.len().saturating_sub(shown.len());
+    format!(
+        "\n   {} {} changed: {}{}",
+        paths.len(),
+        if paths.len() == 1 { "file" } else { "files" },
+        shown.join(", "),
+        if more > 0 {
+            format!(", and {more} more")
+        } else {
+            String::new()
+        }
+    )
 }
 
 impl CheckpointOperation {

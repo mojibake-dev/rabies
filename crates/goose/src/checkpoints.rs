@@ -189,6 +189,30 @@ impl ShadowRepo {
         Ok(Restored { before, changes })
     }
 
+    /// The paths that differ between `commit` and `until`, or between `commit` and the
+    /// working tree as it stands when there is no `until`; the working tree is read into
+    /// the index a snapshot writes its tree from, and nothing is committed.
+    pub async fn changed_since(&self, commit: &str, until: Option<&str>) -> Result<Vec<String>> {
+        self.ensure_init().await?;
+        let listing = match until {
+            Some(until) => {
+                self.run(&["diff", "--name-only", "--no-renames", commit, until])
+                    .await?
+            }
+            None => {
+                self.run(&["-c", "advice.addEmbeddedRepo=false", "add", "--all", "."])
+                    .await?;
+                self.run(&["diff", "--cached", "--name-only", "--no-renames", commit])
+                    .await?
+            }
+        };
+        Ok(listing
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
     /// Put the working tree and its nested repositories back to `commit`, and list what
     /// changed from `before`, a snapshot of the state just before.
     fn checkout<'a>(
@@ -310,6 +334,35 @@ mod tests {
 
     fn repo(store: &Path, work: &Path) -> ShadowRepo {
         ShadowRepo::new(store, "session/1", work).unwrap()
+    }
+
+    #[tokio::test]
+    async fn changed_since_names_what_changed_before_a_later_snapshot_and_until_now() {
+        let store = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path();
+        fs::write(w.join("notes.txt"), "v1").unwrap();
+        let shadow = repo(store.path(), w);
+        let first = shadow.snapshot("prompt 1").await.unwrap();
+
+        fs::write(w.join("notes.txt"), "v2").unwrap();
+        fs::write(w.join("extra.txt"), "new").unwrap();
+        assert_eq!(
+            shadow.changed_since(&first, None).await.unwrap(),
+            ["extra.txt", "notes.txt"]
+        );
+        let second = shadow.snapshot("prompt 2").await.unwrap();
+        fs::write(w.join("third.txt"), "later").unwrap();
+
+        assert_eq!(
+            shadow.changed_since(&first, Some(&second)).await.unwrap(),
+            ["extra.txt", "notes.txt"],
+            "a later change does not count"
+        );
+        assert_eq!(
+            shadow.changed_since(&second, None).await.unwrap(),
+            ["third.txt"]
+        );
     }
 
     #[tokio::test]

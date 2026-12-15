@@ -592,6 +592,8 @@ async fn rewind_restores_files_and_conversation_and_can_be_undone() -> Result<()
     let listed = pipeline.run(["/rewind"]).await?;
     listed.assert_message(-1, Agent, "1. ");
     listed.assert_message(-1, Agent, "second prompt");
+    listed.assert_message(-1, Agent, "2 files changed: extra.txt, notes.txt");
+    listed.assert_message(-1, Agent, "1 file changed: notes.txt");
 
     let rewound = pipeline.run(["/rewind 1"]).await?;
     rewound.assert_message(-1, Agent, "back to before");
