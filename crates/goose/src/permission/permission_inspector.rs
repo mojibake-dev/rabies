@@ -15,8 +15,8 @@ use std::sync::{Arc, RwLock};
 /// gets, from changes to questions, so it is their decision, as approving the plan is.
 fn enter_plan_action(mode: GooseMode) -> InspectionAction {
     InspectionAction::RequireApproval(Some(format!(
-        "Enter plan mode? Only reading is allowed until the user approves a plan, which \
-         returns this session to {mode} mode."
+        "Only reading is allowed until you approve a plan; approving it returns this \
+         session to {mode} mode."
     )))
 }
 
@@ -267,10 +267,10 @@ impl ToolInspector for PermissionInspector {
                         "This command asks to write outside the sandbox, to {}",
                         writes.join(", ")
                     ))),
-                    GooseMode::Auto => InspectionAction::Allow,
                     GooseMode::Plan => {
                         plan_mode_action(tool_name, self.is_readonly_annotated_tool(tool_name))
                     }
+                    // These two ask in every mode, so they come before auto's allow.
                     _ if tool_name
                         == crate::agents::platform_extensions::plan::ENTER_PLAN_TOOL_NAME =>
                     {
@@ -279,6 +279,7 @@ impl ToolInspector for PermissionInspector {
                     _ if unasked_write.is_some() => {
                         InspectionAction::RequireApproval(unasked_write.clone())
                     }
+                    GooseMode::Auto => InspectionAction::Allow,
                     GooseMode::Approve | GooseMode::SmartApprove => {
                         // 1. Check user-defined permission first
                         if let Some(level) = permission_manager.get_user_permission(tool_name) {
@@ -531,6 +532,64 @@ mod tests {
         );
         assert_eq!(
             action(shell(serde_json::json!([])), GooseMode::Auto).await,
+            InspectionAction::Allow
+        );
+    }
+
+    /// Asking to plan and changing what configures the shell or an agent ask in auto mode
+    /// too, where nothing else does: they must not fall to auto's allow.
+    #[tokio::test]
+    async fn plan_entry_and_protected_writes_ask_in_auto_mode() {
+        let session_manager = Arc::new(crate::session::SessionManager::new(
+            tempfile::tempdir().unwrap().keep(),
+        ));
+        let pm = Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep()));
+        let inspector = PermissionInspector::new(pm, Default::default(), session_manager);
+        let request = |name: &str, arguments: rmcp::model::JsonObject| ToolRequest {
+            id: "req".into(),
+            tool_call: Ok(CallToolRequestParams::new(name.to_string()).with_arguments(arguments)),
+            metadata: None,
+            tool_meta: None,
+        };
+        let action = |request: ToolRequest| {
+            let inspector = &inspector;
+            async move {
+                inspector
+                    .inspect(
+                        goose_test_support::TEST_SESSION_ID,
+                        &[request],
+                        &[],
+                        GooseMode::Auto,
+                    )
+                    .await
+                    .unwrap()
+                    .remove(0)
+                    .action
+            }
+        };
+        let enter = request(
+            crate::agents::platform_extensions::plan::ENTER_PLAN_TOOL_NAME,
+            object!({}),
+        );
+        assert!(matches!(
+            action(enter).await,
+            InspectionAction::RequireApproval(Some(_))
+        ));
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let rc = home.join(".bashrc").display().to_string();
+        assert!(matches!(
+            action(request("write", object!({"path": rc, "content": "x"}))).await,
+            InspectionAction::RequireApproval(Some(_))
+        ));
+        let ordinary = std::env::temp_dir().join("notes.md").display().to_string();
+        assert_eq!(
+            action(request(
+                "write",
+                object!({"path": ordinary, "content": "x"})
+            ))
+            .await,
             InspectionAction::Allow
         );
     }
