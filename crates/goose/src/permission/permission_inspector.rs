@@ -11,6 +11,15 @@ use rmcp::model::Tool;
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
+/// Asking to plan (rabies) asks in every mode, auto too: plan mode changes what the user
+/// gets, from changes to questions, so it is their decision, as approving the plan is.
+fn enter_plan_action(mode: GooseMode) -> InspectionAction {
+    InspectionAction::RequireApproval(Some(format!(
+        "Enter plan mode? Only reading is allowed until the user approves a plan, which \
+         returns this session to {mode} mode."
+    )))
+}
+
 /// Plan mode (rabies): tools annotated read-only run; the shell runs only where it can
 /// be sandboxed read-only; subagent tools run, since their sessions inherit plan mode;
 /// session notes may be written; `present_plan` always asks, since approving it is
@@ -57,6 +66,16 @@ mod plan_mode_tests {
             assert_eq!(shell, InspectionAction::Allow);
         } else {
             assert_eq!(shell, InspectionAction::Deny);
+        }
+    }
+
+    #[test]
+    fn asking_to_plan_asks_in_every_mode() {
+        for mode in [GooseMode::Auto, GooseMode::Approve, GooseMode::SmartApprove] {
+            assert!(matches!(
+                enter_plan_action(mode),
+                InspectionAction::RequireApproval(Some(_))
+            ));
         }
     }
 }
@@ -216,6 +235,30 @@ impl ToolInspector for PermissionInspector {
                 } else {
                     Vec::new()
                 };
+                // rabies: the file tools run without a sandbox, so a change to what
+                // configures the shell, git, ssh or an agent asks in every mode, auto
+                // too, as a shell write outside the sandbox does. See `sandbox`.
+                let unasked_write = if matches!(tool_name.as_ref(), "write" | "edit") {
+                    let path = tool_call
+                        .arguments
+                        .as_ref()
+                        .and_then(|arguments| arguments.get("path"))
+                        .and_then(serde_json::Value::as_str);
+                    let working_dir = self
+                        .session_manager
+                        .get_session(session_id, false)
+                        .await
+                        .ok()
+                        .map(|session| session.working_dir);
+                    path.and_then(|path| {
+                        crate::agents::platform_extensions::developer::sandbox::unasked_file_write(
+                            path,
+                            working_dir.as_deref(),
+                        )
+                    })
+                } else {
+                    None
+                };
                 let action = match goose_mode {
                     _ if !writes.is_empty() && goose_mode == GooseMode::Plan => {
                         InspectionAction::Deny
@@ -227,6 +270,14 @@ impl ToolInspector for PermissionInspector {
                     GooseMode::Auto => InspectionAction::Allow,
                     GooseMode::Plan => {
                         plan_mode_action(tool_name, self.is_readonly_annotated_tool(tool_name))
+                    }
+                    _ if tool_name
+                        == crate::agents::platform_extensions::plan::ENTER_PLAN_TOOL_NAME =>
+                    {
+                        enter_plan_action(goose_mode)
+                    }
+                    _ if unasked_write.is_some() => {
+                        InspectionAction::RequireApproval(unasked_write.clone())
                     }
                     GooseMode::Approve | GooseMode::SmartApprove => {
                         // 1. Check user-defined permission first
@@ -265,6 +316,11 @@ impl ToolInspector for PermissionInspector {
                 };
 
                 let reason = match &action {
+                    _ if unasked_write.is_some() => {
+                        "A change to what configures the shell, git, ssh or an agent asks in \
+                         every mode"
+                            .to_string()
+                    }
                     _ if goose_mode == GooseMode::Plan => {
                         "Plan mode: read-only tools and the sandboxed shell only".to_string()
                     }

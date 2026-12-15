@@ -37,11 +37,12 @@ impl<'a> GooseToolApproval<'a> {
 impl ToolApproval<Session> for GooseToolApproval<'_> {
     fn declined_message(&self, request: &ToolRequest) -> Option<String> {
         use crate::agents::platform_extensions::plan;
-        request
-            .tool_call
-            .as_ref()
-            .is_ok_and(|call| call.name == plan::PRESENT_PLAN_TOOL_NAME)
-            .then(|| plan::PLAN_DECLINED.to_string())
+        let call = request.tool_call.as_ref().ok()?;
+        match call.name.as_ref() {
+            plan::PRESENT_PLAN_TOOL_NAME => Some(plan::PLAN_DECLINED.to_string()),
+            plan::ENTER_PLAN_TOOL_NAME => Some(plan::PLAN_ENTRY_DECLINED.to_string()),
+            _ => None,
+        }
     }
 
     async fn check(

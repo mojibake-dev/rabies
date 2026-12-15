@@ -171,6 +171,24 @@ fn launch_editor(editor_cmd: &str, file_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Opens `text` in the editor and returns what it holds when the editor exits, so a
+/// plan can be changed at the prompt that approves it.
+pub fn edit_text(text: &str) -> Result<String> {
+    edit_text_with(&resolve_editor_or_default(), text)
+}
+
+fn edit_text_with(editor_cmd: &str, text: &str) -> Result<String> {
+    let temp_file = Builder::new()
+        .prefix("goose_edit_")
+        .suffix(".md")
+        .tempfile()?;
+    fs::write(temp_file.path(), text)?;
+    launch_editor(editor_cmd, temp_file.path())?;
+    let mut content = String::new();
+    temp_file.reopen()?.read_to_string(&mut content)?;
+    Ok(content)
+}
+
 /// Main function to get input from editor
 pub fn get_editor_input(
     editor_cmd: &str,
@@ -435,6 +453,15 @@ with multiple lines.
             resolve_editor_or_default_from_sources(Some(""), Some(""), Some("")),
             default_val
         );
+    }
+
+    #[test]
+    fn test_edit_text_takes_what_the_editor_leaves() {
+        let edited = edit_text_with("sh -c 'printf edited > \"$0\"'", "original").unwrap();
+        assert_eq!(edited, "edited");
+        let kept = edit_text_with("sh -c ':'", "original").unwrap();
+        assert_eq!(kept, "original");
+        assert!(edit_text_with("sh -c 'exit 1'", "original").is_err());
     }
 
     #[test]

@@ -202,6 +202,10 @@ impl WorktreeState {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlanState {
     pub return_to: Option<crate::config::GooseMode>,
+    /// A plan the user edited at the approval prompt, to carry out in place of the one
+    /// presented: written before the approved call runs, read by the plan tool.
+    #[serde(default)]
+    pub edited_plan: Option<String>,
 }
 
 impl ExtensionState for PlanState {

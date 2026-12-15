@@ -1435,6 +1435,7 @@ impl StateMachineServices {
                 if session.goose_mode != GooseMode::Plan {
                     let state = crate::session::extension_data::PlanState {
                         return_to: Some(session.goose_mode),
+                        ..Default::default()
                     };
                     self.session_manager
                         .set_extension_state(session_id, &state)

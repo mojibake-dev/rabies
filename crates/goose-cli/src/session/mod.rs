@@ -1541,18 +1541,27 @@ impl CliSession {
             return Ok(());
         }
 
-        if let Err(e) = self
-            .services
-            .session_manager
-            .replace_conversation(&self.session_id, &Conversation::default())
-            .await
-        {
+        if let Err(e) = self.clear_conversation().await {
             output::render_error(&format!("Failed to clear session: {}", e));
             return Ok(());
         }
 
-        if let Err(e) = self
-            .services
+        tracing::info!("Chat context cleared by user.");
+        output::render_message(
+            &Message::assistant().with_text("Chat context cleared.\n"),
+            self.debug,
+        );
+        Ok(())
+    }
+
+    /// rabies: empties the conversation in the session and here, and the token counts
+    /// with it.
+    async fn clear_conversation(&mut self) -> Result<()> {
+        self.services
+            .session_manager
+            .replace_conversation(&self.session_id, &Conversation::default())
+            .await?;
+        self.services
             .session_manager
             .update(&self.session_id)
             .usage(oi_kit_providers::conversation::token_usage::Usage::new(
@@ -1561,18 +1570,22 @@ impl CliSession {
                 Some(0),
             ))
             .apply()
-            .await
-        {
-            output::render_error(&format!("Failed to reset token counts: {}", e));
-            return Ok(());
-        }
-
+            .await?;
         self.messages.clear();
-        tracing::info!("Chat context cleared by user.");
-        output::render_message(
-            &Message::assistant().with_text("Chat context cleared.\n"),
-            self.debug,
-        );
+        Ok(())
+    }
+
+    /// rabies: a plan approved with a clear context goes on from nothing else: the mode
+    /// is set, the conversation goes, and the plan is the next message, as in Claude Code.
+    async fn start_over_from_plan(&mut self, mode: GooseMode, plan: &str) -> Result<()> {
+        self.services
+            .update_goose_mode(mode, &self.session_id)
+            .await?;
+        self.clear_conversation().await?;
+        self.pending.push_front(format!(
+            "The user approved the plan below and cleared the context, so it is all you \
+             have. Carry it out as written.\n\n{plan}"
+        ));
         Ok(())
     }
 
@@ -1854,10 +1867,8 @@ impl CliSession {
         }
         let cwd = std::env::current_dir().unwrap_or_default();
         let mut running_tools: Vec<(String, String)> = Vec::new();
-        // rabies: a plan the user declined, and what they want changed. The turn stops
-        // once the decline is answered, and the change goes as the next message.
-        // rabies: the plan the user declined, by its request's id.
-        let mut revising_plan: Option<String> = None;
+        // rabies: a plan whose answer ends the turn once its call is answered, and how.
+        let mut ending_plan: Option<PlanExit> = None;
         let mut progress_bars = output::McpSpinners::new();
         let cancel_token_clone = cancel_token.clone();
         let mut markdown_buffer = streaming_buffer::MarkdownBuffer::new();
@@ -1900,22 +1911,57 @@ impl CliSession {
                                             .map_or(GooseMode::Approve, |session| {
                                                 PlanState::of(&session).return_mode()
                                             });
-                                        match prompt_plan_approval(&confirmation_request, return_mode)? {
-                                            Some(mode) => {
-                                                // Approving returns to PlanState's mode, so
-                                                // the plan tool reports where it went.
-                                                if mode != return_mode {
-                                                    let state = PlanState { return_to: Some(mode) };
-                                                    sessions.set_extension_state(&self.session_id, &state).await?;
+                                        // A provider that keeps the context itself cannot have it cleared.
+                                        let can_clear = !self
+                                            .services
+                                            .provider(&self.session_id)
+                                            .await?
+                                            .manages_own_context();
+                                        match prompt_plan_approval(&confirmation_request, return_mode, can_clear)? {
+                                            PlanAnswer::Yes { mode, clear, plan } => {
+                                                if clear {
+                                                    // Declined, so the turn stops at the call's answer;
+                                                    // the plan then goes on from an empty context.
+                                                    ending_plan = Some(PlanExit::Clear {
+                                                        id: confirmation_request.id.clone(),
+                                                        mode,
+                                                        plan,
+                                                    });
+                                                    Permission::DenyOnce
+                                                } else {
+                                                    // Approving returns to PlanState's mode, so the plan
+                                                    // tool reports where it went, with the plan as edited.
+                                                    let edited = (plan != presented_plan(&confirmation_request))
+                                                        .then_some(plan);
+                                                    if mode != return_mode || edited.is_some() {
+                                                        let state = PlanState {
+                                                            return_to: Some(mode),
+                                                            edited_plan: edited,
+                                                        };
+                                                        sessions.set_extension_state(&self.session_id, &state).await?;
+                                                    }
+                                                    footer.1 = mode;
+                                                    show_draft(&draft, &footer);
+                                                    Permission::AllowOnce
                                                 }
-                                                footer.1 = mode;
+                                            }
+                                            PlanAnswer::No => {
+                                                ending_plan = Some(PlanExit::Revise {
+                                                    id: confirmation_request.id.clone(),
+                                                });
+                                                Permission::DenyOnce
+                                            }
+                                        }
+                                    } else if confirmation_request.tool_name
+                                        == goose::agents::platform_extensions::plan::ENTER_PLAN_TOOL_NAME
+                                    {
+                                        match prompt_plan_entry(&confirmation_request)? {
+                                            Permission::AllowOnce => {
+                                                footer.1 = GooseMode::Plan;
                                                 show_draft(&draft, &footer);
                                                 Permission::AllowOnce
                                             }
-                                            None => {
-                                                revising_plan = Some(confirmation_request.id.clone());
-                                                Permission::DenyOnce
-                                            }
+                                            permission => permission,
                                         }
                                     } else if let Some(writes) = sandbox_writes(&confirmation_request) {
                                         prompt_sandbox_writes(&confirmation_request, &writes)?
@@ -2071,16 +2117,23 @@ impl CliSession {
                                         }
                                     });
                                     status::set(&doing_now(&message, &mut running_tools));
-                                    let declined = revising_plan
-                                        .as_ref()
-                                        .is_some_and(|id| has_tool_response(&self.messages, id));
                                     // What should change is said at the prompt, as in Claude
                                     // Code, where every key the prompt takes works.
-                                    if revising_plan.take_if(|_| declined).is_some() {
+                                    if let Some(exit) = ending_plan
+                                        .take_if(|exit| exit.answered_in(&self.messages))
+                                    {
                                         cancel_token_clone.cancel();
                                         drain_stopped_run(&mut stream, &mut self.messages, &mut last_usage).await;
-                                        self.completion_cache.write().unwrap().hint_status =
-                                            HintStatus::PlanDeclined;
+                                        drop(stream);
+                                        match exit {
+                                            PlanExit::Revise { .. } => {
+                                                self.completion_cache.write().unwrap().hint_status =
+                                                    HintStatus::PlanDeclined;
+                                            }
+                                            PlanExit::Clear { mode, plan, .. } => {
+                                                self.start_over_from_plan(mode, &plan).await?;
+                                            }
+                                        }
                                         break;
                                     }
                                     maybe_open_credits_top_up_url(
@@ -3064,24 +3117,104 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// rabies: the answers to a presented plan, as the mode to carry it out in. Yes goes back
-/// to the mode the session was in before planning; unless that was auto, a second yes
-/// carries the plan out in auto mode, so nothing asks again. `None` keeps planning.
-fn plan_choices(return_mode: GooseMode) -> Vec<(Option<GooseMode>, &'static str, String)> {
+/// rabies: a choice at a presented plan. `Yes` carries it out in a mode, from a cleared
+/// context or not; `Edit` changes the plan in the editor, then asks again; `No` keeps
+/// planning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanChoice {
+    Yes { mode: GooseMode, clear: bool },
+    Edit,
+    No,
+}
+
+/// rabies: what the user answered to a presented plan, with the plan as approved, which
+/// may be edited.
+#[derive(Debug, PartialEq)]
+enum PlanAnswer {
+    Yes {
+        mode: GooseMode,
+        clear: bool,
+        plan: String,
+    },
+    No,
+}
+
+/// rabies: a plan whose answer ends the turn once its call is answered: declined, so what
+/// the user says next revises it; or approved with a clear context, so the plan alone
+/// goes on in `mode`.
+enum PlanExit {
+    Revise {
+        id: String,
+    },
+    Clear {
+        id: String,
+        mode: GooseMode,
+        plan: String,
+    },
+}
+
+impl PlanExit {
+    fn answered_in(&self, messages: &Conversation) -> bool {
+        match self {
+            Self::Revise { id } | Self::Clear { id, .. } => has_tool_response(messages, id),
+        }
+    }
+}
+
+/// The plan a `present_plan` call carries.
+fn presented_plan(request: &ToolConfirmationRequest) -> &str {
+    request
+        .arguments
+        .get("plan")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// rabies: the answers to a presented plan. Yes goes back to the mode the session was in
+/// before planning; unless that was auto, a second yes carries the plan out in auto mode,
+/// so nothing asks again. Where the context can be cleared, the same two start over from
+/// the plan alone, dropping the exploration, as in Claude Code. Then the plan may be
+/// edited, and `No` keeps planning.
+fn plan_choices(
+    return_mode: GooseMode,
+    can_clear: bool,
+) -> Vec<(PlanChoice, &'static str, String)> {
+    let yes = |mode: GooseMode, clear: bool| PlanChoice::Yes { mode, clear };
     let mut choices = vec![(
-        Some(return_mode),
+        yes(return_mode, false),
         "Yes",
         format!("leave plan mode for {return_mode} mode and make the changes"),
     )];
     if return_mode != GooseMode::Auto {
         choices.push((
-            Some(GooseMode::Auto),
+            yes(GooseMode::Auto, false),
             "Yes, in auto mode",
             "make the changes without asking first".to_string(),
         ));
     }
+    if can_clear {
+        choices.push((
+            yes(return_mode, true),
+            "Yes, with a clear context",
+            format!(
+                "drop the exploration, keep only the plan, and make the changes in {return_mode} mode"
+            ),
+        ));
+        if return_mode != GooseMode::Auto {
+            choices.push((
+                yes(GooseMode::Auto, true),
+                "Yes, with a clear context, in auto mode",
+                "keep only the plan, and make the changes without asking first".to_string(),
+            ));
+        }
+    }
     choices.push((
-        None,
+        PlanChoice::Edit,
+        "Edit the plan",
+        "change it in the editor, then ask again".to_string(),
+    ));
+    choices.push((
+        PlanChoice::No,
         "No, keep planning",
         "say what should change".to_string(),
     ));
@@ -3089,27 +3222,64 @@ fn plan_choices(return_mode: GooseMode) -> Vec<(Option<GooseMode>, &'static str,
 }
 
 /// rabies: shows a presented plan as markdown and asks whether to carry it out, the way
-/// approving any tool call would, but saying what approving means.
+/// approving any tool call would, but saying what approving means. The plan may be edited
+/// in the editor first, as in Claude Code; what comes back is the plan as approved.
 fn prompt_plan_approval(
     request: &ToolConfirmationRequest,
     return_mode: GooseMode,
-) -> Result<Option<GooseMode>> {
+    can_clear: bool,
+) -> Result<PlanAnswer> {
+    let mut plan = presented_plan(request).to_string();
+    loop {
+        output::hide_thinking();
+        output::emit_attention_bell();
+        output::render_plan(&plan);
+        settle_keys();
+        let mut select = cliclack::select("Carry out this plan?");
+        for (choice, label, hint) in plan_choices(return_mode, can_clear) {
+            select = select.item(choice, label, hint);
+        }
+        let choice = match select.interact() {
+            Ok(choice) => choice,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(PlanAnswer::No),
+            Err(e) => return Err(e.into()),
+        };
+        match choice {
+            PlanChoice::Yes { mode, clear } => return Ok(PlanAnswer::Yes { mode, clear, plan }),
+            PlanChoice::No => return Ok(PlanAnswer::No),
+            PlanChoice::Edit => match editor::edit_text(&plan) {
+                Ok(edited) if !edited.trim().is_empty() => plan = edited,
+                Ok(_) => {
+                    output::render_error("An empty plan cannot be approved; the edit was dropped.")
+                }
+                Err(e) => output::render_error(&format!("The plan was not edited: {e}")),
+            },
+        }
+    }
+}
+
+/// rabies: the model asks to plan before changing anything; the user decides, as with any
+/// tool call that asks, and the plan's approval will ask again.
+fn prompt_plan_entry(request: &ToolConfirmationRequest) -> Result<Permission> {
     output::hide_thinking();
     output::emit_attention_bell();
-    let plan = request
-        .arguments
-        .get("plan")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    output::render_plan(plan);
+    output::render_tool_confirmation(
+        &request.tool_name,
+        &request.arguments,
+        request.prompt.as_deref(),
+    );
     settle_keys();
-    let mut select = cliclack::select("Carry out this plan?");
-    for (mode, label, hint) in plan_choices(return_mode) {
-        select = select.item(mode, label, hint);
-    }
-    match select.interact() {
-        Ok(mode) => Ok(mode),
-        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(None),
+    let answer = cliclack::select("Enter plan mode?")
+        .item(
+            Permission::AllowOnce,
+            "Yes",
+            "only reading is allowed until you approve a plan",
+        )
+        .item(Permission::DenyOnce, "No", "carry on without a plan")
+        .interact();
+    match answer {
+        Ok(permission) => Ok(permission),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(Permission::Cancel),
         Err(e) => Err(e.into()),
     }
 }
@@ -3721,17 +3891,97 @@ mod tests {
 
     #[test]
     fn a_plan_can_be_carried_out_in_auto_mode_unless_it_already_would_be() {
-        let modes = |from| {
-            plan_choices(from)
+        let yes = |mode, clear| PlanChoice::Yes { mode, clear };
+        let choices = |from, can_clear| {
+            plan_choices(from, can_clear)
                 .into_iter()
-                .map(|(mode, _, _)| mode)
+                .map(|(choice, _, _)| choice)
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            modes(GooseMode::Approve),
-            [Some(GooseMode::Approve), Some(GooseMode::Auto), None]
+            choices(GooseMode::Approve, false),
+            [
+                yes(GooseMode::Approve, false),
+                yes(GooseMode::Auto, false),
+                PlanChoice::Edit,
+                PlanChoice::No,
+            ]
         );
-        assert_eq!(modes(GooseMode::Auto), [Some(GooseMode::Auto), None]);
+        assert_eq!(
+            choices(GooseMode::Auto, false),
+            [
+                yes(GooseMode::Auto, false),
+                PlanChoice::Edit,
+                PlanChoice::No
+            ]
+        );
+        assert_eq!(
+            choices(GooseMode::Approve, true),
+            [
+                yes(GooseMode::Approve, false),
+                yes(GooseMode::Auto, false),
+                yes(GooseMode::Approve, true),
+                yes(GooseMode::Auto, true),
+                PlanChoice::Edit,
+                PlanChoice::No,
+            ]
+        );
+        assert_eq!(
+            choices(GooseMode::Auto, true),
+            [
+                yes(GooseMode::Auto, false),
+                yes(GooseMode::Auto, true),
+                PlanChoice::Edit,
+                PlanChoice::No,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_plan_goes_on_only_once_its_call_is_answered() {
+        let presented = Message::assistant().with_tool_request(
+            "p",
+            Ok(rmcp::model::CallToolRequestParams::new(
+                goose::agents::platform_extensions::plan::PRESENT_PLAN_TOOL_NAME.to_string(),
+            )),
+        );
+        let revise = PlanExit::Revise {
+            id: "p".to_string(),
+        };
+        let clear = PlanExit::Clear {
+            id: "p".to_string(),
+            mode: GooseMode::Auto,
+            plan: "1. change x".to_string(),
+        };
+        let presented_only = Conversation::new_unvalidated([presented.clone()]);
+        assert!(!revise.answered_in(&presented_only));
+        assert!(!clear.answered_in(&presented_only));
+        let answered = [
+            presented,
+            Message::user().with_tool_response(
+                "p",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("declined"),
+                ])),
+            ),
+        ];
+        let answered = Conversation::new_unvalidated(answered);
+        assert!(revise.answered_in(&answered));
+        assert!(clear.answered_in(&answered));
+    }
+
+    #[test]
+    fn the_presented_plan_is_read_from_the_call() {
+        let request = ToolConfirmationRequest {
+            id: "p".to_string(),
+            tool_name: goose::agents::platform_extensions::plan::PRESENT_PLAN_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({"plan": "1. change x"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            prompt: None,
+        };
+        assert_eq!(presented_plan(&request), "1. change x");
     }
 
     #[test]
