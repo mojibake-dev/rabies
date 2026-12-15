@@ -703,3 +703,89 @@ async fn a_small_model_compacts_a_large_tool_result_out_of_the_conversation() ->
 
     Ok(())
 }
+
+#[tokio::test]
+async fn the_files_a_session_read_go_back_after_a_compaction() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    api.on("read the notes").reply("noted");
+    api.on(WRITE_SUMMARY).reply("inband-notes");
+    api.on("Your context was compacted")
+        .reply("continued after compaction");
+
+    let dir = tempfile::tempdir()?;
+    let notes = dir.path().join("notes.rs");
+    std::fs::write(&notes, "fn kept() {}\n")?;
+    pipeline.run(["read the notes"]).await?;
+    crate::agents::platform_extensions::developer::reads::record(&pipeline.session_id, &notes);
+
+    let compacted = pipeline.run(["/compact"]).await?;
+    compacted.assert_emitted("Compaction complete");
+
+    let messages = compacted.conversation().messages();
+    let summary = messages
+        .iter()
+        .position(Message::is_compaction_summary)
+        .expect("summary");
+    let restored = messages
+        .iter()
+        .position(|message| message.as_concat_text().contains("fn kept() {}"))
+        .expect("the file put back");
+    assert!(restored > summary);
+    assert!(!messages[restored].is_user_visible());
+    assert!(messages[restored].is_agent_visible());
+
+    api.on("go on").reply("went on");
+    let next = pipeline.run(["go on"]).await?;
+    next.assert_message(-1, Agent, "went on");
+    assert!(api
+        .calls()
+        .last()
+        .expect("the request after the compaction")
+        .input_contains("fn kept() {}"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_skill_loaded_before_a_compaction_is_loaded_again_after_it() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let skill_dir = pipeline.working_dir().join(".agents/skills/review");
+    std::fs::create_dir_all(&skill_dir)?;
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: review\ndescription: Review code\n---\nHOT_SKILL_INSTRUCTION: Review $ARGUMENTS carefully.",
+    )?;
+    api.on("Review src/lib.rs carefully.").reply("reviewed");
+    api.on(WRITE_SUMMARY).reply("inband-skill");
+    api.on("go on").reply("went on");
+
+    pipeline.run(["/review src/lib.rs"]).await?;
+    let compacted = pipeline.run(["/compact"]).await?;
+    compacted.assert_emitted("Compaction complete");
+
+    let messages = compacted.conversation().messages();
+    let summary = messages
+        .iter()
+        .position(Message::is_compaction_summary)
+        .expect("summary");
+    let restored = messages
+        .iter()
+        .position(|message| {
+            message
+                .as_concat_text()
+                .contains("The /review skill was loaded earlier")
+        })
+        .expect("the skill loaded again");
+    assert!(restored > summary);
+    assert!(!messages[restored].is_user_visible());
+    assert!(messages[restored].is_agent_visible());
+
+    let next = pipeline.run(["go on"]).await?;
+    next.assert_message(-1, Agent, "went on");
+    let calls = api.calls();
+    let request = calls.last().expect("the request after the compaction");
+    assert_eq!(request.input_occurrences("HOT_SKILL_INSTRUCTION"), 1);
+    assert!(request.input_contains("Review src/lib.rs carefully."));
+
+    Ok(())
+}

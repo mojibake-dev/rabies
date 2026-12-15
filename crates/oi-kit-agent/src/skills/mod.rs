@@ -13,6 +13,8 @@ pub use operation::{SkillOperation, SkillSource, LOAD_SKILL_TOOL_NAME};
 use anyhow::Result;
 use arguments::apply_skill_arguments;
 use goose_acp_types::custom_requests::SourceEntry;
+use oi_kit_provider_types::conversation::message::{Message, MessageContent};
+use rmcp::model::ContentBlock;
 use std::path::Path;
 
 fn skill_argument_names(skill: &SourceEntry) -> Vec<String> {
@@ -73,4 +75,109 @@ pub fn loaded_skill_context(skill: &SourceEntry, content: &str) -> String {
     }
 
     output
+}
+
+/// Marks a message carrying a skill's loaded content, keyed by the skill's name.
+/// A null value means the content is the message's own text, as when the skill's
+/// command loaded it; a tool call id means it is the response to that call, as
+/// when `load_skill` loaded it.
+pub const SKILL_NOTE: &str = "skill";
+
+/// The skills a conversation has loaded for the model, once each and in the
+/// order they were first loaded, each with the text the model was given the
+/// last time. A compaction hands them back: its summary keeps what was done,
+/// not the instructions to keep doing it.
+pub fn loaded_skills(messages: &[Message]) -> Vec<(String, String)> {
+    let mut loaded: Vec<(String, String)> = Vec::new();
+    for message in messages {
+        let Some(skills) = message
+            .metadata
+            .operations
+            .as_ref()
+            .and_then(|operations| operations.get(SKILL_NOTE))
+        else {
+            continue;
+        };
+        for (name, content) in skills {
+            let text = match content {
+                serde_json::Value::Null => own_text(message),
+                serde_json::Value::String(id) => response_text(message, id),
+                _ => None,
+            };
+            let Some(text) = text else { continue };
+            match loaded.iter_mut().find(|(seen, _)| seen == name) {
+                Some((_, seen)) => *seen = text,
+                None => loaded.push((name.clone(), text)),
+            }
+        }
+    }
+    loaded
+}
+
+fn own_text(message: &Message) -> Option<String> {
+    let text = message
+        .content
+        .iter()
+        .filter_map(MessageContent::as_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then_some(text)
+}
+
+fn response_text(message: &Message, id: &str) -> Option<String> {
+    let text = message
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            MessageContent::ToolResponse(response) if response.id == id => {
+                response.tool_result.as_ref().ok()
+            }
+            _ => None,
+        })
+        .flat_map(|result| result.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::model::{CallToolResult, ContentBlock};
+
+    #[test]
+    fn loaded_skills_reads_both_ways_a_skill_is_loaded_and_keeps_the_latest_text() {
+        let mut command = Message::user().with_text("first text");
+        command
+            .metadata
+            .set_operation_note(SKILL_NOTE, "review", serde_json::Value::Null);
+        let mut response = Message::user().with_tool_response(
+            "call_1",
+            Ok(CallToolResult::success(vec![ContentBlock::text(
+                "second text",
+            )])),
+        );
+        response
+            .metadata
+            .set_operation_note(SKILL_NOTE, "review", serde_json::json!("call_1"));
+        let mut other = Message::user().with_text("other skill");
+        other
+            .metadata
+            .set_operation_note(SKILL_NOTE, "ultra", serde_json::Value::Null);
+        let plain = Message::user().with_text("no skill here");
+
+        let loaded = loaded_skills(&[command, plain, other, response]);
+
+        assert_eq!(
+            loaded,
+            vec![
+                ("review".to_owned(), "second text".to_owned()),
+                ("ultra".to_owned(), "other skill".to_owned())
+            ]
+        );
+    }
 }

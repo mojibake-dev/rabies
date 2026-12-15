@@ -1,6 +1,7 @@
 mod code_tools;
 mod edit;
 pub mod image;
+pub mod reads;
 pub mod sandbox;
 pub mod shell;
 mod shell_output_streaming;
@@ -27,6 +28,10 @@ use tokio_util::sync::CancellationToken;
 use tree::{TreeParams, TreeTool};
 
 pub static EXTENSION_NAME: &str = "developer";
+
+/// rabies: the tool calls of one turn run at the same time, so the ones that
+/// change files take turns, and two edits to one file both land.
+static WRITING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn visible_text(text: impl Into<String>) -> ContentBlock {
     ContentBlock::Text(
@@ -286,13 +291,31 @@ impl PlatformExtension for DeveloperClient {
                 Err(error) => Ok(ShellTool::error_result(&format!("Error: {error}"), None)),
             },
             "write" => match Self::parse_args::<FileWriteParams>(arguments) {
-                Ok(params) => Ok(self.edit_tools.file_write_with_cwd(params, working_dir)),
+                Ok(params) => {
+                    let _writing = WRITING.lock().await;
+                    let path = edit::resolve_path(&params.path, working_dir);
+                    // rabies: a file changed since the session saw it is not written whole.
+                    if path.exists() {
+                        if let Some(reason) = reads::stale_write(&ctx.session_id, &path) {
+                            return Ok(CallToolResult::error(vec![visible_text(reason)]));
+                        }
+                    }
+                    let result = self.edit_tools.file_write_with_cwd(params, working_dir);
+                    reads::keep(&ctx.session_id, &path, &result);
+                    Ok(result)
+                }
                 Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
                     "Error: {error}"
                 ))])),
             },
             "edit" => match Self::parse_args::<FileEditParams>(arguments) {
-                Ok(params) => Ok(self.edit_tools.file_edit_with_cwd(params, working_dir)),
+                Ok(params) => {
+                    let _writing = WRITING.lock().await;
+                    let path = edit::resolve_path(&params.path, working_dir);
+                    let result = self.edit_tools.file_edit_with_cwd(params, working_dir);
+                    reads::keep(&ctx.session_id, &path, &result);
+                    Ok(result)
+                }
                 Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
                     "Error: {error}"
                 ))])),
@@ -313,13 +336,32 @@ impl PlatformExtension for DeveloperClient {
                 ))])),
             },
             code_tools::EXCERPT => match Self::parse_args::<code_tools::ExcerptParams>(arguments) {
-                Ok(params) => Ok(code_tools::excerpt(params, working_dir, cancel_token).await),
+                Ok(params) => {
+                    let shown = params.op == code_tools::ExcerptOp::Show;
+                    let result = code_tools::excerpt(params, working_dir, cancel_token).await;
+                    if shown && result.is_error != Some(true) {
+                        for path in code_tools::shown_paths(&result) {
+                            reads::record(&ctx.session_id, &edit::resolve_path(&path, working_dir));
+                        }
+                    }
+                    Ok(result)
+                }
                 Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
                     "Error: {error}"
                 ))])),
             },
             code_tools::SPLICE => match Self::parse_args::<code_tools::SpliceParams>(arguments) {
-                Ok(params) => Ok(code_tools::splice(params, working_dir, cancel_token).await),
+                Ok(params) => {
+                    let _writing = WRITING.lock().await;
+                    let script = (!params.dry_run).then(|| params.script.clone());
+                    let result = code_tools::splice(params, working_dir, cancel_token).await;
+                    if let Some(script) = script.filter(|_| result.is_error != Some(true)) {
+                        for path in code_tools::changed_paths(&script) {
+                            reads::record(&ctx.session_id, &edit::resolve_path(path, working_dir));
+                        }
+                    }
+                    Ok(result)
+                }
                 Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
                     "Error: {error}"
                 ))])),
@@ -439,6 +481,45 @@ mod tests {
             fs::read_to_string(cwd.join("notes.txt")).unwrap(),
             "updated line"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn edits_made_together_to_one_file_all_land() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("workspace");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(
+            cwd.join("notes.txt"),
+            format!("one\n{}\ntwo\n", "x".repeat(2_000_000)),
+        )
+        .unwrap();
+        let client = Arc::new(DeveloperClient::new().unwrap());
+        let edit = |before: &'static str, after: &'static str| {
+            let client = client.clone();
+            let ctx = ToolCallContext::new("together".to_owned(), Some(cwd.clone()), None);
+            tokio::spawn(async move {
+                client
+                    .call_tool(
+                        &ctx,
+                        "edit",
+                        Some(object!({
+                            "path": "notes.txt",
+                            "before": before,
+                            "after": after
+                        })),
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap()
+            })
+        };
+
+        let (first, second) = tokio::join!(edit("one", "ONE"), edit("two", "TWO"));
+        assert_eq!(first.unwrap().is_error, Some(false));
+        assert_eq!(second.unwrap().is_error, Some(false));
+        let notes = fs::read_to_string(cwd.join("notes.txt")).unwrap();
+        assert!(notes.starts_with("ONE\n"), "the first edit was lost");
+        assert!(notes.ends_with("TWO\n"), "the second edit was lost");
     }
 
     #[cfg(not(windows))]

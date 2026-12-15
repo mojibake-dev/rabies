@@ -144,6 +144,56 @@ async fn builtin_commands_win_over_skills_and_recipes() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_skill_loaded_with_the_tool_is_loaded_again_after_a_compaction() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    let skill_dir = pipeline.working_dir().join(".agents/skills/review");
+    std::fs::create_dir_all(&skill_dir)?;
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: review\ndescription: Review code\n---\nHOT_SKILL_INSTRUCTION: Review carefully.",
+    )?;
+    std::fs::write(skill_dir.join("guide.txt"), "SUPPORTING_FILE_CONTENT")?;
+    api.on("use the skill")
+        .call("load_skill", json!({ "name": "review" }));
+    api.on("HOT_SKILL_INSTRUCTION")
+        .call("load_skill", json!({ "name": "review/guide.txt" }));
+    api.on("SUPPORTING_FILE_CONTENT").reply("skill loaded");
+    pipeline.run(["use the skill"]).await?;
+
+    api.on("write a structured summary of the conversation so far")
+        .reply("summary");
+    let compacted = pipeline.run(["/compact"]).await?;
+    compacted.assert_emitted("Compaction complete");
+    let restored = compacted
+        .conversation()
+        .messages()
+        .iter()
+        .find(|message| {
+            message
+                .as_concat_text()
+                .contains("The /review skill was loaded earlier")
+        })
+        .expect("the skill loaded again");
+    assert!(restored.as_concat_text().contains("HOT_SKILL_INSTRUCTION"));
+    assert!(!restored
+        .as_concat_text()
+        .contains("SUPPORTING_FILE_CONTENT"));
+
+    api.on("go on").reply("went on");
+    pipeline.run(["go on"]).await?;
+    let calls = api.calls();
+    assert_eq!(
+        calls
+            .last()
+            .expect("the request after the compaction")
+            .input_occurrences("HOT_SKILL_INSTRUCTION"),
+        1
+    );
+
+    Ok(())
+}
+
 #[cfg(feature = "code-mode")]
 #[tokio::test]
 async fn load_skill_stays_a_direct_tool_in_code_mode() -> Result<()> {

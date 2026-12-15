@@ -84,6 +84,13 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         .await?;
                 }
                 GooseEffect::CompactConversation(conversation) => {
+                    // rabies: the files the session read go back in after the summary.
+                    if let Some(restored) =
+                        crate::agents::platform_extensions::developer::reads::restored(&session.id)
+                            .await
+                    {
+                        restore_after_summary(conversation, restored);
+                    }
                     self.save_compacted_conversation(&session.id, conversation)
                         .await?;
                     self.update(&session.id)
@@ -220,6 +227,41 @@ impl EffectHandler<Session, GooseEffect> for TurnRuntime<'_> {
 /// Clients swap in the replaced history, so it includes what the same batch appends
 /// after the replacement; those messages were already shown live and would otherwise
 /// vanish (a `/clear` would leave nothing).
+/// rabies: the files put back after a compaction follow its summary, the continuation
+/// that answers it and the skills loaded again, ahead of the prompt the turn issues
+/// again.
+fn restore_after_summary(conversation: &mut Conversation, mut restored: Message) {
+    restored.id = Some(format!("msg_{}", uuid::Uuid::new_v4()));
+    let at = conversation
+        .messages()
+        .iter()
+        .position(Message::is_compaction_summary)
+        .map_or_else(
+            || conversation.messages().len(),
+            |at| {
+                let messages = &conversation.messages()[at + 1..];
+                let continuations = messages
+                    .iter()
+                    .take_while(|message| message.role == rmcp::model::Role::Assistant)
+                    .count();
+                let skills = messages[continuations..]
+                    .iter()
+                    .take_while(|message| {
+                        message
+                            .metadata
+                            .operations
+                            .as_ref()
+                            .is_some_and(|operations| {
+                                operations.contains_key(oi_kit_agent::skills::SKILL_NOTE)
+                            })
+                    })
+                    .count();
+                at + 1 + continuations + skills
+            },
+        );
+    conversation.messages_mut().insert(at, restored);
+}
+
 fn replaced_history(replacement: &Conversation, later_effects: &[GooseEffect]) -> Conversation {
     let mut messages = replacement.messages().clone();
     messages.extend(

@@ -143,7 +143,22 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   guards check every shell command: printing a source file's lines with `sed -n`,
   `head`, `tail` or `cat`, or editing in place with `sed -i`, `perl -i` or a one-off
   script, is refused with the excerpt or splice command to use instead. Without the
-  binaries the tools say how to install them and the guards stand aside.
+  binaries the tools say how to install them and the guards stand aside. The session
+  remembers which files it has read with `show` or changed with `edit`, `splice` and
+  `write`. `write` refuses to overwrite one that changed on disk since, as a formatter
+  or the user may have changed it, and says to read it again. After the context is
+  compacted, the five most recent of them go back into it as they are on disk, each cut
+  at 400 lines or 16 KB, so the model goes on editing without reading them again.
+  The skills it had loaded go back in as well, the five most recent with the text the
+  model was given, so a long task keeps its instructions across the summary.
+  The tool calls of a turn run at the same time; `write`, `edit` and `splice` take
+  turns, so two edits made together to one file both land.
+- **An answer cut by the output limit resumes.** When the model stops at its output
+  limit, mid-answer or after reasoning alone, the turn goes on: the model is asked to
+  resume exactly where it stopped, without apology or recap, up to three times, and the
+  warning says so. A reply that produced nothing at all cannot be resumed, so the turn
+  ends there with the warning. A thinking-only reply that stopped short of the limit is
+  asked to continue as before.
 - **Web tools.** `web_search` queries a SearXNG instance, asking for the `general`
   and `it` categories and ranking by SearXNG's own score. `web_fetch` returns a page
   as markdown.
