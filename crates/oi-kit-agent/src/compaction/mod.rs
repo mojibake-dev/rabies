@@ -30,7 +30,7 @@ use crate::operation::{
     applied, last_effective_role, messages_since_kickoff, not_applicable, trailing_error,
     yielded_with, ConversationEffect, Emitter, Operation, OperationResult,
 };
-use layout::{compacted_conversation, latest_prompt};
+use layout::{compacted_conversation, latest_prompt, window_compacted};
 pub use layout::{
     CONVERSATION_CONTINUATION_TEXT, MANUAL_COMPACT_CONTINUATION_TEXT, TOOL_LOOP_CONTINUATION_TEXT,
 };
@@ -511,6 +511,47 @@ impl CompactionOperation {
     ) -> Result<Vec<E>> {
         let turn_start = conversation.len() - messages_since_kickoff(conversation)?.len();
         Self::abandon(&conversation.messages()[..turn_start], request_index)
+    }
+
+    /// rabies: summarize the messages from `start` up to `end` where they stand, as
+    /// `/rewind N summarize-up-to` and `summarize-from` ask. The effects are the
+    /// usage, the conversation with the summary in place of those messages and the
+    /// completion notice; if the summary could not be made, the message saying so is.
+    pub async fn summarize_window<E: CompactionEffect>(
+        &self,
+        messages: &[Message],
+        start: usize,
+        end: usize,
+        emit: &Emitter,
+    ) -> std::result::Result<Vec<E>, E> {
+        let summarizable = Conversation::new_unvalidated(
+            messages[start..end]
+                .iter()
+                .filter(|message| !message.is_turn_context())
+                .cloned(),
+        )
+        .agent_visible_messages();
+        match summarize(
+            self.model.as_ref(),
+            Some(self.estimator.as_ref()),
+            &self.templates,
+            &summarizable,
+        )
+        .await
+        {
+            Ok(summary) => {
+                let compacted = window_compacted(messages, start, end, summary.message);
+                Ok(vec![
+                    E::record_usage(summary.usage),
+                    E::compact(compacted),
+                    E::from(emit.message(Message::assistant().with_system_notification(
+                        SystemNotificationType::InlineMessage,
+                        COMPACTION_COMPLETE_TEXT,
+                    ))),
+                ])
+            }
+            Err(error) => Err(E::from(emit.message(compaction_failure_message(&error)))),
+        }
     }
 }
 

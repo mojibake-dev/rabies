@@ -86,25 +86,12 @@ pub(super) fn compacted_conversation(
     compacted.extend(merged);
     // rabies: the skills the conversation loaded are loaded again after the
     // summary, the most recent five, unless the prompt issued again carries one.
-    let carried_by_prompt = prompt
-        .and_then(|index| {
-            messages[index]
-                .metadata
-                .operations
-                .as_ref()
-                .and_then(|operations| operations.get(SKILL_NOTE))
-        })
-        .map(|skills| skills.keys().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let mut restored: Vec<Message> = loaded_skills(&messages[..end])
-        .into_iter()
-        .rev()
-        .filter(|(name, _)| !carried_by_prompt.contains(name))
-        .take(MAX_RESTORED_SKILLS)
-        .map(|(name, text)| restored_skill(&name, &text, continuation_created))
-        .collect();
-    restored.reverse();
-    compacted.extend(restored);
+    let kept: &[Message] = prompt.map_or(&[], |index| &messages[index..=index]);
+    compacted.extend(restored_skills(
+        &messages[..end],
+        kept,
+        continuation_created,
+    ));
 
     if let Some(index) = prompt {
         let mut reissued = reissued(&messages[index]);
@@ -144,6 +131,62 @@ pub(super) fn compacted_conversation(
     }
 
     Conversation::new_unvalidated(compacted)
+}
+
+/// rabies: the messages from `start` up to `end` leave the model's context and the
+/// summary with its continuation stand in their place at `end`; the messages before
+/// `start` and from `end` on stay as they are. Storage reads messages back in creation
+/// order, so the messages kept after the summary are dated no earlier than it.
+pub(super) fn window_compacted(
+    messages: &[Message],
+    start: usize,
+    end: usize,
+    summary: Message,
+) -> Conversation {
+    let mut compacted: Vec<Message> = messages[..start].to_vec();
+    compacted.extend(messages[start..end].iter().map(|message| {
+        message
+            .clone()
+            .with_metadata(message.metadata.clone().with_agent_invisible())
+    }));
+    let continuation = Message::assistant()
+        .with_text(MANUAL_COMPACT_CONTINUATION_TEXT)
+        .with_metadata(MessageMetadata::agent_only());
+    let continuation_created = continuation.created;
+    let (merged, _issues) = merge_consecutive_messages(vec![summary, continuation]);
+    compacted.extend(merged);
+    compacted.extend(restored_skills(
+        &messages[start..end],
+        &messages[end..],
+        continuation_created,
+    ));
+    let mut latest = compacted.last().map_or(0, |message| message.created);
+    for message in &messages[end..] {
+        let mut kept = message.clone();
+        latest = latest.max(kept.created);
+        kept.created = latest;
+        compacted.push(kept);
+    }
+
+    Conversation::new_unvalidated(compacted)
+}
+
+/// rabies: the skills loaded in `messages` are loaded again after a summary, the
+/// most recent five, except those the messages still in the context carry.
+fn restored_skills(messages: &[Message], kept: &[Message], created: i64) -> Vec<Message> {
+    let carried: Vec<String> = loaded_skills(kept)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let mut restored: Vec<Message> = loaded_skills(messages)
+        .into_iter()
+        .rev()
+        .filter(|(name, _)| !carried.contains(name))
+        .take(MAX_RESTORED_SKILLS)
+        .map(|(name, text)| restored_skill(&name, &text, created))
+        .collect();
+    restored.reverse();
+    restored
 }
 
 /// The skill as the model last had it, marked so that a later compaction loads
@@ -357,6 +400,86 @@ mod tests {
         let cut = &texts[3];
         assert!(cut.ends_with("Call load_skill with the name carried to read it again."));
         assert!(!cut.contains(&long));
+    }
+
+    #[test]
+    fn a_window_of_the_conversation_is_summarized_where_it_stands() {
+        let mut messages = vec![
+            Message::user().with_text("kept before"),
+            Message::user().with_text("hidden first"),
+            skill_load("review", "HOT_SKILL_INSTRUCTION"),
+            Message::assistant().with_text("hidden reply"),
+            Message::user().with_text("kept after"),
+        ];
+        for (index, message) in messages.iter_mut().enumerate() {
+            message.created = 10 * (index as i64 + 1);
+        }
+        let mut summary = Message::user()
+            .with_text("summary")
+            .with_metadata(MessageMetadata::agent_only().with_compaction_summary());
+        summary.created = 100;
+        let restored_review = "The /review skill was loaded earlier in this conversation. Its instructions follow again, and still apply.\n\nHOT_SKILL_INSTRUCTION";
+
+        let up_to = window_compacted(&messages, 1, 4, summary.clone());
+        let texts: Vec<String> = up_to
+            .agent_visible_messages()
+            .iter()
+            .map(Message::as_concat_text)
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "kept before".to_owned(),
+                "summary".to_owned(),
+                MANUAL_COMPACT_CONTINUATION_TEXT.to_owned(),
+                restored_review.to_owned(),
+                "kept after".to_owned(),
+            ]
+        );
+        let kept = up_to
+            .messages()
+            .last()
+            .expect("the message kept after the summary");
+        let continuation = &up_to.messages()[up_to.messages().len() - 3];
+        assert!(
+            kept.created >= continuation.created,
+            "kept messages date no earlier than the summary"
+        );
+
+        let from = window_compacted(&messages, 1, 5, summary.clone());
+        let texts: Vec<String> = from
+            .agent_visible_messages()
+            .iter()
+            .map(Message::as_concat_text)
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "kept before".to_owned(),
+                "summary".to_owned(),
+                MANUAL_COMPACT_CONTINUATION_TEXT.to_owned(),
+                restored_review.to_owned(),
+            ]
+        );
+        assert_eq!(from.messages().len(), messages.len() + 3);
+        assert!(!from.messages()[3].is_agent_visible());
+
+        messages[4] = skill_load("review", "the skill as the kept prompt has it");
+        messages[4].created = 50;
+        let carried = window_compacted(&messages, 1, 4, summary);
+        assert_eq!(
+            carried.agent_visible_messages().len(),
+            4,
+            "a skill the kept messages still carry is not repeated"
+        );
+    }
+
+    fn skill_load(name: &str, text: &str) -> Message {
+        let mut message = Message::user().with_text(text);
+        message
+            .metadata
+            .set_operation_note(SKILL_NOTE, name, serde_json::Value::Null);
+        message
     }
 
     fn summary_clone() -> Message {

@@ -96,6 +96,11 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - `/rewind` lists the checkpoints.
   - `/rewind N` restores files and conversation to before prompt N.
   - `/rewind N code` and `/rewind N chat` restore only one of the two.
+  - `/rewind N summarize-up-to` summarizes the conversation before prompt N where
+    it stands, keeping what followed in the context; `/rewind N summarize-from`
+    summarizes it from prompt N on, keeping what came before. The semantics follow
+    the "Summarize up to here" and "Summarize from here" actions of
+    [Claude Code's checkpointing](https://code.claude.com/docs/en/checkpointing).
   - `/rewind undo` reverses the last rewind.
 
   The snapshot is of the directory, not of rabies's own edits, so changes made

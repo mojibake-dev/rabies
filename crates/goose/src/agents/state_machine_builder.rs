@@ -135,31 +135,14 @@ pub(crate) fn build_state_machine(
     let skills: Arc<dyn Operation<Session, GooseEffect> + '_> = Arc::new(
         SkillOperation::new(Arc::new(GooseSkillSource)).with_no_skills_help(NO_SKILLS_HELP),
     );
-    // Compaction precedes everything that reacts to an assistant reply, so it
-    // harvests the in-band summary before tool execution, steering, or turn-end
-    // logic sees it. Bang-shell turns never reach the model, so they go first.
-    // rabies: the checkpoint for `/rewind` is taken before anything in the turn can
-    // change a file, bang-shell commands included.
-    let mut operations: Vec<Arc<dyn Operation<Session, GooseEffect> + '_>> = vec![
-        Arc::new(CheckpointOperation::new(
-            session_manager.data_dir().join("checkpoints"),
-        )),
-        Arc::new(BangCommandOperation::new("shell", "command")),
-    ];
-    if !manages_own_context {
-        if let Some(decisions) = context_relevance {
-            operations.push(Arc::new(ContextRelevanceOperation::new(
-                decisions,
-                context_limit,
-                compaction_threshold,
-            )));
-        }
-        let mode = if standalone_compaction {
-            CompactionMode::Standalone
-        } else {
-            CompactionMode::InBand
-        };
-        operations.push(Arc::new(
+    let mode = if standalone_compaction {
+        CompactionMode::Standalone
+    } else {
+        CompactionMode::InBand
+    };
+    let templates = compaction_templates()?;
+    let compaction = (!manages_own_context).then(|| {
+        Arc::new(
             CompactionOperation::new(
                 Arc::new(GooseCompactionModel::new(
                     provider.clone(),
@@ -169,10 +152,32 @@ pub(crate) fn build_state_machine(
                 context_limit,
                 compaction_threshold,
             )
-            .with_templates(compaction_templates()?)
+            .with_templates(templates)
             .with_mode(mode)
             .with_compact_command(),
-        ));
+        )
+    });
+    // Compaction precedes everything that reacts to an assistant reply, so it
+    // harvests the in-band summary before tool execution, steering, or turn-end
+    // logic sees it. Bang-shell turns never reach the model, so they go first.
+    // rabies: the checkpoint for `/rewind` is taken before anything in the turn can
+    // change a file, bang-shell commands included.
+    let mut operations: Vec<Arc<dyn Operation<Session, GooseEffect> + '_>> = vec![
+        Arc::new(CheckpointOperation::new(
+            session_manager.data_dir().join("checkpoints"),
+            compaction.clone(),
+        )),
+        Arc::new(BangCommandOperation::new("shell", "command")),
+    ];
+    if let Some(compaction) = compaction {
+        if let Some(decisions) = context_relevance {
+            operations.push(Arc::new(ContextRelevanceOperation::new(
+                decisions,
+                context_limit,
+                compaction_threshold,
+            )));
+        }
+        operations.push(compaction);
     }
     let max_subagents = Config::global()
         .get_param::<NonZeroUsize>("GOOSE_MAX_CONCURRENT_SUBAGENTS")

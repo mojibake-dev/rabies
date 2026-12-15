@@ -620,6 +620,67 @@ async fn rewind_restores_files_and_conversation_and_can_be_undone() -> Result<()
 }
 
 #[tokio::test]
+async fn rewind_summarizes_part_of_the_conversation_where_it_stands() -> Result<()> {
+    let (base, api) = test_pipeline().await?;
+    let work = tempfile::tempdir()?;
+    let pipeline = base.new_user_session(work.path().to_path_buf()).await?;
+    api.on("first prompt").reply("first answer");
+    api.on("second prompt").reply("second answer");
+    pipeline.run(["first prompt"]).await?;
+    pipeline.run(["second prompt"]).await?;
+
+    // Up to the latest prompt: the first turn leaves the context, the second stays.
+    api.on("Please summarize the conversation history")
+        .reply("first turn summary");
+    let up_to = pipeline.run(["/rewind 1 summarize-up-to"]).await?;
+    up_to.assert_emitted("Compaction complete");
+    up_to.assert_message(-1, Agent, "summarized up to before the prompt");
+    up_to.assert_message(-1, Agent, "second prompt");
+    assert_eq!(api.call_count(), 3, "the summary is the only request made");
+    let visible = agent_text(&up_to);
+    assert!(visible.iter().any(|t| t.contains("first turn summary")));
+    assert!(visible.iter().any(|t| t.contains("second answer")));
+    assert!(!visible.iter().any(|t| t.contains("first answer")));
+    assert!(!visible.iter().any(|t| t.contains("first prompt")));
+
+    // From the first prompt on: what was kept before stays, the rest is summarized.
+    api.on("Please summarize the conversation history")
+        .reply("the rest summary");
+    let from = pipeline.run(["/rewind 2 summarize-from"]).await?;
+    from.assert_message(-1, Agent, "summarized from the prompt");
+    from.assert_message(-1, Agent, "first prompt");
+    let visible = agent_text(&from);
+    assert!(visible.iter().any(|t| t.contains("the rest summary")));
+    assert!(!visible.iter().any(|t| t.contains("first turn summary")));
+    assert!(!visible.iter().any(|t| t.contains("second answer")));
+
+    api.on("third prompt").reply("third answer");
+    let next = pipeline.run(["third prompt"]).await?;
+    next.assert_message(-1, Agent, "third answer");
+    let calls = api.calls();
+    let request = calls.last().expect("the request after both summaries");
+    assert!(request.input_contains("the rest summary"));
+    assert!(!request.input_contains("first answer"));
+    assert!(!request.input_contains("second answer"));
+
+    let earliest = pipeline.run(["/rewind 3 summarize-up-to"]).await?;
+    earliest.assert_message(-1, Agent, "Nothing to summarize before that prompt yet");
+    let nothing = pipeline.run(["/rewind 4 summarize-up-to"]).await?;
+    nothing.assert_message(-1, Agent, "is not a checkpoint number");
+    Ok(())
+}
+
+fn agent_text(result: &pipeline::TestRun) -> Vec<String> {
+    result
+        .conversation()
+        .messages()
+        .iter()
+        .filter(|message| message.is_agent_visible())
+        .map(|message| message.as_concat_text())
+        .collect()
+}
+
+#[tokio::test]
 async fn slash_commands_yield_or_fall_through_to_inference() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
 
