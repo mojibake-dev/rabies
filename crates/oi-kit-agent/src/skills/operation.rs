@@ -14,7 +14,7 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use rmcp::schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::{loaded_skill_context, skill_content_with_args};
+use super::{loaded_skill_context, skill_content_with_args, SKILL_NOTE};
 use crate::command::Command;
 use crate::operation::{
     applied, messages_since_kickoff, not_applicable, yielded_with, ConversationEffect, Emitter,
@@ -252,9 +252,12 @@ where
             )
         }
     };
-    let prompt = Message::user()
+    let mut prompt = Message::user()
         .with_text(loaded_skill_context(skill, &content))
         .with_visibility(false, true);
+    prompt
+        .metadata
+        .set_operation_note(SKILL_NOTE, &skill.name, serde_json::Value::Null);
     applied([
         E::from(hide_kickoff_from_agent(kickoff_message_id(conversation)?)),
         E::from(ConversationEffect::from(prompt)),
@@ -339,15 +342,25 @@ where
 
         let mut response = Message::user();
         for request in pending {
-            let arguments = request
-                .tool_call
+            let call = request.tool_call.as_ref().ok();
+            let arguments = call.and_then(|call| call.arguments.clone());
+            let whole_skill = arguments
                 .as_ref()
-                .ok()
-                .and_then(|call| call.arguments.clone());
+                .and_then(|args| args.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.contains('/'))
+                .map(str::to_string);
             let result = match self.load_skill(session, arguments).await {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                 Err(error) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
             };
+            if let Some(skill) = whole_skill.filter(|_| result.is_error != Some(true)) {
+                response.metadata.set_operation_note(
+                    SKILL_NOTE,
+                    &skill,
+                    serde_json::json!(request.id),
+                );
+            }
             response.add_tool_response_with_metadata(
                 request.id.clone(),
                 Ok(result),

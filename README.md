@@ -133,6 +133,8 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   or the user may have changed it, and says to read it again. After the context is
   compacted, the five most recent of them go back into it as they are on disk, each cut
   at 400 lines or 16 KB, so the model goes on editing without reading them again.
+  The skills it had loaded go back in as well, the five most recent with the text the
+  model was given, so a long task keeps its instructions across the summary.
   The tool calls of a turn run at the same time; `write`, `edit` and `splice` take
   turns, so two edits made together to one file both land.
 - **An answer cut by the output limit resumes.** When the model stops at its output

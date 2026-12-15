@@ -227,8 +227,9 @@ impl EffectHandler<Session, GooseEffect> for TurnRuntime<'_> {
 /// Clients swap in the replaced history, so it includes what the same batch appends
 /// after the replacement; those messages were already shown live and would otherwise
 /// vanish (a `/clear` would leave nothing).
-/// rabies: the files put back after a compaction follow its summary and the continuation
-/// that answers it, ahead of the prompt the turn issues again.
+/// rabies: the files put back after a compaction follow its summary, the continuation
+/// that answers it and the skills loaded again, ahead of the prompt the turn issues
+/// again.
 fn restore_after_summary(conversation: &mut Conversation, mut restored: Message) {
     restored.id = Some(format!("msg_{}", uuid::Uuid::new_v4()));
     let at = conversation
@@ -238,11 +239,24 @@ fn restore_after_summary(conversation: &mut Conversation, mut restored: Message)
         .map_or_else(
             || conversation.messages().len(),
             |at| {
-                let continuations = conversation.messages()[at + 1..]
+                let messages = &conversation.messages()[at + 1..];
+                let continuations = messages
                     .iter()
                     .take_while(|message| message.role == rmcp::model::Role::Assistant)
                     .count();
-                at + 1 + continuations
+                let skills = messages[continuations..]
+                    .iter()
+                    .take_while(|message| {
+                        message
+                            .metadata
+                            .operations
+                            .as_ref()
+                            .is_some_and(|operations| {
+                                operations.contains_key(oi_kit_agent::skills::SKILL_NOTE)
+                            })
+                    })
+                    .count();
+                at + 1 + continuations + skills
             },
         );
     conversation.messages_mut().insert(at, restored);
