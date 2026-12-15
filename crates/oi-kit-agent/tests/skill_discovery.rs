@@ -22,6 +22,29 @@ fn write_skill(dir: &Path, name: &str) -> anyhow::Result<()> {
 }
 
 #[test]
+fn a_skill_without_a_name_takes_its_folders_name() -> anyhow::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("skills");
+    for (folder, frontmatter) in [
+        ("thing", "description: No name\n"),
+        ("blank", "name: \"\"\ndescription: An empty name\n"),
+        ("named", "name: given\ndescription: A name of its own\n"),
+    ] {
+        let dir = root.join(folder);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("SKILL.md"), format!("---\n{frontmatter}---\nBody"))?;
+    }
+
+    let mut names: Vec<String> = discover_skills([skill_root(&root, false)])
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["blank", "given", "thing"]);
+    Ok(())
+}
+
+#[test]
 fn skips_dot_directories_below_an_explicit_root() -> anyhow::Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().join(".skills");

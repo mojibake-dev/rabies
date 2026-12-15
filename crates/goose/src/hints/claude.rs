@@ -134,6 +134,79 @@ fn globs(text: &str) -> Option<Vec<String>> {
     (!globs.is_empty()).then_some(globs)
 }
 
+/// Whether `file` is one of Claude Code's instruction files: a `CLAUDE.md` (in a folder,
+/// under `.claude/`, or the user's), a `CLAUDE.local.md`, or a rule.
+pub(crate) fn is_instruction_file(file: &Path) -> bool {
+    matches!(
+        file.file_name().and_then(|name| name.to_str()),
+        Some("CLAUDE.md" | "CLAUDE.local.md")
+    ) || is_rule(file)
+}
+
+/// `text` without its HTML comments, `<!-- ... -->` on one line or across several: in
+/// Claude Code's instruction files they are notes for people, not for the model. A fenced
+/// code block (``` or ~~~) is left as it is, comments and all. A line that held only a
+/// comment goes, line break and all.
+pub(crate) fn strip_html_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut fence: Option<&str> = None;
+    let mut in_comment = false;
+    for line in text.split_inclusive('\n') {
+        if !in_comment {
+            let marker = ["```", "~~~"]
+                .into_iter()
+                .find(|marker| line.trim_start().starts_with(marker));
+            match (fence, marker) {
+                (Some(open), Some(close)) if open == close => {
+                    fence = None;
+                    out.push_str(line);
+                    continue;
+                }
+                (Some(_), _) => {
+                    out.push_str(line);
+                    continue;
+                }
+                (None, Some(open)) => {
+                    fence = Some(open);
+                    out.push_str(line);
+                    continue;
+                }
+                (None, None) => {}
+            }
+        }
+        let mut kept = String::new();
+        let mut rest = line;
+        loop {
+            if in_comment {
+                match rest.split_once("-->") {
+                    Some((_, after)) => {
+                        rest = after;
+                        in_comment = false;
+                    }
+                    None => break,
+                }
+            } else {
+                match rest.split_once("<!--") {
+                    Some((before, after)) => {
+                        kept.push_str(before);
+                        rest = after;
+                        in_comment = true;
+                    }
+                    None => {
+                        kept.push_str(rest);
+                        break;
+                    }
+                }
+            }
+        }
+        if kept.len() != line.len() && kept.trim().is_empty() {
+            continue;
+        }
+        out.push_str(&kept);
+    }
+    out
+}
+
 /// Whether `file` is a rule, for the heading it is shown under.
 pub(crate) fn is_rule(file: &Path) -> bool {
     file.starts_with(user_rules_dir()) || file.ancestors().any(|dir| dir.ends_with(".claude/rules"))
@@ -143,6 +216,49 @@ pub(crate) fn is_rule(file: &Path) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn html_comments_go_and_code_fences_keep_theirs() {
+        let text = "# Notes\n\
+                    Keep this. <!-- one-line note -->Keep that.\n\
+                    <!-- a whole line -->\n\
+                    <!--\n\
+                    three lines\n\
+                    -->\n\
+                    After.\n\
+                    ```html\n\
+                    <!-- shown as code -->\n\
+                    ```\n\
+                    End.\n";
+        assert_eq!(
+            strip_html_comments(text),
+            "# Notes\nKeep this. Keep that.\nAfter.\n```html\n<!-- shown as code -->\n```\nEnd.\n"
+        );
+        assert_eq!(strip_html_comments("no comments\n"), "no comments\n");
+    }
+
+    #[test]
+    fn comments_are_stripped_from_claude_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("CLAUDE.md");
+        let agents = dir.path().join("AGENTS.md");
+        fs::write(&claude, "Do this.\n<!-- for people -->\n").unwrap();
+        fs::write(&agents, "Do this.\n<!-- for people -->\n").unwrap();
+        let read = |file: &Path| {
+            crate::hints::import_files::read_referenced_files(
+                file,
+                dir.path(),
+                &mut std::collections::HashSet::new(),
+                0,
+                &ignore::gitignore::Gitignore::empty(),
+            )
+        };
+        assert!(!read(&claude).contains("for people"), "{}", read(&claude));
+        assert!(read(&agents).contains("for people"), "{}", read(&agents));
+        assert!(is_instruction_file(
+            &dir.path().join(".claude/rules/style.md")
+        ));
+    }
 
     #[test]
     fn rules_read_their_scope_from_frontmatter() {

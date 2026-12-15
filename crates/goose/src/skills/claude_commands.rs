@@ -7,7 +7,7 @@ use crate::sources::parse_frontmatter;
 use goose_acp_types::custom_requests::{SourceEntry, SourceType};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// The fields a command's frontmatter has that a skill uses. Claude Code puts them at
@@ -21,14 +21,29 @@ struct Frontmatter {
     argument_hint: Option<String>,
 }
 
-/// The project's commands, then the user's.
+/// The project's commands, then the user's. The project's are read from the working
+/// directory and each folder above it up to the git root, as Claude Code finds them, and
+/// where two share a name the one nearest the working directory wins. A folder reached
+/// twice (the home directory inside the project, say) is read once.
 pub(super) fn discover(working_dir: Option<&Path>) -> Vec<SourceEntry> {
-    let project = working_dir.map(|wd| (wd.join(".claude").join("commands"), false));
-    let user = dirs::home_dir().map(|home| (home.join(".claude").join("commands"), true));
-    project
+    use crate::hints::load_hints::{find_git_root, get_local_directories};
+    let project = working_dir
+        .map(|wd| {
+            let mut dirs = get_local_directories(find_git_root(wd), wd);
+            dirs.reverse();
+            dirs
+        })
+        .unwrap_or_default()
         .into_iter()
+        .map(|dir| (dir.join(".claude").join("commands"), false));
+    let user = dirs::home_dir().map(|home| (home.join(".claude").join("commands"), true));
+    let mut read = HashSet::new();
+    let mut names = HashSet::new();
+    project
         .chain(user)
+        .filter(|(dir, _)| read.insert(dir.canonicalize().unwrap_or_else(|_| dir.clone())))
         .flat_map(|(dir, global)| scan(&dir, global))
+        .filter(|command| names.insert(command.name.clone()))
         .collect()
 }
 
@@ -104,6 +119,37 @@ fn read(path: &Path, global: bool) -> Option<SourceEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_are_found_up_to_the_git_root_and_the_nearest_wins() {
+        let outer = tempfile::tempdir().unwrap();
+        let repo = outer.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let sub = repo.join("sub");
+        let write = |dir: &Path, name: &str, text: &str| {
+            let commands = dir.join(".claude").join("commands");
+            std::fs::create_dir_all(&commands).unwrap();
+            std::fs::write(commands.join(name), text).unwrap();
+        };
+        write(
+            outer.path(),
+            "above-the-repo.md",
+            "Above the git root: not read.",
+        );
+        write(&repo, "shared.md", "From the root.");
+        write(&repo, "rooted.md", "Only at the root.");
+        write(&sub, "shared.md", "From the subdirectory.");
+        write(&sub, "local.md", "Only here.");
+
+        let found: HashMap<String, SourceEntry> = discover(Some(&sub))
+            .into_iter()
+            .map(|command| (command.name.clone(), command))
+            .collect();
+        assert_eq!(found["shared"].content, "From the subdirectory.");
+        assert_eq!(found["local"].content, "Only here.");
+        assert_eq!(found["rooted"].content, "Only at the root.");
+        assert!(!found.contains_key("above-the-repo"));
+    }
 
     #[test]
     fn commands_are_found_with_their_frontmatter_or_without_any() {

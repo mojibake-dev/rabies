@@ -518,6 +518,12 @@ fn read_referenced_files_with_budget(
             return String::new();
         }
     };
+    // rabies: Claude Code's instruction files lose their HTML comments, as there.
+    let content = if super::claude::is_instruction_file(&safe_file_path) {
+        super::claude::strip_html_comments(&content)
+    } else {
+        content
+    };
 
     expand_file_content(
         &content,

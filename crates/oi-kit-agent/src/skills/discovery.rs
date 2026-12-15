@@ -67,15 +67,23 @@ fn parse_skill_content(
         }
     };
 
+    // rabies: a skill without a name takes its folder's name, as in Claude Code.
+    let folder = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty());
     let name = match metadata.name.filter(|n| !n.is_empty()) {
         Some(n) => n,
-        None => {
-            warn!(
-                "Skill at '{}' is missing a required 'name' in frontmatter, skipping",
-                path.display()
-            );
-            return None;
-        }
+        None => match folder {
+            Some(folder) => folder.to_string(),
+            None => {
+                warn!(
+                    "Skill at '{}' has no 'name' in frontmatter and no folder name, skipping",
+                    path.display()
+                );
+                return None;
+            }
+        },
     };
 
     if name.contains('/') {

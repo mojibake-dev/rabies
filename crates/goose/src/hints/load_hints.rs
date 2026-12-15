@@ -108,7 +108,7 @@ pub fn read_subdirectory_hints(files: &[PathBuf], working_dir: &Path) -> String 
         .join("\n")
 }
 
-fn find_git_root(start_dir: &Path) -> Option<&Path> {
+pub(crate) fn find_git_root(start_dir: &Path) -> Option<&Path> {
     let mut check_dir = start_dir;
 
     loop {
@@ -125,7 +125,7 @@ fn find_git_root(start_dir: &Path) -> Option<&Path> {
     None
 }
 
-fn get_local_directories(git_root: Option<&Path>, cwd: &Path) -> Vec<PathBuf> {
+pub(crate) fn get_local_directories(git_root: Option<&Path>, cwd: &Path) -> Vec<PathBuf> {
     match git_root {
         Some(git_root) => {
             let mut directories = Vec::new();
