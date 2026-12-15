@@ -44,6 +44,9 @@ const DEFAULT_MAX_DELEGATION_DEPTH: usize = 2;
 /// Upper bound on the subagents one `orchestrate` plan may create, across all stages.
 const MAX_PIPELINE_SUBAGENTS: usize = 50;
 
+/// rabies: the most voters a voting stage may put on one output.
+const MAX_VOTES: usize = 3;
+
 fn kind_plural(kind: SourceType) -> &'static str {
     match kind {
         SourceType::Subrecipe => "Subrecipes",
@@ -87,6 +90,9 @@ pub struct StageParams {
     pub each: Option<String>,
     /// rabies: `worktree` gives each subagent of the stage its own git worktree.
     pub isolation: Option<String>,
+    /// rabies: on an `each` stage, how many voters judge every output of the stage
+    /// before it (2 or 3); the pipeline counts their verdicts.
+    pub votes: Option<usize>,
 }
 
 const DEFAULT_RESUME_INSTRUCTIONS: &str = "Continue the task from where you left off.";
@@ -364,16 +370,22 @@ fn delegated_result(text: String, subagent_id: &str) -> CallToolResult {
 }
 
 /// The instructions for every subagent of a plan, stage by stage. An `each` stage
-/// gets one copy of its instructions per subagent in the stage before it.
+/// gets one copy of its instructions per output of the stage before it, or `votes`
+/// copies per output when it votes; a voting stage still has one output per input.
 fn pipeline_shape(stages: &[StageParams]) -> Result<Vec<Vec<String>>, String> {
     if stages.is_empty() {
         return Err("'stages' must not be empty".to_string());
     }
     let mut shape: Vec<Vec<String>> = Vec::new();
+    let mut outputs: Option<usize> = None;
     for stage in stages {
-        let tasks = match (&stage.tasks, &stage.each, shape.last()) {
+        let votes = stage_votes(stage)?;
+        let tasks = match (&stage.tasks, &stage.each, outputs) {
             (Some(tasks), None, _) if !tasks.is_empty() => tasks.clone(),
-            (None, Some(each), Some(previous)) => vec![each.clone(); previous.len()],
+            (None, Some(each), Some(items)) if votes > 1 => {
+                vec![voter_task(each, votes); items * votes]
+            }
+            (None, Some(each), Some(items)) => vec![each.clone(); items],
             (None, Some(_), None) => {
                 return Err(format!(
                     "stage '{}': the first stage needs 'tasks'; 'each' maps over a previous stage",
@@ -387,6 +399,7 @@ fn pipeline_shape(stages: &[StageParams]) -> Result<Vec<Vec<String>>, String> {
                 ))
             }
         };
+        outputs = Some(tasks.len() / votes);
         shape.push(tasks);
     }
     let total: usize = shape.iter().map(Vec::len).sum();
@@ -401,6 +414,34 @@ fn pipeline_shape(stages: &[StageParams]) -> Result<Vec<Vec<String>>, String> {
 /// The subagent sessions an `orchestrate` call has created so far. If the call errors,
 /// is cancelled, or is dropped (the user stopped the turn) before the plan is handed off,
 /// they are deleted: nothing would ever run them.
+/// rabies: the voters a stage puts on each output: 1 unless an `each` stage asks for
+/// 2 or 3.
+fn stage_votes(stage: &StageParams) -> Result<usize, String> {
+    match stage.votes {
+        None | Some(1) => Ok(1),
+        Some(_) if stage.each.is_none() => Err(format!(
+            "stage '{}': 'votes' goes with 'each', which gives the voters one output each",
+            stage.name
+        )),
+        Some(votes) if (2..=MAX_VOTES).contains(&votes) => Ok(votes),
+        Some(votes) => Err(format!(
+            "stage '{}': 'votes' is 2 or {MAX_VOTES}, not {votes}",
+            stage.name
+        )),
+    }
+}
+
+/// A voter's task: the stage's instructions, that others judge the same input, and the
+/// line per item the pipeline counts.
+fn voter_task(each: &str, votes: usize) -> String {
+    format!(
+        "{each}\n\nYou are one of {votes} voters judging this same input independently; for \
+         each item the majority decides. End your answer with one line per item you judged, \
+         exactly `VERDICT <id>: <WORD>`: <id> is the item's id in the input, and <WORD> is one \
+         of the verdict words above, in capitals."
+    )
+}
+
 struct PlanSetup {
     sessions: std::sync::Arc<crate::session::SessionManager>,
     created: Vec<String>,
@@ -426,6 +467,12 @@ impl Drop for PlanSetup {
         });
     }
 }
+
+const VOTES_DESCRIPTION: &str = "On an `each` stage: independent voters per output of the \
+     previous stage. Name the verdict words in `each` (e.g. SUPPORTED, WEAK, UNSUPPORTED) and \
+     give items ids in the previous stage's output; each voter ends with `VERDICT <id>: <WORD>` \
+     lines. With 3, the third voter runs only where the first two disagree. The next stage gets \
+     one result per output: the verdict per item (a majority, or SPLIT) and each voter's reasons.";
 
 const ISOLATION_DESCRIPTION: &str = "`worktree` runs each subagent in its own git worktree on a \
      new branch made from HEAD, so parallel subagents can edit the same files. Uncommitted \
@@ -471,6 +518,39 @@ mod orchestrate_tests {
             tasks: tasks.map(|t| t.iter().map(|s| s.to_string()).collect()),
             each: each.map(str::to_string),
             isolation: None,
+            votes: None,
+        }
+    }
+
+    #[test]
+    fn a_voting_stage_has_one_output_per_input() {
+        let mut verify = stage("verify", None, Some("Verdicts: TRUE or FALSE."));
+        verify.votes = Some(3);
+        let shape = pipeline_shape(&[
+            stage("find", Some(&["a", "b"]), None),
+            verify,
+            stage("fix", None, Some("fix it")),
+        ])
+        .unwrap();
+        assert_eq!(shape.iter().map(Vec::len).collect::<Vec<_>>(), [2, 6, 2]);
+        assert!(shape[1][0].contains("one of 3 voters"));
+        assert!(shape[1][0].contains("`VERDICT <id>: <WORD>`"));
+    }
+
+    #[test]
+    fn votes_go_on_each_stages_and_stop_at_three() {
+        let mut on_tasks = stage("find", Some(&["a"]), None);
+        on_tasks.votes = Some(2);
+        assert!(pipeline_shape(&[on_tasks])
+            .unwrap_err()
+            .contains("goes with 'each'"));
+        for votes in [0, 4] {
+            let mut verify = stage("verify", None, Some("check"));
+            verify.votes = Some(votes);
+            let plan = [stage("find", Some(&["a"]), None), verify];
+            assert!(pipeline_shape(&plan)
+                .unwrap_err()
+                .contains("'votes' is 2 or 3"));
         }
     }
 
@@ -759,6 +839,12 @@ impl SummonClient {
                                 "type": "string",
                                 "enum": ["none", "worktree"],
                                 "description": ISOLATION_DESCRIPTION
+                            },
+                            "votes": {
+                                "type": "integer",
+                                "minimum": 2,
+                                "maximum": MAX_VOTES,
+                                "description": VOTES_DESCRIPTION
                             }
                         }
                     }
@@ -791,7 +877,8 @@ impl SummonClient {
                  - `each`: one subagent per output of the previous stage, given only that output\n\n\
                  Patterns:\n\
                  - Fan out, then merge: research (tasks) -> report (tasks: [\"merge into one answer\"])\n\
-                 - Find, then verify: find (tasks) -> verify (each: \"try to disprove this\") -> report (tasks: [\"keep what survived\"])\n\n\
+                 - Find, then verify: find (tasks) -> verify (each: \"try to disprove this\") -> report (tasks: [\"keep what survived\"])\n\
+                 - Find, then vote: the same with `votes: 3` on verify, so a majority of independent voters decides each item\n\n\
                  At most {MAX_PIPELINE_SUBAGENTS} subagents per plan. Subagents cannot coordinate: \
                  partition files so no two write the same one, or give a writing stage \
                  `isolation: \"worktree\"` and merge the branches it reports. Use `delegate` for a \
@@ -1215,6 +1302,7 @@ impl SummonClient {
             stages.push(StagePlan {
                 name: stage.name.clone(),
                 each: stage.each.is_some(),
+                votes: stage_votes(stage)?,
                 subagents,
             });
         }

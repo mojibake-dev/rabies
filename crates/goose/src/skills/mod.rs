@@ -466,21 +466,44 @@ fn discover_skills_with_config(working_dir: Option<&Path>, config: &Config) -> V
         }
     }
 
-    for content in builtin::get_all() {
-        if let Some(source) = parse_skill_content(content, &PathBuf::new(), true, true) {
-            if !seen.contains(&source.name) {
-                seen.insert(source.name.clone());
-                let path = format!("builtin://skills/{}", source.name);
-                sources.push(SourceEntry {
-                    source_type: SourceType::BuiltinSkill,
-                    path,
-                    ..source
-                });
-            }
-        }
-    }
+    let builtins = builtin::get_all()
+        .into_iter()
+        .filter_map(|content| parse_skill_content(content, &PathBuf::new(), true, true))
+        .map(|source| SourceEntry {
+            source_type: SourceType::BuiltinSkill,
+            path: format!("builtin://skills/{}", source.name),
+            ..source
+        });
+    add_builtins(&mut sources, builtins);
 
     sources
+}
+
+/// rabies: adds the built-in skills. A built-in is rabies's own take on its name, written
+/// for rabies's tools, so it replaces a skill of that name from Claude Code's directories
+/// (written for Claude Code's tools, such as Anthropic's deep-research skill synced from
+/// claude.ai), as rabies's own instruction files come before Claude Code's. A skill in
+/// rabies's own directories still overrides a built-in.
+fn add_builtins(sources: &mut Vec<SourceEntry>, builtins: impl IntoIterator<Item = SourceEntry>) {
+    for builtin in builtins {
+        match sources
+            .iter()
+            .position(|source| source.name == builtin.name)
+        {
+            None => sources.push(builtin),
+            Some(index) if from_claude_code(Path::new(&sources[index].path)) => {
+                sources[index] = builtin;
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+/// Whether a skill or command lives in one of Claude Code's directories.
+fn from_claude_code(path: &Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str() == ".claude")
+        || path.starts_with(Paths::claude_home_dir())
 }
 
 pub fn list_installed_skills(working_dir: Option<&Path>) -> Vec<SourceEntry> {
@@ -535,6 +558,53 @@ mod tests {
         assert!(!skill.global);
         assert!(!skill.writable);
         assert_path_rejected_by_source_crud(&skill.path, &skill.name, skill_dir);
+    }
+
+    #[test]
+    fn a_builtin_replaces_a_claude_code_skill_of_its_name_but_not_a_rabies_one() {
+        let skill = |name: &str, path: &str| SourceEntry {
+            source_type: SourceType::Skill,
+            name: name.to_string(),
+            description: format!("{name} at {path}"),
+            content: String::new(),
+            path: path.to_string(),
+            global: true,
+            writable: true,
+            supporting_files: Vec::new(),
+            properties: std::collections::HashMap::new(),
+        };
+        let builtin = |name: &str| SourceEntry {
+            source_type: SourceType::BuiltinSkill,
+            path: format!("builtin://skills/{name}"),
+            ..skill(name, "")
+        };
+        let mut sources = vec![
+            skill(
+                "deep-research",
+                "/home/u/.claude/skills/synced/x/deep-research",
+            ),
+            skill("ultra", "/home/u/.agents/skills/ultra"),
+        ];
+        add_builtins(
+            &mut sources,
+            [
+                builtin("deep-research"),
+                builtin("ultra"),
+                builtin("web-search"),
+            ],
+        );
+        let kinds: Vec<_> = sources
+            .iter()
+            .map(|s| (s.name.as_str(), s.source_type == SourceType::BuiltinSkill))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("deep-research", true),
+                ("ultra", false),
+                ("web-search", true)
+            ]
+        );
     }
 
     fn builtin_goose_doc_guide_skill() -> SourceEntry {

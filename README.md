@@ -97,7 +97,17 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   and the subagents within a stage run in parallel. Each stage gets the outputs of
   the stage before it. No model turn decides what runs next, and the parent hears
   back once, after the last stage. Subagents may delegate one level further down.
+  An `each` stage can vote (`votes: 2` or `3`), as the panels of Claude Code's
+  security scan workflow do: independent voters judge each output, the third only
+  where the first two disagree, and the pipeline counts their `VERDICT <id>: <WORD>`
+  lines itself, so the next stage gets a verdict per item (a majority, or SPLIT).
   The `/ultra` and `/deep-research` skills are built on it.
+- **`/deep-research <question>`** follows Claude Code's command of that name: it
+  splits the question into angles, researches each from the web in parallel, has
+  three voters check every claim against its source, and writes a cited report
+  from what survived. Outside plan mode it saves `reports/<title>.md`; in plan mode
+  the report comes back in the reply. Any skill runs as `/name args`, as in Claude
+  Code.
 - **Worktree isolation.** `isolation: "worktree"` on `delegate`, or on an
   `orchestrate` stage, gives each subagent its own git worktree. The worktree lives at
   `.rabies/worktrees/<id>`, on a new branch `rabies/<id>` made from `HEAD`, so
@@ -288,7 +298,11 @@ more than 20,000 files.
   follows its [memory docs](https://code.claude.com/docs/en/memory).
 - **`orchestrate`** is a workflow in the sense of Anthropic's
   [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents).
-  The code fixes the order of steps, not a model.
+  The code fixes the order of steps, not a model. Its votes follow the panel in
+  Anthropic's published `claude-security` scan workflow (up to three voters, a
+  quorum of two, the count done in code), and `/deep-research` follows the
+  [bundled workflow](https://code.claude.com/docs/en/workflows#bundled-workflows) of
+  that name and Anthropic's deep-research skill: concepts, not code.
 - **Peer messaging** writes the line format Claude Code 2.1.224 uses for
   cross-session messages. That format is undocumented and was read off the wire, so
   a Claude Code update can break it.

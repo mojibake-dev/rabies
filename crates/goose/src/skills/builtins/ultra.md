@@ -19,7 +19,11 @@ directories, read the README or entry points. Do not start doing the task yourse
   `research (tasks: one per area) -> report (tasks: ["merge into one answer"])`
 - **Find, then verify.** Anything where false positives cost the user: bug hunts,
   audits, claims about the code:
-  `find (tasks) -> verify (each: "try to disprove this; say CONFIRMED or REFUTED and why") -> report (tasks: ["keep only what was confirmed"])`
+  `find (tasks) -> verify (each: "try to disprove each finding; verdict words CONFIRMED or REFUTED, with why", votes: 3) -> report (tasks: ["keep only what the vote confirmed"])`.
+  Number the findings (F1, F2, ...) in the find tasks so the voters can name them.
+  With `votes: 3` a third voter runs only where the first two disagree, and the report
+  stage gets each output's verdicts already counted. Drop `votes` when the budget is
+  tight; one verifier per output is still a check.
 - **Change, then review.** Edits across many files:
   `change (tasks: one per file group, isolation: "worktree") -> review (each: "review this branch for bugs") -> report`
 
@@ -40,7 +44,8 @@ first if the subagents need uncommitted changes.
 ## 4. Mind the budget
 
 Each subagent is a full agent run. Stay well under the 50-subagent limit; a
-`verify` stage doubles the count of the stage before it. Pass `model` to send
+`verify` stage doubles the count of the stage before it, and `votes: 3` makes that
+up to three verifiers per output (the plan reserves all three). Pass `model` to send
 cheap stages (searching, verifying) to a cheaper model when the user has one.
 Subagents may delegate one level further themselves; do not plan on it.
 

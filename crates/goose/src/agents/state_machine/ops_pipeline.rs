@@ -2,6 +2,11 @@
 //! each stage fed the outputs of the stage before it. The plan is fixed when the tool
 //! call returns, so no model turn decides what runs next; the parent hears back once,
 //! with a report, after the last stage.
+//!
+//! rabies: an `each` stage may vote, as Claude Code's security scan panels do: several
+//! voters judge each output of the stage before it, the first two first and a third only
+//! where they disagree, and the pipeline counts their `VERDICT <id>: <WORD>` lines itself.
+//! The stage hands on one result per output: the verdict per item, then the voters' reasons.
 
 use std::num::NonZeroUsize;
 
@@ -48,7 +53,15 @@ pub(crate) struct StagePlan {
     /// Otherwise every subagent in the stage is given all of them.
     #[serde(default)]
     pub each: bool,
+    /// rabies: voters per output of the previous stage, in a row in `subagents`; 1 when
+    /// the stage does not vote. A voting stage hands on one result per output.
+    #[serde(default = "one_vote")]
+    pub votes: usize,
     pub subagents: Vec<String>,
+}
+
+fn one_vote() -> usize {
+    1
 }
 
 type Results = Vec<(String, SubagentOutcome)>;
@@ -87,6 +100,11 @@ impl PipelineOperation {
         let mut done: Vec<Results> = Vec::new();
         for (index, stage) in plan.stages.iter().enumerate() {
             let previous = index.checked_sub(1).map(|i| (&plan.stages[i], &done[i]));
+            if let (true, Some((before, inputs))) = (stage.votes > 1, previous) {
+                let results = self.vote(parent, stage, before, inputs, emit).await;
+                done.push(results);
+                continue;
+            }
             // Built into a Vec rather than a lazy map: a closure inside the stream
             // trips async_trait's Send check ("FnOnce is not general enough").
             let mut runs = Vec::with_capacity(stage.subagents.len());
@@ -103,6 +121,74 @@ impl PipelineOperation {
             done.push(results);
         }
         done
+    }
+
+    /// rabies: a voting stage. Each output of the stage before gets its first `quorum`
+    /// voters, then the rest only where those did not agree on every item. The stage's
+    /// results are one per output: the count, then what each voter said.
+    async fn vote(
+        &self,
+        parent: &Session,
+        stage: &StagePlan,
+        before: &StagePlan,
+        inputs: &Results,
+        emit: &Emitter,
+    ) -> Results {
+        let votes = stage.votes;
+        let quorum = quorum(votes);
+        let outputs = stage.subagents.len() / votes;
+        let mut ballots: Vec<Results> = vec![Vec::new(); outputs];
+        let first: Vec<(usize, usize)> = (0..outputs)
+            .flat_map(|output| (0..quorum).map(move |seat| (output, seat)))
+            .collect();
+        for (output, ballot) in self
+            .ballots(parent, stage, before, inputs, first, emit)
+            .await
+        {
+            ballots[output].push(ballot);
+        }
+        let rest: Vec<(usize, usize)> = (0..outputs)
+            .filter(|&output| !settled(&ballots[output], quorum))
+            .flat_map(|output| (quorum..votes).map(move |seat| (output, seat)))
+            .collect();
+        for (output, ballot) in self
+            .ballots(parent, stage, before, inputs, rest, emit)
+            .await
+        {
+            ballots[output].push(ballot);
+        }
+        ballots
+            .iter()
+            .enumerate()
+            .map(|(output, ballots)| tally(before, output, ballots, votes))
+            .collect()
+    }
+
+    /// Runs the voters in `seats` (output, seat) in parallel, each given its output.
+    async fn ballots(
+        &self,
+        parent: &Session,
+        stage: &StagePlan,
+        before: &StagePlan,
+        inputs: &Results,
+        seats: Vec<(usize, usize)>,
+        emit: &Emitter,
+    ) -> Vec<(usize, (String, SubagentOutcome))> {
+        let mut runs = Vec::with_capacity(seats.len());
+        for &(output, seat) in &seats {
+            let id = &stage.subagents[output * stage.votes + seat];
+            let input = stage_input(stage, before, inputs, output);
+            runs.push(self.run_one(parent, id, Some(input), emit));
+        }
+        let results: Results = stream::iter(runs)
+            .buffered(self.max_concurrency.get())
+            .collect()
+            .await;
+        seats
+            .into_iter()
+            .map(|(output, _)| output)
+            .zip(results)
+            .collect()
     }
 
     async fn run_one(
@@ -349,6 +435,159 @@ fn stage_input(
     Ok(text)
 }
 
+/// rabies: the matching votes a verdict needs: a majority of the stage's voters.
+fn quorum(votes: usize) -> usize {
+    votes / 2 + 1
+}
+
+/// A voter's `VERDICT <id>: <WORD>` lines, in order, the last word kept for an id given
+/// twice. Markdown around a line (a bullet, bold, a code span) is ignored.
+fn verdicts(text: &str) -> Vec<(String, String)> {
+    let decoration = |c: char| c.is_whitespace() || "-*>`_#".contains(c);
+    let mut found: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim_start_matches(decoration).strip_prefix("VERDICT") else {
+            continue;
+        };
+        let Some((id, word)) = rest
+            .strip_prefix(char::is_whitespace)
+            .and_then(|rest| rest.split_once(':'))
+        else {
+            continue;
+        };
+        let id = id.trim().trim_matches(|c: char| "[]*`_".contains(c)).trim();
+        let word: String = word
+            .trim_start_matches(decoration)
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic() || *c == '_' || *c == '-')
+            .collect::<String>()
+            .to_ascii_uppercase();
+        if id.is_empty() || id.contains(char::is_whitespace) || word.is_empty() {
+            continue;
+        }
+        match found.iter_mut().find(|(known, _)| known == id) {
+            Some(entry) => entry.1 = word,
+            None => found.push((id.to_string(), word)),
+        }
+    }
+    found
+}
+
+/// Each item's verdicts across the ballots that finished: the item's id, then each word
+/// with how many voters gave it, most first.
+type Count = Vec<(String, Vec<(String, usize)>)>;
+
+fn count(ballots: &Results) -> Count {
+    let mut counts: Count = Vec::new();
+    for (_, outcome) in ballots {
+        let SubagentOutcome::Completed(output) = outcome else {
+            continue;
+        };
+        for (id, word) in verdicts(&readable_output(output)) {
+            let index = match counts.iter().position(|(known, _)| *known == id) {
+                Some(index) => index,
+                None => {
+                    counts.push((id, Vec::new()));
+                    counts.len() - 1
+                }
+            };
+            let words = &mut counts[index].1;
+            match words.iter_mut().find(|(known, _)| *known == word) {
+                Some(entry) => entry.1 += 1,
+                None => words.push((word, 1)),
+            }
+        }
+    }
+    for (_, words) in &mut counts {
+        words.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    }
+    counts
+}
+
+/// The word `quorum` voters agreed on, if any.
+fn verdict(words: &[(String, usize)], quorum: usize) -> Option<&str> {
+    words
+        .iter()
+        .find(|(_, votes)| *votes >= quorum)
+        .map(|(word, _)| word.as_str())
+}
+
+/// Whether the ballots so far decide every item, so the remaining voters need not run.
+/// Ballots with no verdict at all decide nothing.
+fn settled(ballots: &Results, quorum: usize) -> bool {
+    let counts = count(ballots);
+    !counts.is_empty()
+        && counts
+            .iter()
+            .all(|(_, words)| verdict(words, quorum).is_some())
+}
+
+/// One output's result from its voters: a table of verdicts, then each voter's answer.
+fn tally(
+    before: &StagePlan,
+    output: usize,
+    ballots: &Results,
+    votes: usize,
+) -> (String, SubagentOutcome) {
+    let ids = ballots
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let answered = ballots
+        .iter()
+        .filter(|(_, outcome)| matches!(outcome, SubagentOutcome::Completed(_)))
+        .count();
+    if answered == 0 {
+        let reasons = ballots
+            .iter()
+            .map(|(_, outcome)| describe(outcome, REASON_CHARS))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return (
+            ids,
+            SubagentOutcome::Failed(format!("no voter answered: {reasons}")),
+        );
+    }
+    let quorum = quorum(votes);
+    let mut text = format!(
+        "# Votes on {} {}\n\n{answered} of {} voters answered; a verdict needs {quorum} matching votes.",
+        before.name,
+        output + 1,
+        ballots.len()
+    );
+    if ballots.len() < votes {
+        text.push_str(&format!(
+            " The first {} agreed on every item, so the rest did not run.",
+            ballots.len()
+        ));
+    }
+    let counts = count(ballots);
+    if counts.is_empty() {
+        text.push_str("\n\nNo voter gave a VERDICT line; their answers follow.");
+    } else {
+        text.push_str("\n\n| item | verdict | votes |\n|---|---|---|");
+        for (id, words) in &counts {
+            let decided = verdict(words, quorum).unwrap_or("SPLIT");
+            let spread = words
+                .iter()
+                .map(|(word, n)| format!("{word} {n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!("\n| {id} | {decided} | {spread} |"));
+        }
+    }
+    let budget = share(ballots.len() + 1);
+    for (seat, (_, outcome)) in ballots.iter().enumerate() {
+        text.push_str(&format!(
+            "\n\n## Voter {}\n\n{}",
+            seat + 1,
+            describe(outcome, budget)
+        ));
+    }
+    (ids, SubagentOutcome::Completed(text))
+}
+
 /// The one message the parent gets: a tally per stage, the last stage in full, and
 /// any earlier failures.
 fn report(plan: &PipelinePlan, results: &[Results]) -> String {
@@ -407,8 +646,88 @@ mod tests {
         StagePlan {
             name: name.to_string(),
             each,
+            votes: 1,
             subagents: (1..=n).map(|i| format!("{name}_{i}")).collect(),
         }
+    }
+
+    fn ballot(seat: usize, text: &str) -> (String, SubagentOutcome) {
+        (
+            format!("verify_{seat}"),
+            SubagentOutcome::Completed(text.to_string()),
+        )
+    }
+
+    #[test]
+    fn verdict_lines_are_read_through_markdown() {
+        let text = "C1 checks out.\n\
+                    VERDICT C1: SUPPORTED\n\
+                    - **VERDICT [C2]: weak** (one source)\n\
+                    `VERDICT C3: UNSUPPORTED`\n\
+                    VERDICTS C4: SUPPORTED\n\
+                    VERDICT C5 unsupported\n\
+                    VERDICT C1: UNSUPPORTED";
+        assert_eq!(
+            verdicts(text),
+            [
+                ("C1".to_string(), "UNSUPPORTED".to_string()),
+                ("C2".to_string(), "WEAK".to_string()),
+                ("C3".to_string(), "UNSUPPORTED".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_agreeing_voters_settle_and_a_split_needs_the_third() {
+        let agree = vec![
+            ballot(1, "VERDICT C1: SUPPORTED\nVERDICT C2: WEAK"),
+            ballot(2, "VERDICT C1: SUPPORTED\nVERDICT C2: WEAK"),
+        ];
+        assert!(settled(&agree, quorum(3)));
+        let split = vec![
+            ballot(1, "VERDICT C1: SUPPORTED\nVERDICT C2: WEAK"),
+            ballot(2, "VERDICT C1: SUPPORTED"),
+        ];
+        assert!(!settled(&split, quorum(3)), "C2 has one vote");
+        let silent = vec![ballot(1, "looks fine"), ballot(2, "looks fine")];
+        assert!(!settled(&silent, quorum(3)), "no verdicts decide nothing");
+    }
+
+    #[test]
+    fn the_tally_counts_verdicts_and_marks_splits() {
+        let find = stage("research", false, 1);
+        let ballots = vec![
+            ballot(1, "VERDICT C1: SUPPORTED\nVERDICT C2: WEAK"),
+            ballot(2, "VERDICT C1: SUPPORTED\nVERDICT C2: UNSUPPORTED"),
+            ballot(3, "VERDICT C1: UNSUPPORTED\nVERDICT C2: SUPPORTED"),
+        ];
+        let (ids, outcome) = tally(&find, 0, &ballots, 3);
+        assert_eq!(ids, "verify_1, verify_2, verify_3");
+        let SubagentOutcome::Completed(text) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(text.starts_with(
+            "# Votes on research 1\n\n3 of 3 voters answered; a verdict needs 2 matching votes."
+        ));
+        assert!(
+            text.contains("| C1 | SUPPORTED | SUPPORTED 2, UNSUPPORTED 1 |"),
+            "{text}"
+        );
+        assert!(
+            text.contains("| C2 | SPLIT | WEAK 1, UNSUPPORTED 1, SUPPORTED 1 |"),
+            "{text}"
+        );
+        assert!(text.contains("## Voter 3\n\nVERDICT C1: UNSUPPORTED"));
+
+        let early = tally(&find, 0, &ballots[..2].to_vec(), 3).1;
+        assert!(
+            matches!(&early, SubagentOutcome::Completed(t) if t.contains("so the rest did not run"))
+        );
+        let failed = vec![("verify_1".to_string(), SubagentOutcome::Cancelled)];
+        assert!(matches!(
+            tally(&find, 0, &failed, 3).1,
+            SubagentOutcome::Failed(_)
+        ));
     }
 
     fn done(output: &str) -> SubagentOutcome {
@@ -490,11 +809,19 @@ mod tests {
 
     #[test]
     fn a_plan_survives_the_round_trip_through_tool_meta() {
+        let mut verify = stage("verify", true, 6);
+        verify.votes = 3;
         let plan = PipelinePlan {
             id: "pipeline_x".to_string(),
-            stages: vec![stage("find", false, 2), stage("verify", true, 2)],
+            stages: vec![stage("find", false, 2), verify],
         };
         let value = serde_json::to_value(&plan).unwrap();
         assert_eq!(serde_json::from_value::<PipelinePlan>(value).unwrap(), plan);
+        // A plan saved before voting existed reads as one vote per stage.
+        let old = serde_json::json!({"id": "p", "stages": [{"name": "find", "subagents": ["a"]}]});
+        assert_eq!(
+            serde_json::from_value::<PipelinePlan>(old).unwrap().stages[0].votes,
+            1
+        );
     }
 }

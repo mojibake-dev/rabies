@@ -18,6 +18,8 @@ import http from 'http';
 import fs from 'fs';
 
 const port = Number(process.argv[2] || 8788);
+// /deep-research voters per finding set, in the order they first ask.
+const voterSeat = {};
 const logFile = process.argv[3] || 'mock.log';
 const log = (line) => fs.appendFileSync(logFile, line + '\n');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -78,6 +80,26 @@ function decide(body) {
       }
       if (!last.includes('completed:')) return say('waiting');
       return call(tool('final_output'), { summary: `nested ok <- ${last.trim()}` });
+    }
+    // /deep-research: two researchers, three voters per finding set, one writer.
+    if (first.includes('VOTE verify')) {
+      const item = first.includes('angle-A') ? 'A' : 'B';
+      voterSeat[item] = (voterSeat[item] || 0) + 1;
+      const seat = voterSeat[item];
+      const lines = item === 'A'
+        ? ['VERDICT C1: SUPPORTED', '- **VERDICT C2: weak**']
+        : [`VERDICT C1: ${seat === 2 ? 'UNSUPPORTED' : 'SUPPORTED'}`];
+      log(`VOTER ${id} item=${item} seat=${seat} -> ${lines.join(' ; ')}`);
+      return call(tool('final_output'), { summary: `Checked the claims.\n${lines.join('\n')}` });
+    }
+    if (first.includes('VOTE write the report')) {
+      return call(tool('final_output'), { summary: `REPORT from:\n${input}` });
+    }
+    if (first.includes('VOTE research angle A')) {
+      return call(tool('final_output'), { summary: 'angle-A: C1 a1 (https://a.example) ; C2 a2 (https://a2.example)' });
+    }
+    if (first.includes('VOTE research angle B')) {
+      return call(tool('final_output'), { summary: 'angle-B: C1 b1 (https://b.example)' });
     }
     const summary = task.split('\n')[0] + (input ? ` <- [${input.replace(/^#.*\n+/gm, '').replace(/\n+/g, ' ; ')}]` : '');
     return call(tool('final_output'), { summary });
@@ -154,6 +176,27 @@ function decide(body) {
           tasks: ['WT write alpha.txt', 'WT write beta.txt', 'WT change nothing'],
         },
         { name: 'review', tasks: ['review the branches'] },
+      ],
+    });
+  }
+  if (first.includes('# Loaded Skill: deep-research')) {
+    const question = (first.match(/ARGUMENTS: (.*)/) || [])[1];
+    if (last.includes('finished:')) {
+      log(`DEEP REPORT:\n${last}\n`);
+      return say('report received');
+    }
+    if (called('orchestrate')) {
+      log(`DEEP premature: ${last}`);
+      return say('premature');
+    }
+    log(`DEEP skill loaded: question=${JSON.stringify(question)} votes in skill=${first.includes('votes: 3')}`);
+    return call(tool('orchestrate'), {
+      max_turns: 3,
+      context: `Question: ${question}`,
+      stages: [
+        { name: 'research', tasks: ['VOTE research angle A', 'VOTE research angle B'] },
+        { name: 'verify', each: 'VOTE verify. Verdict words: SUPPORTED, WEAK, UNSUPPORTED.', votes: 3 },
+        { name: 'report', tasks: ['VOTE write the report'] },
       ],
     });
   }
