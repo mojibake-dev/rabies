@@ -104,6 +104,20 @@ pub(super) fn compacted_conversation(
     if let Some(index) = prompt {
         let mut reissued = reissued(&messages[index]);
         reissued.created = continuation_created;
+        // rabies: a skill the prompt carries stays marked, so a later compaction
+        // neither loses it nor loads it again beside the prompt.
+        if let Some(skills) = messages[index]
+            .metadata
+            .operations
+            .as_ref()
+            .and_then(|operations| operations.get(SKILL_NOTE))
+        {
+            for (name, value) in skills {
+                reissued
+                    .metadata
+                    .set_operation_note(SKILL_NOTE, name, value.clone());
+            }
+        }
         compacted.push(reissued);
 
         // Only the turn's own context event follows the prompt; earlier ones belong

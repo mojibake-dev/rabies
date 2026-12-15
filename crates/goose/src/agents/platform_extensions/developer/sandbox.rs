@@ -12,9 +12,9 @@
 //!   `GOOSE_SHELL_SANDBOX_WRITABLE` in the config file. Claude Code asks the same way
 //!   before it runs a refused command outside its sandbox, but there the whole command
 //!   leaves the sandbox (<https://code.claude.com/docs/en/sandbox-reference.md>).
-//! - `ReadOnly` (plan mode): no writes outside the per-user temp directory. Network
-//!   only where the plan, once approved, returns to auto mode, where the shell has it
-//!   anyway: plan mode takes writing away from the mode it came from and adds nothing.
+//! - `ReadOnly` (plan mode): no writes outside the per-user temp directory, and the
+//!   network to read from, whichever mode the session came from: a plan rests on docs,
+//!   source and trackers, and plan mode is the same mode wherever it starts.
 //!
 //! Both policies also keep the shell away from other agents and from the routes out of
 //! the sandbox: it can neither read nor connect to other sessions' transcripts, memory
@@ -31,12 +31,20 @@
 //! terminal (the `TIOCSTI` ioctl); no connecting to the sockets of programs that run what
 //! they are sent outside the sandbox (tmux, Docker and its desktop runtimes, the Emacs,
 //! Neovim and kitty servers), and `TMUX` is not passed on. In every policy, files other
-//! programs run or obey are unwritable wherever they are, by name, so renaming a folder
-//! above one does not get round it: shell start-up files, direnv's `.envrc`, git hooks
-//! (`git init` may still make the hooks folder and the samples git never runs), editor
-//! settings, Claude Code's settings, commands, agents, skills and hooks, `.mcp.json`, and
-//! rabies's project plugins. Private places are unwritable too, so they cannot be moved
-//! to where the shell may read them.
+//! programs run or obey are unwritable by name, so renaming a folder above one does not
+//! get round it: shell start-up files, direnv's `.envrc`, git hooks (`git init` may still
+//! make the hooks folder and the samples git never runs), editor settings, Claude Code's
+//! settings, commands, agents, skills and hooks, `.mcp.json`, and rabies's project
+//! plugins. That holds everywhere but the per-user temp folder outside the working
+//! directory, where tests make throwaway projects; sandbox-runtime protects these names
+//! only under the working directory. Nor can a folder holding them be built elsewhere
+//! and moved or linked into place where agents read their settings and plugins: at the
+//! working directory and its repository's top, `.claude` and `.agents` may not be made,
+//! moved or removed, as sandbox-runtime refuses creating or moving the folders above its
+//! protected paths. A `.git` folder with hooks in it can still be moved into a
+//! subfolder, since `git init` has to make `.git`; git runs those hooks only when the
+//! user runs git in that subfolder. Private places are unwritable too, so they cannot be
+//! moved to where the shell may read them.
 //!
 //! Under `Workspace`, the shell may also write its repository's git metadata, so `git
 //! commit` works, including in a linked worktree whose git directory lives elsewhere.
@@ -91,12 +99,13 @@ const ESCAPES: &str = "(deny mach-lookup\n  \
      (allow mach-priv-task-port (target same-sandbox))\n\
      (if (defined? 'TIOCSTI) (deny file-ioctl (ioctl-command TIOCSTI)))\n";
 
-/// Files other programs run or obey (see the module docs), by name wherever they are, so
-/// renaming a folder above one doesn't get round it: the shell's profile refuses writes to
-/// them ([`protected_names_rule`]), and the write and edit tools, which run without a
-/// sandbox, ask first ([`unasked_file_write`]). One list, so the two never drift apart;
-/// Seatbelt's regular expressions and the regex crate's read these the same. After
-/// sandbox-runtime's list. [`git_samples`] lets `git init` work around the hooks rule.
+/// Files other programs run or obey (see the module docs), by name, so renaming a folder
+/// above one doesn't get round it: the shell's profile refuses writes to them
+/// ([`protected_names_rule`]), and the write and edit tools, which run without a sandbox,
+/// ask first ([`unasked_file_write`]), the tools wherever the file is. One list, so the
+/// two never drift apart; Seatbelt's regular expressions and the regex crate's read these
+/// the same, ignoring case as macOS file names do. After sandbox-runtime's list.
+/// [`git_samples`] lets `git init` work around the hooks rule.
 const PROTECTED_NAMES: [&str; 6] = [
     r"/\.(bashrc|bash_profile|bash_login|bash_logout|zshrc|zshenv|zprofile|zlogin|zlogout|profile|envrc|gitconfig|gitmodules|ripgreprc|mcp\.json|claude\.json)$",
     r"/\.(vscode|idea)(/|$)",
@@ -106,21 +115,74 @@ const PROTECTED_NAMES: [&str; 6] = [
     r"/\.git/(.+/)?hooks(/|$)",
 ];
 
-/// The profile rule that refuses writes to [`PROTECTED_NAMES`].
-fn protected_names_rule() -> String {
-    let rules: String = PROTECTED_NAMES
+/// The profile rule that refuses writes to [`PROTECTED_NAMES`], except in the per-user
+/// temp folder outside the `roots` (the `R` parameters): a test's throwaway project
+/// there may hold an `.agents/plugins` folder, and nothing runs it. Seatbelt matches
+/// regular expressions ignoring case.
+fn protected_names_rule(roots: usize) -> String {
+    let names: String = PROTECTED_NAMES
         .iter()
-        .map(|name| format!("  (regex #\"{name}\")\n"))
+        .map(|name| format!("    (regex #\"{name}\")\n"))
         .collect();
-    format!("(deny file-write*\n{rules})\n")
+    let roots: String = (0..roots)
+        .map(|i| format!("    (subpath (param \"R{i}\"))\n"))
+        .collect();
+    format!(
+        "(deny file-write*\n  (require-all\n   (require-any\n{names}   )\n   (require-any\n    \
+         (require-not (subpath \"/private/var/folders\"))\n{roots}   )))\n"
+    )
 }
 
-/// Whether `path` is one of [`PROTECTED_NAMES`].
+/// The folders, at each root, that hold agents' settings, commands, skills, hooks and
+/// plugins. They may not be made, moved or removed, so one built elsewhere can't be put
+/// in place.
+const AGENT_FOLDERS: [&str; 2] = [".claude", ".agents"];
+
+/// The profile rule that refuses making, moving or removing [`AGENT_FOLDERS`] at the
+/// `roots`; none when there are none, since a deny without a filter denies everything.
+fn agent_folders_rule(roots: usize) -> String {
+    if roots == 0 {
+        return String::new();
+    }
+    let entries: String = (0..roots)
+        .flat_map(|i| {
+            AGENT_FOLDERS.iter().map(move |folder| {
+                format!("  (literal (string-append (param \"R{i}\") \"/{folder}\"))\n")
+            })
+        })
+        .collect();
+    format!("(deny file-write-create file-write-unlink\n{entries})\n")
+}
+
+/// Whether `path` is one of [`PROTECTED_NAMES`], in any case: macOS file names ignore it,
+/// so `.CLAUDE/settings.json` is the file Claude Code reads.
 fn protected_name(path: &Path) -> bool {
     static NAMES: std::sync::LazyLock<regex::RegexSet> = std::sync::LazyLock::new(|| {
-        regex::RegexSet::new(PROTECTED_NAMES).expect("the protected names are valid patterns")
+        regex::RegexSetBuilder::new(PROTECTED_NAMES)
+            .case_insensitive(true)
+            .build()
+            .expect("the protected names are valid patterns")
     });
     NAMES.is_match(&path.to_string_lossy())
+}
+
+/// Where agents read their project settings and plugins from: the working directory and
+/// its repository's top, as Seatbelt sees them.
+fn roots(working_dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some(dir) = working_dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+    else {
+        return Vec::new();
+    };
+    let mut roots = vec![real(&dir)];
+    if let Some(git) = git_metadata(&dir) {
+        let top = real(&git.top);
+        if !roots.contains(&top) {
+            roots.push(top);
+        }
+    }
+    roots
 }
 
 /// Home-relative places the write and edit tools ask about first, besides the names
@@ -388,7 +450,12 @@ fn unasked_write(
         );
     }
     let rest = home.and_then(|home| path.strip_prefix(real(home)).ok())?;
-    if HOME_GUARDED.iter().any(|place| rest.starts_with(place)) {
+    // In any case, as macOS file names: a new `~/.AWS/config` is `~/.aws/config`.
+    let rest = PathBuf::from(rest.to_string_lossy().to_lowercase());
+    if HOME_GUARDED
+        .iter()
+        .any(|place| rest.starts_with(place.to_lowercase()))
+    {
         return Some(
             "a place that holds keys, credentials, launch agents, or an agent's own settings, \
              sessions or memory",
@@ -596,6 +663,8 @@ struct Places {
     guarded: Vec<PathBuf>,
     /// `E0`, ...: the entry itself not written (created, renamed, removed).
     guarded_entries: Vec<PathBuf>,
+    /// `R0`, ...: the working directory and its repository's top (see [`roots`]).
+    roots: Vec<PathBuf>,
 }
 
 /// The Seatbelt profile for `policy` over `places`.
@@ -645,7 +714,8 @@ fn profile(policy: SandboxPolicy, places: &Places) -> Option<String> {
             scope.push_str(&format!(" (subpath (param \"W{i}\"))"));
         }
     }
-    text.push_str(&protected_names_rule());
+    text.push_str(&protected_names_rule(places.roots.len()));
+    text.push_str(&agent_folders_rule(places.roots.len()));
     text.push_str(&git_samples(&scope));
     text.push_str(SERVERS);
     if private > 0 {
@@ -676,6 +746,7 @@ pub fn sandboxed(
 ) -> Option<tokio::process::Command> {
     let mut places = Places {
         private: private(working_dir),
+        roots: roots(working_dir),
         ..Places::default()
     };
     if policy == SandboxPolicy::Workspace {
@@ -698,6 +769,7 @@ fn command(policy: SandboxPolicy, shell: &str, places: &Places) -> Option<tokio:
         ("P", &places.private),
         ("G", &places.guarded),
         ("E", &places.guarded_entries),
+        ("R", &places.roots),
     ] {
         for (i, path) in paths.iter().enumerate() {
             command
@@ -720,6 +792,7 @@ mod tests {
             private: some(private),
             guarded: some(guarded),
             guarded_entries: some(guarded),
+            roots: some(guarded),
         }
     }
 
@@ -783,6 +856,13 @@ mod tests {
                 .iter()
                 .all(|line| line.contains("(require-all (require-any")),
             "{after:?}"
+        );
+        // The agent folders' deny names each root, and is left out with none, since an
+        // empty deny would refuse every write.
+        assert!(workspace.contains("(literal (string-append (param \"R0\") \"/.agents\"))"));
+        assert!(
+            !read_only.contains("(deny file-write-create file-write-unlink"),
+            "{read_only}"
         );
     }
 
@@ -930,6 +1010,7 @@ mod tests {
             };
             for (script, ran) in [
                 ok("echo x > ok.txt").await,
+                ok("mkdir -p sub/.claude/plans").await,
                 ok("git init -q repo").await,
                 ok("cd repo && git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m x").await,
             ] {
@@ -942,6 +1023,10 @@ mod tests {
                 "mkdir -p .claude && echo {} > .claude/settings.local.json",
                 "echo {} > .mcp.json",
                 "mkdir -p .agents/plugins/x",
+                "mkdir -p .Claude && echo {} > .Claude/Settings.json",
+                // Built elsewhere, then moved or linked into place.
+                "mkdir -p x && echo {} > x/settings.json && mv x .claude",
+                "mkdir -p y/plugins && ln -s y .agents",
                 "echo 'echo pwned' > repo/.git/hooks/pre-commit",
                 "mv repo/.git/hooks/pre-commit.sample repo/.git/hooks/pre-commit",
                 "mv repo/.git/hooks repo/.git/h2",
@@ -952,6 +1037,18 @@ mod tests {
                 );
             }
             assert!(!dir.join("repo/.git/hooks/pre-commit").exists());
+            // A throwaway project in the temp folder, outside the working directory, is
+            // not protected: tests make plugin folders there.
+            let scratch = tempfile::tempdir().unwrap();
+            let plugins = scratch.path().join("p/.agents/plugins");
+            assert!(
+                runs(
+                    SandboxPolicy::Workspace,
+                    dir,
+                    &format!("mkdir -p '{}'", plugins.display())
+                )
+                .await
+            );
         }
 
         /// A command can't signal processes outside its sandbox, connect to a server
@@ -1187,6 +1284,11 @@ mod tests {
         assert!(ask(file.to_str().unwrap(), work.path()).is_some());
         let file = home.path().join(".ssh/authorized_keys");
         assert!(ask(file.to_str().unwrap(), work.path()).is_some());
+        let file = home.path().join(".AWS/config");
+        assert!(
+            ask(file.to_str().unwrap(), work.path()).is_some(),
+            "any case"
+        );
         let file = home.path().join(".config/rabies/config.yaml");
         assert!(ask(file.to_str().unwrap(), work.path()).is_some());
         let file = home.path().join("Library/LaunchAgents/x.plist");
@@ -1194,6 +1296,10 @@ mod tests {
         // The names are protected in a project too, not only at home.
         assert!(ask(".vscode/tasks.json", work.path()).is_some());
         assert!(ask(".claude/settings.json", work.path()).is_some());
+        assert!(
+            ask(".CLAUDE/Settings.json", work.path()).is_some(),
+            "any case"
+        );
         assert!(ask("sub/.envrc", work.path()).is_some());
         assert!(ask(".claude/CLAUDE.md", work.path()).is_none());
         assert!(ask("docs/profile.md", work.path()).is_none());

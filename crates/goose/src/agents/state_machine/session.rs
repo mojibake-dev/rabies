@@ -224,9 +224,6 @@ impl EffectHandler<Session, GooseEffect> for TurnRuntime<'_> {
     }
 }
 
-/// Clients swap in the replaced history, so it includes what the same batch appends
-/// after the replacement; those messages were already shown live and would otherwise
-/// vanish (a `/clear` would leave nothing).
 /// rabies: the files put back after a compaction follow its summary, the continuation
 /// that answers it and the skills loaded again, ahead of the prompt the turn issues
 /// again.
@@ -262,6 +259,9 @@ fn restore_after_summary(conversation: &mut Conversation, mut restored: Message)
     conversation.messages_mut().insert(at, restored);
 }
 
+/// Clients swap in the replaced history, so it includes what the same batch appends
+/// after the replacement; those messages were already shown live and would otherwise
+/// vanish (a `/clear` would leave nothing).
 fn replaced_history(replacement: &Conversation, later_effects: &[GooseEffect]) -> Conversation {
     let mut messages = replacement.messages().clone();
     messages.extend(

@@ -3203,7 +3203,31 @@ fn prompt_tool_confirmation(request: &ToolConfirmationRequest) -> Result<Permiss
         "Lyssa would like to call the above tool, do you allow?".to_string()
     };
 
-    let permission_result = if request.prompt.is_none() {
+    // rabies: plan mode asks whether a server's tool only reads; "it only reads" is
+    // remembered, so plan mode and smart_approve run it without asking from then on.
+    let reads_only_question = request.prompt.as_deref().is_some_and(|prompt| {
+        prompt.starts_with(goose::permission::permission_inspector::READS_ONLY_QUESTION)
+    });
+    let permission_result = if reads_only_question {
+        cliclack::select("Does it only read?")
+            .item(
+                Permission::AlwaysAllow,
+                "Yes, it only reads",
+                "Remember it: plan mode and smart_approve run it without asking",
+            )
+            .item(
+                Permission::AllowOnce,
+                "Yes, this once",
+                "Ask again next time",
+            )
+            .item(Permission::DenyOnce, "No", "Plan mode refuses this call")
+            .item(
+                Permission::Cancel,
+                "Cancel",
+                "Cancel the AI response and tool call",
+            )
+            .interact()
+    } else if request.prompt.is_none() {
         cliclack::select(prompt)
             .item(Permission::AllowOnce, "Allow", "Allow the tool call once")
             .item(

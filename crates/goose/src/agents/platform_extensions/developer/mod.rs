@@ -111,16 +111,14 @@ impl DeveloperClient {
         })
     }
 
-    /// The sandbox the shell runs in during plan mode, or `None` outside it.
+    /// The sandbox the shell runs in during plan mode, or `None` outside it: read-only,
+    /// with the network to read from, whichever mode the session came from (Eli: plan
+    /// mode needs the web to build a plan, and is the same mode wherever it starts).
     async fn plan_sandbox(&self, session_id: &str) -> Option<sandbox::SandboxPolicy> {
         let sessions = self.sessions.as_ref()?;
         let session = sessions.get_session(session_id, false).await.ok()?;
-        if session.goose_mode != crate::config::GooseMode::Plan {
-            return None;
-        }
-        let network =
-            crate::agents::platform_extensions::plan::shell_network(sessions, &session).await;
-        Some(sandbox::SandboxPolicy::ReadOnly { network })
+        (session.goose_mode == crate::config::GooseMode::Plan)
+            .then_some(sandbox::SandboxPolicy::ReadOnly { network: true })
     }
 
     fn schema<T: JsonSchema>() -> JsonObject {

@@ -13,7 +13,7 @@ use crate::config::GooseMode;
 use crate::conversation::message::MessageContent;
 use crate::conversation::Conversation;
 use crate::session::extension_data::PlanState;
-use crate::session::{Session, SessionManager, SessionType};
+use crate::session::SessionType;
 use anyhow::Result;
 use async_trait::async_trait;
 use indoc::indoc;
@@ -44,7 +44,9 @@ pub const PLAN_ENTRY_DECLINED: &str = "The user declined plan mode. Carry on wit
 /// question, an answer that changes nothing, or a plan.
 const PLAN_MODE_REMINDER: &str = indoc! {"
     Plan mode is on: nothing may change until the user approves a plan. Read files,
-    search, and run shell commands that only look. {shell} Read web pages with
+    search, and run shell commands that only look. The shell runs in a sandbox that
+    refuses writes; it may use the network to read, never to send anything that changes
+    something elsewhere (no POST, push, upload, comment or message). Read web pages with
     web_fetch, and search with web_search when you have it. Subagents you start are
     read-only too.
 
@@ -59,34 +61,12 @@ const PLAN_MODE_REMINDER: &str = indoc! {"
     In plan mode, end every turn with a question for the user, an answer that changes
     nothing, or present_plan.
 "};
-const SHELL_OFFLINE: &str = "The shell runs in a sandbox that refuses writes and the network.";
-const SHELL_ONLINE: &str = "The shell runs in a sandbox that refuses writes; it may use \
-    the network to read, never to send anything that changes something elsewhere (no POST, \
-    push, upload, comment or message).";
 /// Added while the user's last word on a plan was no: what they say next is about the plan.
 const REVISING: &str = indoc! {"
     The user declined your last plan, and their latest message says what should change.
     Don't just reply to it: look into whatever it raises, revise the plan with it, and
     present the whole revised plan again with present_plan.
 "};
-
-/// Whether plan mode's shell may use the network: only when approving the plan returns to
-/// auto mode, where the shell has the network anyway, so plan mode only takes writing
-/// away. A subagent goes by the session that started it, the one that presents the plan.
-pub async fn shell_network(sessions: &SessionManager, session: &Session) -> bool {
-    let mut top = session.clone();
-    // Subagents don't start subagents of their own; the bound is only a guard.
-    for _ in 0..4 {
-        let Some(parent) = top.parent_session_id.clone() else {
-            break;
-        };
-        match sessions.get_session(&parent, false).await {
-            Ok(session) => top = session,
-            Err(_) => break,
-        }
-    }
-    PlanState::of(&top).return_mode() == GooseMode::Auto
-}
 
 /// Whether the plan presented last was declined, and no plan has been presented since.
 fn revising(conversation: &Conversation) -> bool {
@@ -333,12 +313,7 @@ impl PlatformExtension for PlanClient {
         if session.goose_mode != GooseMode::Plan {
             return None;
         }
-        let shell = if shell_network(&self.context.session_manager, &session).await {
-            SHELL_ONLINE
-        } else {
-            SHELL_OFFLINE
-        };
-        let mut reminder = PLAN_MODE_REMINDER.replace("{shell}", shell);
+        let mut reminder = PLAN_MODE_REMINDER.to_string();
         let conversation = self
             .context
             .session_manager
@@ -447,40 +422,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_shell_reaches_the_network_only_on_the_way_back_to_auto() -> Result<()> {
-        let (_dir, sessions, client, id) = fixture(GooseMode::Plan, SessionType::User).await?;
-        let reminder = client.get_moim(&id).await.unwrap();
-        assert!(reminder.contains(SHELL_OFFLINE), "{reminder}");
-        sessions
-            .set_extension_state(
-                &id,
-                &PlanState {
-                    return_to: Some(GooseMode::Auto),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        let reminder = client.get_moim(&id).await.unwrap();
-        assert!(reminder.contains(SHELL_ONLINE), "{reminder}");
-
-        let child = sessions
-            .create_session(
-                _dir.path().to_path_buf(),
-                "sub".to_string(),
-                SessionType::SubAgent,
-                GooseMode::Plan,
-            )
-            .await?;
-        sessions
-            .update(&child.id)
-            .parent_session_id(Some(id.clone()))
-            .apply()
-            .await?;
-        let child = sessions.get_session(&child.id, false).await?;
-        assert!(
-            shell_network(&sessions, &child).await,
-            "a subagent goes by its parent"
-        );
+    async fn the_shell_may_read_the_network_whichever_mode_the_plan_returns_to() -> Result<()> {
+        for back in [GooseMode::Auto, GooseMode::Approve, GooseMode::SmartApprove] {
+            let (_dir, sessions, client, id) = fixture(GooseMode::Plan, SessionType::User).await?;
+            sessions
+                .set_extension_state(
+                    &id,
+                    &PlanState {
+                        return_to: Some(back),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let reminder = client.get_moim(&id).await.unwrap();
+            assert!(
+                reminder.contains("it may use the network to read"),
+                "{back}: {reminder}"
+            );
+        }
         Ok(())
     }
 
