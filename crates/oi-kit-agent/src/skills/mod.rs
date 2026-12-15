@@ -84,8 +84,8 @@ pub fn loaded_skill_context(skill: &SourceEntry, content: &str) -> String {
 pub const SKILL_NOTE: &str = "skill";
 
 /// The skills a conversation has loaded for the model, once each and in the
-/// order they were first loaded, each with the text the model was given the
-/// last time. A compaction hands them back: its summary keeps what was done,
+/// order they were last loaded, each with the text the model was given that
+/// time, so the most recent come last. A compaction hands them back: its summary keeps what was done,
 /// not the instructions to keep doing it.
 pub fn loaded_skills(messages: &[Message]) -> Vec<(String, String)> {
     let mut loaded: Vec<(String, String)> = Vec::new();
@@ -105,10 +105,8 @@ pub fn loaded_skills(messages: &[Message]) -> Vec<(String, String)> {
                 _ => None,
             };
             let Some(text) = text else { continue };
-            match loaded.iter_mut().find(|(seen, _)| seen == name) {
-                Some((_, seen)) => *seen = text,
-                None => loaded.push((name.clone(), text)),
-            }
+            loaded.retain(|(seen, _)| seen != name);
+            loaded.push((name.clone(), text));
         }
     }
     loaded
@@ -175,9 +173,10 @@ mod tests {
         assert_eq!(
             loaded,
             vec![
-                ("review".to_owned(), "second text".to_owned()),
-                ("ultra".to_owned(), "other skill".to_owned())
-            ]
+                ("ultra".to_owned(), "other skill".to_owned()),
+                ("review".to_owned(), "second text".to_owned())
+            ],
+            "a skill loaded again moves after the ones loaded since"
         );
     }
 }
