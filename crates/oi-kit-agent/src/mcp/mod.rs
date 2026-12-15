@@ -317,6 +317,13 @@ impl<C: ExtensionSpec> Extension<C> {
                     TOOL_EXTENSION_META_KEY.to_string(),
                     Value::String(self.key.clone()),
                 );
+                // rabies: whether a server outside rabies answers for the tool, set here
+                // over anything the server put in its own metadata, so none can pass for
+                // one of rabies's own.
+                meta.insert(
+                    TOOL_EXTERNAL_META_KEY.to_string(),
+                    Value::Bool(self.config.transport().is_some()),
+                );
                 tool.meta = Some(MetaObject(meta));
                 let mut schema = (*tool.input_schema).clone();
                 if crate::mcp::tool_schema_normalize::normalize_input_schema(&mut schema) {
@@ -406,6 +413,19 @@ pub struct ExtensionManager<C: ExtensionSpec> {
 }
 
 const TOOL_EXTENSION_META_KEY: &str = "goose_extension";
+const TOOL_EXTERNAL_META_KEY: &str = "rabies_external";
+
+/// rabies: whether `tool` comes from a server rabies connects to (stdio, HTTP) rather than
+/// one it runs itself (its platform and built-in extensions). Such a server's annotations
+/// are its own claims: the MCP specification tells clients not to rely on them from
+/// servers they don't trust.
+pub fn is_external_tool(tool: &Tool) -> bool {
+    tool.meta
+        .as_ref()
+        .and_then(|meta| meta.0.get(TOOL_EXTERNAL_META_KEY))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
 
 pub fn get_tool_owner(tool: &Tool) -> Option<String> {
     tool.meta

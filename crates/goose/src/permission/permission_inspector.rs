@@ -8,8 +8,82 @@ use crate::tool_inspection::{InspectionAction, InspectionResult, ToolInspector};
 use anyhow::Result;
 use async_trait::async_trait;
 use rmcp::model::Tool;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
+
+/// rabies: the tools the user has said only read, written `RABIES_READ_ONLY_TOOLS` in the
+/// config file and the environment (the code reads every setting by its goose name). A
+/// server's own read-only annotation counts only for rabies's own tools ([`Trust`]); for
+/// any other, the user's word stands in for it, in plan mode and `smart_approve` alike.
+pub const READ_ONLY_TOOLS_KEY: &str = "GOOSE_READ_ONLY_TOOLS";
+
+/// How plan mode's question about an MCP server's tool opens, so the CLI can offer
+/// "it only reads" as an answer it remembers.
+pub const READS_ONLY_QUESTION: &str = "Plan mode: does this tool only read?";
+
+/// The tools the user has said only read.
+pub fn read_only_tools() -> Vec<String> {
+    read_only_tools_in(crate::config::Config::global())
+}
+
+fn read_only_tools_in(config: &crate::config::Config) -> Vec<String> {
+    config
+        .get_param::<Vec<String>>(READ_ONLY_TOOLS_KEY)
+        .unwrap_or_default()
+}
+
+/// The user said `tool` only reads: from now on plan mode and `smart_approve` run it
+/// without asking.
+pub fn remember_read_only(tool: &str) -> Result<()> {
+    remember_read_only_in(crate::config::Config::global(), tool)
+}
+
+fn remember_read_only_in(config: &crate::config::Config, tool: &str) -> Result<()> {
+    let mut tools = read_only_tools_in(config);
+    if !tools.iter().any(|known| known == tool) {
+        tools.push(tool.to_string());
+        tools.sort();
+        config.set_param(READ_ONLY_TOOLS_KEY, tools)?;
+    }
+    Ok(())
+}
+
+/// rabies: how far a tool's word about itself goes. rabies's own tools (its platform and
+/// built-in extensions) are its code, so their annotations hold. A tool from a server
+/// rabies connects to could say anything: the MCP specification makes annotations hints
+/// a client must not rely on from a server it doesn't trust
+/// (<https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool-annotations>),
+/// and a gateway may drop them, so only the user's list counts for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trust {
+    Ours { reads_only: bool },
+    Theirs { listed: bool, claim: Option<bool> },
+}
+
+impl Trust {
+    /// Whether the tool is known to only read: rabies's annotation, or the user's word.
+    pub fn reads_only(self) -> bool {
+        matches!(
+            self,
+            Trust::Ours { reads_only: true } | Trust::Theirs { listed: true, .. }
+        )
+    }
+}
+
+/// What plan mode asks about a server's tool, by what the server says of it.
+fn reads_only_question(tool_name: &str, claim: Option<bool>) -> String {
+    let said = match claim {
+        Some(true) => format!(
+            "Its server says {tool_name} only reads, but a server's word isn't taken for that."
+        ),
+        Some(false) => format!("Its server says {tool_name} changes things."),
+        None => format!("Its server doesn't say whether {tool_name} only reads."),
+    };
+    format!(
+        "{READS_ONLY_QUESTION} {said} Plan mode changes nothing until you approve the plan, \
+         so allow it only if it reads."
+    )
+}
 
 /// Asking to plan (rabies) asks in every mode, auto too: plan mode changes what the user
 /// gets, from changes to questions, so it is their decision, as approving the plan is.
@@ -20,12 +94,13 @@ fn enter_plan_action(mode: GooseMode) -> InspectionAction {
     )))
 }
 
-/// Plan mode (rabies): tools annotated read-only run; the shell runs only where it can
+/// Plan mode (rabies): rabies's own tools annotated read-only run, and the tools the user
+/// listed as only reading; any other MCP server's tool asks ([`Trust`]); the shell runs only where it can
 /// be sandboxed read-only; subagent tools run, since their sessions inherit plan mode;
 /// session notes may be written; `present_plan` always asks, since approving it is
 /// approving the plan; everything else is refused. User permission rules are not
 /// consulted: an "always allow" must not open plan mode up.
-fn plan_mode_action(tool_name: &str, read_only: bool) -> InspectionAction {
+fn plan_mode_action(tool_name: &str, trust: Trust) -> InspectionAction {
     use crate::agents::platform_extensions::developer::sandbox;
     use crate::agents::platform_extensions::plan::PRESENT_PLAN_TOOL_NAME;
     use crate::agents::platform_extensions::todo::TODO_WRITE_TOOL_NAME_COMPLETE;
@@ -37,8 +112,15 @@ fn plan_mode_action(tool_name: &str, read_only: bool) -> InspectionAction {
         "delegate" | "orchestrate" | "load" | TODO_WRITE_TOOL_NAME_COMPLETE => {
             InspectionAction::Allow
         }
-        _ if read_only => InspectionAction::Allow,
-        _ => InspectionAction::Deny,
+        _ if trust.reads_only() => InspectionAction::Allow,
+        // A server's tool the user hasn't vouched for: the user decides, whatever the
+        // server says.
+        _ => match trust {
+            Trust::Theirs { claim, .. } => {
+                InspectionAction::RequireApproval(Some(reads_only_question(tool_name, claim)))
+            }
+            Trust::Ours { .. } => InspectionAction::Deny,
+        },
     }
 }
 
@@ -48,25 +130,98 @@ mod plan_mode_tests {
 
     #[test]
     fn plan_mode_reads_asks_to_leave_and_refuses_the_rest() {
-        let allowed =
-            |tool, read_only| plan_mode_action(tool, read_only) == InspectionAction::Allow;
-        assert!(allowed("tree", true));
-        assert!(allowed("some_mcp__search", true));
-        assert!(allowed("delegate", false));
-        assert!(allowed("orchestrate", false));
-        assert!(!allowed("write", false));
-        assert!(!allowed("edit", false));
-        assert!(!allowed("some_mcp__deploy", false));
+        let ours = |reads_only| Trust::Ours { reads_only };
+        let allowed = |tool, trust| plan_mode_action(tool, trust) == InspectionAction::Allow;
+        assert!(allowed("tree", ours(true)));
+        assert!(allowed("delegate", ours(false)));
+        assert!(allowed("orchestrate", ours(false)));
+        assert!(!allowed("write", ours(false)));
+        assert!(!allowed("edit", ours(false)));
         assert!(matches!(
-            plan_mode_action("present_plan", false),
+            plan_mode_action("present_plan", ours(false)),
             InspectionAction::RequireApproval(Some(_))
         ));
-        let shell = plan_mode_action("shell", false);
+        let shell = plan_mode_action("shell", ours(false));
         if crate::agents::platform_extensions::developer::sandbox::available() {
             assert_eq!(shell, InspectionAction::Allow);
         } else {
             assert_eq!(shell, InspectionAction::Deny);
         }
+    }
+
+    #[test]
+    fn a_servers_tool_asks_in_plan_mode_whatever_it_says_until_the_user_lists_it() {
+        let theirs = |listed, claim| Trust::Theirs { listed, claim };
+        for claim in [Some(true), None, Some(false)] {
+            let action = plan_mode_action("notion__search", theirs(false, claim));
+            let InspectionAction::RequireApproval(Some(question)) = action else {
+                panic!("{claim:?} should ask, not {action:?}");
+            };
+            assert!(question.starts_with(READS_ONLY_QUESTION), "{question}");
+            assert!(question.contains("notion__search"), "{question}");
+        }
+        assert_eq!(
+            plan_mode_action("notion__search", theirs(true, None)),
+            InspectionAction::Allow,
+            "the user's word stands in for the annotation"
+        );
+        assert!(
+            !theirs(false, Some(true)).reads_only(),
+            "a server's word alone"
+        );
+    }
+
+    #[test]
+    fn a_tool_the_user_says_only_reads_is_remembered_under_rabies_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, secrets) = (
+            dir.path().join("config.yaml"),
+            dir.path().join("secrets.yaml"),
+        );
+        let config = crate::config::Config::new_with_file_secrets(&file, &secrets).unwrap();
+        remember_read_only_in(&config, "notion__search").unwrap();
+        remember_read_only_in(&config, "notion__search").unwrap();
+        // Read back by a fresh reader of the same file, as the next session reads it.
+        let again = crate::config::Config::new_with_file_secrets(&file, &secrets).unwrap();
+        assert_eq!(read_only_tools_in(&again), ["notion__search".to_string()]);
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.contains("RABIES_READ_ONLY_TOOLS"), "{written}");
+    }
+
+    #[test]
+    fn only_rabies_own_tools_are_taken_at_their_word() {
+        use rmcp::model::{MetaObject, ToolAnnotations};
+        let tool = |name: &str, external: Option<bool>| {
+            let mut tool = Tool::new(name.to_string(), "a tool", Arc::new(serde_json::Map::new()))
+                .annotate(ToolAnnotations::new().read_only(true));
+            if let Some(external) = external {
+                let mut meta = serde_json::Map::new();
+                meta.insert("rabies_external".into(), serde_json::json!(external));
+                tool.meta = Some(MetaObject(meta));
+            }
+            tool
+        };
+        let inspector = PermissionInspector::new(
+            Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep())),
+            Default::default(),
+            Arc::new(crate::session::SessionManager::new(
+                tempfile::tempdir().unwrap().keep(),
+            )),
+        );
+        inspector.apply_tool_annotations(&[
+            tool("tree", Some(false)),
+            tool("load", None),
+            tool("notion__fetch", Some(true)),
+        ]);
+        assert_eq!(inspector.trust("tree"), Trust::Ours { reads_only: true });
+        assert_eq!(inspector.trust("load"), Trust::Ours { reads_only: true });
+        assert!(matches!(
+            inspector.trust("notion__fetch"),
+            Trust::Theirs {
+                claim: Some(true),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -85,7 +240,11 @@ pub struct PermissionInspector {
     pub permission_manager: Arc<PermissionManager>,
     providers: Arc<ProviderManager>,
     session_manager: Arc<crate::session::SessionManager>,
+    /// rabies: rabies's own tools annotated read-only.
     readonly_tools: RwLock<HashSet<String>>,
+    /// rabies: the tools of servers rabies connects to, each with what its server says
+    /// of it (`readOnlyHint`), which is only shown, never relied on.
+    external_tools: RwLock<HashMap<String, Option<bool>>>,
 }
 
 fn cache_non_readonly_decision(
@@ -113,6 +272,7 @@ impl PermissionInspector {
             providers,
             session_manager,
             readonly_tools: RwLock::new(HashSet::new()),
+            external_tools: RwLock::new(HashMap::new()),
         }
     }
 
@@ -120,20 +280,38 @@ impl PermissionInspector {
     // tools are cached globally via PermissionManager.
     pub fn apply_tool_annotations(&self, tools: &[Tool]) {
         let mut readonly_annotated = HashSet::new();
+        let mut external = HashMap::new();
         for tool in tools {
-            let Some(anns) = &tool.annotations else {
-                continue;
-            };
-            if anns.read_only_hint == Some(true) {
+            let claim = tool
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.read_only_hint);
+            if oi_kit_agent::mcp::is_external_tool(tool) {
+                external.insert(tool.name.to_string(), claim);
+            } else if claim == Some(true) {
                 readonly_annotated.insert(tool.name.to_string());
             }
         }
         *self.readonly_tools.write().unwrap() = readonly_annotated;
+        *self.external_tools.write().unwrap() = external;
         self.permission_manager.apply_tool_annotations(tools);
     }
 
     pub fn is_readonly_annotated_tool(&self, tool_name: &str) -> bool {
         self.readonly_tools.read().unwrap().contains(tool_name)
+    }
+
+    /// rabies: how far `tool_name`'s word about itself goes (see [`Trust`]).
+    pub fn trust(&self, tool_name: &str) -> Trust {
+        match self.external_tools.read().unwrap().get(tool_name) {
+            Some(claim) => Trust::Theirs {
+                listed: read_only_tools().iter().any(|listed| listed == tool_name),
+                claim: *claim,
+            },
+            None => Trust::Ours {
+                reads_only: self.is_readonly_annotated_tool(tool_name),
+            },
+        }
     }
 
     /// Process inspection results into permission decisions
@@ -267,9 +445,7 @@ impl ToolInspector for PermissionInspector {
                         "This command asks to write outside the sandbox, to {}",
                         writes.join(", ")
                     ))),
-                    GooseMode::Plan => {
-                        plan_mode_action(tool_name, self.is_readonly_annotated_tool(tool_name))
-                    }
+                    GooseMode::Plan => plan_mode_action(tool_name, self.trust(tool_name)),
                     // These two ask in every mode, so they come before auto's allow.
                     _ if tool_name
                         == crate::agents::platform_extensions::plan::ENTER_PLAN_TOOL_NAME =>
@@ -291,8 +467,9 @@ impl ToolInspector for PermissionInspector {
                                 }
                             }
                         // 2. Check for a read-only annotation in SmartApprove mode
+                        // (rabies: rabies's own, or the user's word for a server's tool)
                         } else if goose_mode == GooseMode::SmartApprove
-                            && self.is_readonly_annotated_tool(tool_name)
+                            && self.trust(tool_name).reads_only()
                         {
                             InspectionAction::Allow
                         // 3. Special case for extension management
@@ -323,13 +500,14 @@ impl ToolInspector for PermissionInspector {
                             .to_string()
                     }
                     _ if goose_mode == GooseMode::Plan => {
-                        "Plan mode: read-only tools and the sandboxed shell only".to_string()
+                        "Plan mode: tools known to only read and the sandboxed shell only"
+                            .to_string()
                     }
                     InspectionAction::Allow => {
                         if goose_mode == GooseMode::Auto {
                             "Auto mode - all tools approved".to_string()
-                        } else if self.is_readonly_annotated_tool(tool_name) {
-                            "Tool annotated as read-only".to_string()
+                        } else if self.trust(tool_name).reads_only() {
+                            "Tool known to only read".to_string()
                         } else {
                             "User permission allows this tool".to_string()
                         }

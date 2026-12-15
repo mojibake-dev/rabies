@@ -124,10 +124,21 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
 
     async fn on_confirmation(
         &self,
-        _session: &Session,
+        session: &Session,
         request: &ToolRequest,
         permission: &Permission,
     ) -> Result<()> {
+        // rabies: plan mode asks about a server's tool only whether it reads, so "always"
+        // there puts it on the user's read-only list, not among the tools always allowed
+        // (which would let it change things in the other modes too).
+        if session.goose_mode == crate::config::GooseMode::Plan
+            && *permission == Permission::AlwaysAllow
+        {
+            if let Ok(tool_call) = &request.tool_call {
+                crate::permission::permission_inspector::remember_read_only(&tool_call.name)?;
+            }
+            return Ok(());
+        }
         let level = match permission {
             Permission::AlwaysAllow => PermissionLevel::AlwaysAllow,
             Permission::AlwaysDeny => PermissionLevel::NeverAllow,

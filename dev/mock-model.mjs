@@ -270,7 +270,7 @@ function decide(body) {
   }
   // The scenarios below run several to a session, so they go by the latest prompt that
   // names one, and count only what followed it.
-  const at = msgs.findLastIndex((m) => m.role === 'user' && /\brun (cut|stale|table)\b/.test(flat(m.content)));
+  const at = msgs.findLastIndex((m) => m.role === 'user' && /\brun (cut|stale|table|notion|sshcheck|present)\b/.test(flat(m.content)));
   // A prompt after an empty reply arrives merged with the one before it: take the last.
   const merged = at < 0 ? '' : flat(msgs[at].content);
   const latest = merged.slice(merged.lastIndexOf('run ')).trim();
@@ -300,6 +300,39 @@ function decide(body) {
       '',
       'All three passed.',
     ].join('\n'));
+  }
+  // `run notion`: calls mock-mcp.mjs's `search`, then its `fetch`, and logs what came of
+  // each (in plan mode both ask until the user says they only read).
+  // `run sshcheck SOCKET`: from the shell, tries the ssh keys, the agent's socket named
+  // directly, and a web page, and logs what each printed.
+  if (latest.startsWith('run sshcheck')) {
+    const socket = latest.split(/\s+/)[2] || '';
+    const done = since.filter((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')).length;
+    if (done > 0) log(`SSHCHECK step ${done} result: ${JSON.stringify(last.slice(0, 300))}`);
+    const steps = [
+      () => call(tool('shell'), { command: 'echo "SSH_AUTH_SOCK=[$SSH_AUTH_SOCK]"; ls ~/.ssh; cat ~/.ssh/config | head -1' }),
+      () => call(tool('shell'), { command: `SSH_AUTH_SOCK=${socket} ssh-add -l` }),
+      () => call(tool('shell'), { command: "curl -sS -o /dev/null -w 'docs.freebsd.org %{http_code}' https://docs.freebsd.org/en/books/handbook/" }),
+    ];
+    return done < steps.length ? steps[done]() : say('sshcheck scenario finished');
+  }
+  // `run present`: asks a question, then on the next prompt presents a plan, and says
+  // what came of it.
+  if (latest.startsWith('run present')) {
+    const done = since.filter((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')).length;
+    if (done > 0) return say(`plan answer: ${last.slice(0, 200)}`);
+    if (!latest.includes('go')) return say('Which drive should the test use?');
+    return call(tool('present_plan'), { plan: '1. Document the cutover in docs/plans.\n2. Add a ROADMAP item.' });
+  }
+  if (latest.startsWith('run notion')) {
+    const done = since.filter((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')).length;
+    if (done === 0) log(`NOTION tools offered: ${tools.filter((t) => /__(search|fetch)$/.test(t)).join(', ')}`);
+    if (done > 0) log(`NOTION step ${done} result: ${JSON.stringify(last.slice(0, 300))}`);
+    const steps = [
+      () => call(tool('search'), { query: 'plan mode' }),
+      () => call(tool('fetch'), { id: 'page-1' }),
+    ];
+    return done < steps.length ? steps[done]() : say('notion scenario finished');
   }
   if (latest.startsWith('run stale')) {
     const done = since.filter((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')).length;

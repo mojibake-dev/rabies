@@ -12,9 +12,9 @@
 //!   `GOOSE_SHELL_SANDBOX_WRITABLE` in the config file. Claude Code asks the same way
 //!   before it runs a refused command outside its sandbox, but there the whole command
 //!   leaves the sandbox (<https://code.claude.com/docs/en/sandbox-reference.md>).
-//! - `ReadOnly` (plan mode): no writes outside the per-user temp directory. Network
-//!   only where the plan, once approved, returns to auto mode, where the shell has it
-//!   anyway: plan mode takes writing away from the mode it came from and adds nothing.
+//! - `ReadOnly` (plan mode): no writes outside the per-user temp directory, and the
+//!   network to read from, whichever mode the session came from: a plan rests on docs,
+//!   source and trackers, and plan mode is the same mode wherever it starts.
 //!
 //! Both policies also keep the shell away from other agents and from the routes out of
 //! the sandbox: it can neither read nor connect to other sessions' transcripts, memory

@@ -20,7 +20,14 @@ extensions, recipes and the rest. This file covers only what rabies changes.
 
 - **Plan mode.** This is a fourth mode beside `auto`, `approve` and `smart_approve`.
   The agent may read, search the code and the web (`web_search`, `web_fetch`),
-  start read-only subagents and run the shell read-only. Each turn reminds it, as Claude Code's plan mode does, to explore until
+  start read-only subagents and run the shell read-only. An MCP server's tool, such
+  as Notion's `search` through a gateway, asks first, whatever the server says of it:
+  the [MCP specification](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool-annotations)
+  makes `readOnlyHint` a hint a client must not rely on from a server it doesn't
+  trust, and a gateway may drop it. "Yes, it only reads" puts the tool on
+  `RABIES_READ_ONLY_TOOLS` in the config file, and from then on plan mode and
+  `smart_approve` run it without asking; rabies's own tools go by their own
+  annotations. Each turn reminds it, as Claude Code's plan mode does, to explore until
   it understands the task, to ask where what you want is unclear, and to end the turn
   with a question or a plan. It leaves through
   `present_plan`: the CLI shows the plan as markdown and asks whether to carry it
@@ -65,11 +72,11 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     asked about as `~/.ssh`, and a relative directory that leads outside the working
     directory is refused. Plan mode refuses, and a headless run refuses too, since
     nobody is there to ask.
-  - In plan mode there is no writing. The shell reaches the network only when the
-    session came from `auto`, where it has the network anyway, so the agent can read
-    what a plan rests on (an issue tracker, a results page) with the tools it would
-    use after approval. Plan mode from `approve` or `smart_approve` stays offline, so
-    nothing runs there unasked that those modes would ask about.
+  - In plan mode there is no writing, and the shell reaches the network, whichever
+    mode the session came from, so the agent can read what a plan rests on (docs,
+    source, an issue tracker, a results page) with the tools it would use after
+    approval. Plan mode is the same mode wherever it starts: from `approve` or
+    `smart_approve` too, read-only commands run without asking.
   - It may write the repository's git metadata, so commits work, but not the files
     git runs code from or follows elsewhere: config, hooks, the `.git` entry and the
     worktree pointers. Changes there never show in `git diff`.
