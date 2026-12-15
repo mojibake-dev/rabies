@@ -109,6 +109,12 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   through the shell come back too. The project's `.git` and its ignored files are
   left alone. A nested repository, such as a submodule, gets a snapshot of its own,
   and a restore covers it too.
+- **Side questions with `/btw`.** `/btw question` asks the model about the work so
+  far from the conversation alone, with no tools. The question and the answer stay out
+  of the history the model keeps; the answer shows in the transcript, and a later side
+  question is asked again with the earlier twenty until `/btw clear`. Each side question
+  is a request of its own, so a long conversation costs a full request. The semantics
+  follow [Claude Code's `/btw`](https://code.claude.com/docs/en/interactive-mode#side-questions-with-btw).
 - **Claude Code's instruction files as a fallback.** Where rabies finds no
   `.goosehints` or `AGENTS.md`, it reads the files Claude Code would read in the
   same place:

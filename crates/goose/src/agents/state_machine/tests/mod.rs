@@ -703,6 +703,51 @@ async fn rewind_summarizes_part_of_the_conversation_where_it_stands() -> Result<
     Ok(())
 }
 
+#[tokio::test]
+async fn a_side_question_is_answered_from_the_conversation_and_stays_out_of_it() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    api.on("first prompt").reply("worked on the config");
+    pipeline.run(["first prompt"]).await?;
+
+    api.on("what was the config file").reply("notes.txt");
+    let asked = pipeline.run(["/btw what was the config file"]).await?;
+    asked.assert_message(-1, Agent, "notes.txt");
+    assert_eq!(api.call_count(), 2);
+    let visible = agent_text(&asked);
+    assert!(visible.iter().any(|t| t.contains("worked on the config")));
+    assert!(!visible
+        .iter()
+        .any(|t| t.contains("what was the config file")));
+    assert!(!visible.iter().any(|t| t.contains("notes.txt")));
+
+    api.on("and the second").reply("extra.txt");
+    pipeline.run(["/btw and the second"]).await?;
+    let calls = api.calls();
+    let request = calls.last().expect("the second side question");
+    assert!(
+        request.input_contains("and the second"),
+        "the question is asked"
+    );
+    assert!(
+        request.input_contains("what was the config file"),
+        "the earlier side question is asked again: {}",
+        request.input()
+    );
+    assert!(request.input_orders("what was the config file", "and the second"));
+    assert!(request.input_contains("notes.txt"));
+
+    pipeline.run(["/btw clear"]).await?;
+    let again = pipeline.run(["/btw"]).await?;
+    again.assert_message(-1, Agent, "No side question has been asked yet");
+    api.on("next prompt").reply("next answer");
+    pipeline.run(["next prompt"]).await?;
+    let calls = api.calls();
+    let request = calls.last().expect("the request after the side questions");
+    assert!(!request.input_contains("what was the config file"));
+    assert!(!request.input_contains("notes.txt"));
+    Ok(())
+}
+
 fn agent_text(result: &pipeline::TestRun) -> Vec<String> {
     result
         .conversation()

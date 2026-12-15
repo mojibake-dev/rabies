@@ -167,6 +167,31 @@ impl ExtensionState for CheckpointState {
     const VERSION: &'static str = "v0";
 }
 
+/// rabies: the side questions asked with `/btw` and their answers, the newest twenty;
+/// they are asked again with a later side question and never enter the history the
+/// model keeps.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BtwState {
+    pub exchanges: Vec<BtwExchange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BtwExchange {
+    pub question: String,
+    pub answer: String,
+}
+
+impl ExtensionState for BtwState {
+    const EXTENSION_NAME: &'static str = "btw";
+    const VERSION: &'static str = "v0";
+}
+
+impl BtwState {
+    pub fn of(session: &Session) -> Self {
+        Self::from_extension_data(&session.extension_data).unwrap_or_default()
+    }
+}
+
 impl CheckpointState {
     pub fn of(session: &Session) -> Self {
         Self::from_extension_data(&session.extension_data).unwrap_or_default()

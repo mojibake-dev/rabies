@@ -17,15 +17,16 @@ use oi_kit_providers::typesafe::{TypeSafeProvider, TYPESAFE_DEFAULT_HOST};
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::state_machine::{
-    recipe_unsupported_message, CheckpointOperation, CompactionMode, CompactionOperation,
-    ContextRelevanceOperation, DoctorOperation, ExpiredToolsOperation, FinalOutputOperation,
-    GooseEffect, GooseExtensions, GooseFinalOutputSchemaSource, GooseInferenceProvider,
-    GooseInferenceRequestPreparer, GooseSkillSource, GooseToolApproval, InferenceRunner,
-    McpPromptOperation, Operation, PipelineOperation, PlatformExtensionOperation, ProjectOperation,
-    RecipeOperation, RetryOperation, SkillOperation, SlashCommandOperation, StateMachine,
-    StatusOperation, Step, StopHookOperation, SubagentOperation, SubdirectoryHintOperation,
-    ThinkingRecoveryOperation, ToolApprovalOperation, ToolDeferral, ToolDeferralOperation,
-    ToolPairCompactionOperation, UnavailableDecisions, UnhandledToolCallsOperation, NO_SKILLS_HELP,
+    recipe_unsupported_message, BtwOperation, CheckpointOperation, CompactionMode,
+    CompactionOperation, ContextRelevanceOperation, DoctorOperation, ExpiredToolsOperation,
+    FinalOutputOperation, GooseEffect, GooseExtensions, GooseFinalOutputSchemaSource,
+    GooseInferenceProvider, GooseInferenceRequestPreparer, GooseSkillSource, GooseToolApproval,
+    InferenceRunner, McpPromptOperation, Operation, PipelineOperation, PlatformExtensionOperation,
+    ProjectOperation, RecipeOperation, RetryOperation, SkillOperation, SlashCommandOperation,
+    StateMachine, StatusOperation, Step, StopHookOperation, SubagentOperation,
+    SubdirectoryHintOperation, ThinkingRecoveryOperation, ToolApprovalOperation, ToolDeferral,
+    ToolDeferralOperation, ToolPairCompactionOperation, UnavailableDecisions,
+    UnhandledToolCallsOperation, NO_SKILLS_HELP,
 };
 use crate::agents::subagent_handler::ForegroundSubagentRunner;
 use crate::agents::tool_execution::DECLINED_RESPONSE;
@@ -168,6 +169,9 @@ pub(crate) fn build_state_machine(
             compaction.clone(),
         )),
         Arc::new(BangCommandOperation::new("shell", "command")),
+        Arc::new(BtwOperation::new(Arc::new(
+            GooseCompactionModel::new(provider.clone(), model_config.clone()).with_purpose("btw"),
+        ))),
     ];
     if let Some(compaction) = compaction {
         if let Some(decisions) = context_relevance {

@@ -155,6 +155,10 @@ impl ApiCall {
         request_input(&self.body).contains(needle)
     }
 
+    pub(super) fn input(&self) -> String {
+        request_input(&self.body)
+    }
+
     /// Whether `first` comes before `later` in the request's input, both being in it.
     pub(super) fn input_orders(&self, first: &str, later: &str) -> bool {
         let input = request_input(&self.body);

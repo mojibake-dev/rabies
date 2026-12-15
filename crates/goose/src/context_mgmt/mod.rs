@@ -146,6 +146,7 @@ pub async fn check_if_compaction_needed(
 pub(crate) struct GooseCompactionModel {
     provider: Arc<dyn Provider>,
     model_config: ModelConfig,
+    purpose: &'static str,
 }
 
 impl GooseCompactionModel {
@@ -153,7 +154,13 @@ impl GooseCompactionModel {
         Self {
             provider,
             model_config,
+            purpose: "compaction",
         }
+    }
+
+    pub(crate) fn with_purpose(mut self, purpose: &'static str) -> Self {
+        self.purpose = purpose;
+        self
     }
 }
 
@@ -169,7 +176,7 @@ impl oi_kit_context_management::CompactionModel for GooseCompactionModel {
             self.provider.as_ref(),
             &self.model_config,
             &session_id,
-            "compaction",
+            self.purpose,
         );
         let result = crate::model_config::complete_one_shot(
             self.provider.as_ref(),
