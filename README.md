@@ -127,7 +127,12 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   guards check every shell command: printing a source file's lines with `sed -n`,
   `head`, `tail` or `cat`, or editing in place with `sed -i`, `perl -i` or a one-off
   script, is refused with the excerpt or splice command to use instead. Without the
-  binaries the tools say how to install them and the guards stand aside.
+  binaries the tools say how to install them and the guards stand aside. The session
+  remembers which files it has read with `show` or changed with `edit`, `splice` and
+  `write`. `write` refuses to overwrite one that changed on disk since, as a formatter
+  or the user may have changed it, and says to read it again. After the context is
+  compacted, the five most recent of them go back into it as they are on disk, each cut
+  at 400 lines or 16 KB, so the model goes on editing without reading them again.
 - **Web tools.** `web_search` queries a SearXNG instance, asking for the `general`
   and `it` categories and ranking by SearXNG's own score. `web_fetch` returns a page
   as markdown.

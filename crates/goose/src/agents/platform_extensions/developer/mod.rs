@@ -1,6 +1,7 @@
 mod code_tools;
 mod edit;
 pub mod image;
+pub mod reads;
 pub mod sandbox;
 pub mod shell;
 mod shell_output_streaming;
@@ -286,13 +287,29 @@ impl PlatformExtension for DeveloperClient {
                 Err(error) => Ok(ShellTool::error_result(&format!("Error: {error}"), None)),
             },
             "write" => match Self::parse_args::<FileWriteParams>(arguments) {
-                Ok(params) => Ok(self.edit_tools.file_write_with_cwd(params, working_dir)),
+                Ok(params) => {
+                    let path = edit::resolve_path(&params.path, working_dir);
+                    // rabies: a file changed since the session saw it is not written whole.
+                    if path.exists() {
+                        if let Some(reason) = reads::stale_write(&ctx.session_id, &path) {
+                            return Ok(CallToolResult::error(vec![visible_text(reason)]));
+                        }
+                    }
+                    let result = self.edit_tools.file_write_with_cwd(params, working_dir);
+                    reads::keep(&ctx.session_id, &path, &result);
+                    Ok(result)
+                }
                 Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
                     "Error: {error}"
                 ))])),
             },
             "edit" => match Self::parse_args::<FileEditParams>(arguments) {
-                Ok(params) => Ok(self.edit_tools.file_edit_with_cwd(params, working_dir)),
+                Ok(params) => {
+                    let path = edit::resolve_path(&params.path, working_dir);
+                    let result = self.edit_tools.file_edit_with_cwd(params, working_dir);
+                    reads::keep(&ctx.session_id, &path, &result);
+                    Ok(result)
+                }
                 Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
                     "Error: {error}"
                 ))])),
@@ -313,13 +330,31 @@ impl PlatformExtension for DeveloperClient {
                 ))])),
             },
             code_tools::EXCERPT => match Self::parse_args::<code_tools::ExcerptParams>(arguments) {
-                Ok(params) => Ok(code_tools::excerpt(params, working_dir, cancel_token).await),
+                Ok(params) => {
+                    let shown = params.op == code_tools::ExcerptOp::Show;
+                    let result = code_tools::excerpt(params, working_dir, cancel_token).await;
+                    if shown && result.is_error != Some(true) {
+                        for path in code_tools::shown_paths(&result) {
+                            reads::record(&ctx.session_id, &edit::resolve_path(&path, working_dir));
+                        }
+                    }
+                    Ok(result)
+                }
                 Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
                     "Error: {error}"
                 ))])),
             },
             code_tools::SPLICE => match Self::parse_args::<code_tools::SpliceParams>(arguments) {
-                Ok(params) => Ok(code_tools::splice(params, working_dir, cancel_token).await),
+                Ok(params) => {
+                    let script = (!params.dry_run).then(|| params.script.clone());
+                    let result = code_tools::splice(params, working_dir, cancel_token).await;
+                    if let Some(script) = script.filter(|_| result.is_error != Some(true)) {
+                        for path in code_tools::changed_paths(&script) {
+                            reads::record(&ctx.session_id, &edit::resolve_path(path, working_dir));
+                        }
+                    }
+                    Ok(result)
+                }
                 Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
                     "Error: {error}"
                 ))])),

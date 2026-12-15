@@ -185,6 +185,48 @@ pub async fn splice(
     finished(SPLICE, ran)
 }
 
+/// The files a splice script changes: its `=== PATH` headers.
+pub fn changed_paths(script: &str) -> impl Iterator<Item = &str> {
+    script
+        .lines()
+        .filter_map(|line| line.strip_prefix("=== ").map(str::trim))
+}
+
+/// The files an excerpt's output names, one per item shown: each opens with `PATH:LINE`.
+pub fn shown_paths(result: &CallToolResult) -> Vec<String> {
+    result
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .flat_map(str::lines)
+        .filter(|line| !line.starts_with(char::is_whitespace))
+        .filter_map(|line| {
+            line.split_once(':')
+                .filter(|(_, rest)| rest.starts_with(|c: char| c.is_ascii_digit()))
+                .map(|(path, _)| path.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn paths_are_read_off_the_headers_and_the_lines_they_open() {
+    let script = "=== src/a.rs\n@@ line 1\n context\n===  src/b.rs \n@@ append\n+x";
+    assert_eq!(
+        changed_paths(script).collect::<Vec<_>>(),
+        ["src/a.rs", "src/b.rs"]
+    );
+    let result = CallToolResult::success(vec![visible_text(
+        "src/a.rs:10-20 fn a\n   10\tfn a() {}\nsrc/b.rs:5 fn b\n   5\tfn b() {}",
+    )]);
+    assert_eq!(
+        shown_paths(&result),
+        ["src/a.rs".to_string(), "src/b.rs".to_string()]
+    );
+}
+
 /// Runs both guards on a shell command; `Some(reason)` refuses it. A guard that is not
 /// installed, fails to run, or takes too long stands aside.
 pub async fn refusal(command: &str, cwd: Option<&Path>) -> Option<String> {
