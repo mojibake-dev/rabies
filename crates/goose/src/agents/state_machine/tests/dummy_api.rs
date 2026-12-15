@@ -45,6 +45,7 @@ enum ApiResponse {
     },
     NoChoices,
     OutputLimit,
+    CutReply(String),
     ReasoningOutputLimit(String),
     ContextLimitError(String),
     ServerError(String),
@@ -407,6 +408,10 @@ impl<'a> ApiRuleBuilder<'a> {
         self.configured(ApiResponse::OutputLimit)
     }
 
+    pub(super) fn cut_reply(self, text: impl Into<String>) -> ConfiguredResponse<'a> {
+        self.configured(ApiResponse::CutReply(text.into()))
+    }
+
     pub(super) fn reasoning_output_limit(
         self,
         reasoning: impl Into<String>,
@@ -612,6 +617,9 @@ impl DummyApiState {
             }
             ApiResponse::NoChoices => sse_response(no_choices_events(&id, model)),
             ApiResponse::OutputLimit => sse_response(output_limit_events(&meta(0))),
+            ApiResponse::CutReply(text) => {
+                sse_response(cut_reply_events(&meta(text.chars().count() as i64), &text))
+            }
             ApiResponse::ReasoningOutputLimit(reasoning) => sse_response(
                 reasoning_output_limit_events(&meta(reasoning.chars().count() as i64), &reasoning),
             ),
@@ -811,6 +819,27 @@ fn no_choices_events(id: &str, model: &str) -> String {
         }),
     );
     events.push_str("data: [DONE]\n\n");
+    events
+}
+
+fn cut_reply_events(meta: &ResponseMeta, text: &str) -> String {
+    let mut events = String::new();
+    for chunk in split_reply(text) {
+        push_event(
+            &mut events,
+            json!({
+                "id": meta.id,
+                "object": "chat.completion.chunk",
+                "model": meta.model,
+                "choices": [{
+                    "index": 0,
+                    "delta": { "content": chunk },
+                    "finish_reason": null
+                }]
+            }),
+        );
+    }
+    events.push_str(&output_limit_events(meta));
     events
 }
 

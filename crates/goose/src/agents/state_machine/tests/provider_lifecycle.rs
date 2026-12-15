@@ -5,7 +5,8 @@ use super::dummy_api::ProviderFeatures;
 use super::pipeline::MessageKind::{Agent, Error, Thinking, ToolCall, ToolResponse};
 use super::pipeline::{test_pipeline, test_pipeline_with};
 use crate::agents::state_machine::ops_thinking_recovery::{
-    THINKING_ONLY_CONTINUATION_MESSAGE, THINKING_ONLY_TURN_MESSAGE,
+    OUTPUT_LIMIT_CONTINUATION_MESSAGE, THINKING_ONLY_CONTINUATION_MESSAGE,
+    THINKING_ONLY_TURN_MESSAGE,
 };
 use crate::agents::AgentEvent;
 use crate::conversation::fix_conversation;
@@ -321,9 +322,30 @@ async fn provider_lifecycle() -> Result<()> {
     let result = pipeline.run(["after empty reply"]).await?;
     result.assert_message(-1, Agent, "recovered from empty reply");
 
-    api.on("hit the output limit").output_limit();
+    // The limit answers the first call only; the resume that follows gets the reply.
+    api.on("hit the output limit")
+        .reply("resumed after the cut");
+    api.on("hit the output limit").output_limit().times(1);
+    let calls_before = api.call_count();
     let result = pipeline.run(["hit the output limit"]).await?;
-    let marker = result.conversation().last().expect("output-limit marker");
+    assert_eq!(
+        api.call_count() - calls_before,
+        2,
+        "the output limit prompts the model to resume once"
+    );
+    result.assert_message(-1, Agent, "resumed after the cut");
+    assert!(api
+        .calls()
+        .last()
+        .expect("resume request")
+        .input_contains(OUTPUT_LIMIT_CONTINUATION_MESSAGE));
+    let marker = result
+        .conversation()
+        .messages()
+        .iter()
+        .rev()
+        .find(|message| message.metadata.output_token_limit_reached)
+        .expect("output-limit marker");
     assert!(marker.metadata.output_token_limit_reached);
     assert!(marker.content.is_empty());
     assert!(result.events.iter().any(|event| {
@@ -331,20 +353,24 @@ async fn provider_lifecycle() -> Result<()> {
     }));
 
     api.on("hit the reasoning output limit")
-        .reasoning_output_limit("I will reason until the budget runs out.");
+        .reply("answered after the reasoning limit");
+    api.on("hit the reasoning output limit")
+        .reasoning_output_limit("I will reason until the budget runs out.")
+        .times(1);
     let calls_before = api.call_count();
     let result = pipeline.run(["hit the reasoning output limit"]).await?;
     assert_eq!(
         api.call_count() - calls_before,
-        1,
-        "a reasoning-only length stop must not be retried"
+        2,
+        "a reasoning-only length stop is resumed once"
     );
+    result.assert_message(-1, Agent, "answered after the reasoning limit");
     assert!(result.conversation().messages().iter().all(|message| {
         let text = message.as_concat_text();
         !text.contains(THINKING_ONLY_CONTINUATION_MESSAGE)
             && !text.contains(THINKING_ONLY_TURN_MESSAGE)
     }));
-    assert!(result.conversation().last().is_some_and(|message| {
+    assert!(result.conversation().messages().iter().any(|message| {
         message.role == Role::Assistant && message.metadata.output_token_limit_reached
     }));
     assert!(result.events.iter().any(|event| {
@@ -461,6 +487,43 @@ async fn thinking_only_response_with_whitespace_is_prompted_to_continue() -> Res
     let result = pipeline.run(["think with blank text"]).await?;
     assert_eq!(api.call_count(), 2);
     result.assert_message(-1, Agent, "recovered after thinking");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_answer_cut_by_the_output_limit_is_resumed_up_to_three_times() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    api.on("cut off forever")
+        .cut_reply("The first part of an answer");
+
+    let result = pipeline.run(["cut off forever"]).await?;
+    assert_eq!(api.call_count(), 4, "three resumes, then the turn ends");
+    let continuations = result
+        .conversation()
+        .messages()
+        .iter()
+        .filter(|message| {
+            message
+                .as_concat_text()
+                .contains(OUTPUT_LIMIT_CONTINUATION_MESSAGE)
+        })
+        .count();
+    assert_eq!(continuations, 3);
+    let last = result.conversation().last().expect("the last cut answer");
+    assert!(last.metadata.output_token_limit_reached);
+    assert!(last
+        .as_concat_text()
+        .contains("The first part of an answer"));
+
+    api.on("after the cut").reply("answering again");
+    let result = pipeline.run(["after the cut"]).await?;
+    assert_eq!(
+        api.call_count(),
+        5,
+        "a new turn starts with no resumes spent"
+    );
+    result.assert_message(-1, Agent, "answering again");
+
     Ok(())
 }
 

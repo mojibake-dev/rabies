@@ -133,6 +133,11 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   or the user may have changed it, and says to read it again. After the context is
   compacted, the five most recent of them go back into it as they are on disk, each cut
   at 400 lines or 16 KB, so the model goes on editing without reading them again.
+- **An answer cut by the output limit resumes.** When the model stops at its output
+  limit, mid-answer or after reasoning alone, the turn goes on: the model is asked to
+  resume exactly where it stopped, without apology or recap, up to three times, and the
+  warning says so. A thinking-only reply that stopped short of the limit is asked to
+  continue as before.
 - **Web tools.** `web_search` queries a SearXNG instance, asking for the `general`
   and `it` categories and ranking by SearXNG's own score. `web_fetch` returns a page
   as markdown.

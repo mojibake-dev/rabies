@@ -19,7 +19,13 @@ pub(crate) const THINKING_ONLY_CONTINUATION_MESSAGE: &str =
     "You did some thinking but did not produce an answer. Please continue.";
 pub(crate) const THINKING_ONLY_TURN_MESSAGE: &str =
     "The model finished thinking but did not produce an answer. Please resend your message to continue.";
+pub(crate) const OUTPUT_LIMIT_CONTINUATION_MESSAGE: &str =
+    "Your answer hit the output limit and was cut off. Resume exactly where it stopped, without apology or recap, and break what remains into smaller pieces.";
 const MAX_THINKING_RECOVERY_ATTEMPTS: usize = 3;
+/// rabies: how often one turn resumes an answer the output limit cut, before the
+/// client's warning stands and the user decides.
+const MAX_OUTPUT_LIMIT_RECOVERIES: usize = 3;
+const OUTPUT_LIMIT_RECOVERY: &str = "output_limit_recovery";
 
 pub(crate) fn is_thinking_content(content: &MessageContent) -> bool {
     match content {
@@ -58,6 +64,19 @@ fn reached_output_token_limit(messages: &[Message]) -> bool {
         .any(|message| message.metadata.output_token_limit_reached)
 }
 
+/// The output-limit continuations already made in this turn.
+fn output_limit_recoveries(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .filter(|message| {
+            message
+                .metadata
+                .operation_note(OUTPUT_LIMIT_RECOVERY, RESPONSE_RECOVERY_RETRIED)
+                .is_some()
+        })
+        .count()
+}
+
 pub struct ThinkingRecoveryOperation;
 
 #[async_trait]
@@ -73,10 +92,26 @@ impl Operation<Session, GooseEffect> for ThinkingRecoveryOperation {
         emit: &Emitter,
     ) -> Result<OperationResult<GooseEffect>> {
         let messages = messages_since_kickoff(conversation)?;
-        if !ends_turn(messages)
-            || !is_thinking_only_turn(messages)
-            || reached_output_token_limit(messages)
-        {
+        if !ends_turn(messages) {
+            return not_applicable();
+        }
+
+        let recoveries = output_limit_recoveries(messages);
+        if reached_output_token_limit(messages) {
+            if recoveries >= MAX_OUTPUT_LIMIT_RECOVERIES {
+                return not_applicable();
+            }
+            warn!(
+                "Provider stopped at the output limit; prompting it to resume ({}/{})",
+                recoveries + 1,
+                MAX_OUTPUT_LIMIT_RECOVERIES
+            );
+            let continuation =
+                recovery_message(OUTPUT_LIMIT_CONTINUATION_MESSAGE, OUTPUT_LIMIT_RECOVERY);
+            return applied([continuation.into()]);
+        }
+
+        if !is_thinking_only_turn(messages) {
             return not_applicable();
         }
 
@@ -106,4 +141,15 @@ impl Operation<Session, GooseEffect> for ThinkingRecoveryOperation {
             applied([message.into()])
         }
     }
+}
+
+/// A request to go on that only the model sees, marked as this operation's.
+fn recovery_message(text: &str, operation: &str) -> Message {
+    let mut continuation = Message::user().with_text(text).with_visibility(false, true);
+    continuation.metadata.set_operation_note(
+        operation,
+        RESPONSE_RECOVERY_RETRIED,
+        serde_json::json!(true),
+    );
+    continuation
 }

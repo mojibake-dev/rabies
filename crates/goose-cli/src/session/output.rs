@@ -36,7 +36,7 @@ const OUTPUT_TOKEN_LIMIT_WARNING: &str =
 const EMPTY_OUTPUT_TOKEN_LIMIT_WARNING: &str =
     "Warning: Response reached the model's output-token limit before returning content.";
 const REASONING_OUTPUT_TOKEN_LIMIT_WARNING: &str =
-    "Warning: Reasoning used the model's output-token budget before producing an answer. Resend your message or run /compact to continue.";
+    "Warning: Reasoning used the model's output-token budget before producing an answer. The model is asked to continue; if nothing follows, resend your message or run /compact.";
 
 fn accent<T: Display>(value: T) -> StyledObject<T> {
     style(value).cyan()
