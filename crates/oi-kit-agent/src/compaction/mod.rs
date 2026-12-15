@@ -30,15 +30,18 @@ use crate::operation::{
     applied, last_effective_role, messages_since_kickoff, not_applicable, trailing_error,
     yielded_with, ConversationEffect, Emitter, Operation, OperationResult,
 };
-use layout::{compacted_conversation, latest_prompt, window_compacted};
+use layout::{compacted_conversation, latest_prompt, restore_budget, window_compacted};
 pub use layout::{
     CONVERSATION_CONTINUATION_TEXT, MANUAL_COMPACT_CONTINUATION_TEXT, TOOL_LOOP_CONTINUATION_TEXT,
 };
 
-const NAME: &str = "compaction";
+pub const NAME: &str = "compaction";
 const REQUEST_NOTE: &str = "request";
 const MANUAL_NOTE: &str = "manual";
 const PROMPT_NOTE: &str = "prompt";
+/// What the skills left of the restore budget, in characters, for the files the host
+/// puts back after a summary.
+pub const RESTORE_NOTE: &str = "restore";
 const COMPACTION_THINKING_TEXT: &str = "Compacting the conversation...";
 const COMPACTION_COMPLETE_TEXT: &str = "Compaction complete";
 
@@ -375,7 +378,8 @@ impl CompactionOperation {
         mut effects: Vec<E>,
         emit: &Emitter,
     ) -> Result<OperationResult<E>> {
-        let mut compacted = compacted_conversation(messages, end, summary, prompt, manual);
+        let budget = restore_budget(self.context_limit, self.threshold);
+        let mut compacted = compacted_conversation(messages, end, summary, prompt, manual, budget);
         if let Some(request_index) = request_index {
             let tail = &messages[request_index..];
             for (offset, _) in tail
@@ -540,7 +544,8 @@ impl CompactionOperation {
         .await
         {
             Ok(summary) => {
-                let compacted = window_compacted(messages, start, end, summary.message);
+                let budget = restore_budget(self.context_limit, self.threshold);
+                let compacted = window_compacted(messages, start, end, summary.message, budget);
                 Ok(vec![
                     E::record_usage(summary.usage),
                     E::compact(compacted),

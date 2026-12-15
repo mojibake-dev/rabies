@@ -1,3 +1,4 @@
+use super::{NAME, RESTORE_NOTE};
 use crate::skills::{loaded_skills, SKILL_NOTE};
 use oi_kit_provider_types::conversation::message::{Message, MessageContent, MessageMetadata};
 use oi_kit_provider_types::conversation::{merge_consecutive_messages, Conversation};
@@ -5,6 +6,12 @@ use rmcp::model::Role;
 
 const MAX_RESTORED_SKILLS: usize = 5;
 const MAX_RESTORED_SKILL_CHARS: usize = 20_000;
+/// rabies: what goes back after a summary is at most this share of the room a summary
+/// frees at the threshold, so a small context is not filled again at once. The skills
+/// go back first, most recent first; the files get what is left, which the summary
+/// carries for the host.
+const RESTORED_SHARE: usize = 5;
+const CHARS_PER_TOKEN: usize = 4;
 
 pub const CONVERSATION_CONTINUATION_TEXT: &str =
     "Your context was compacted. The previous message contains a summary of the conversation so far.
@@ -55,6 +62,7 @@ pub(super) fn compacted_conversation(
     summary: Message,
     prompt: Option<usize>,
     manual: bool,
+    budget: usize,
 ) -> Conversation {
     let prompt_is_latest = prompt.is_some_and(|index| {
         messages[index + 1..end]
@@ -82,15 +90,15 @@ pub(super) fn compacted_conversation(
         .with_text(continuation_text)
         .with_metadata(MessageMetadata::agent_only());
     let continuation_created = continuation.created;
-    let (merged, _issues) = merge_consecutive_messages(vec![summary, continuation]);
-    compacted.extend(merged);
     // rabies: the skills the conversation loaded are loaded again after the
     // summary, the most recent five, unless the prompt issued again carries one.
     let kept: &[Message] = prompt.map_or(&[], |index| &messages[index..=index]);
-    compacted.extend(restored_skills(
+    compacted.extend(summarized(
+        summary,
+        continuation,
         &messages[..end],
         kept,
-        continuation_created,
+        budget,
     ));
 
     if let Some(index) = prompt {
@@ -128,6 +136,7 @@ pub(super) fn window_compacted(
     start: usize,
     end: usize,
     summary: Message,
+    budget: usize,
 ) -> Conversation {
     let mut compacted: Vec<Message> = messages[..start].to_vec();
     compacted.extend(messages[start..end].iter().map(|message| {
@@ -138,13 +147,12 @@ pub(super) fn window_compacted(
     let continuation = Message::assistant()
         .with_text(MANUAL_COMPACT_CONTINUATION_TEXT)
         .with_metadata(MessageMetadata::agent_only());
-    let continuation_created = continuation.created;
-    let (merged, _issues) = merge_consecutive_messages(vec![summary, continuation]);
-    compacted.extend(merged);
-    compacted.extend(restored_skills(
+    compacted.extend(summarized(
+        summary,
+        continuation,
         &messages[start..end],
         &messages[end..],
-        continuation_created,
+        budget,
     ));
     let mut latest = compacted.last().map_or(0, |message| message.created);
     for message in &messages[end..] {
@@ -157,22 +165,60 @@ pub(super) fn window_compacted(
     Conversation::new_unvalidated(compacted)
 }
 
-/// rabies: the skills loaded in `messages` are loaded again after a summary, the
-/// most recent five, except those the messages still in the context carry.
-fn restored_skills(messages: &[Message], kept: &[Message], created: i64) -> Vec<Message> {
+/// rabies: what goes back after a summary, in characters: [`RESTORED_SHARE`] of the
+/// tokens the threshold leaves, at about [`CHARS_PER_TOKEN`] to a token.
+pub(super) fn restore_budget(context_limit: usize, threshold: f64) -> usize {
+    (context_limit as f64 * threshold) as usize * CHARS_PER_TOKEN / RESTORED_SHARE
+}
+
+/// The summary, its continuation and the skills loaded again after them, dated as
+/// the continuation is; the summary carries what the skills left of the budget.
+fn summarized(
+    summary: Message,
+    continuation: Message,
+    window: &[Message],
+    kept: &[Message],
+    budget: usize,
+) -> Vec<Message> {
+    let (restored, left) = restored_skills(window, kept, budget, continuation.created);
+    let mut summary = summary;
+    summary
+        .metadata
+        .set_operation_note(NAME, RESTORE_NOTE, serde_json::json!(left));
+    let (mut block, _issues) = merge_consecutive_messages(vec![summary, continuation]);
+    block.extend(restored);
+    block
+}
+
+/// rabies: the skills loaded in `window` are loaded again after a summary, the most
+/// recent first and the most five, within `budget` characters and except those the
+/// messages still in the context carry; also what of the budget they left.
+fn restored_skills(
+    window: &[Message],
+    kept: &[Message],
+    budget: usize,
+    created: i64,
+) -> (Vec<Message>, usize) {
     let carried: Vec<String> = loaded_skills(kept)
         .into_iter()
         .map(|(name, _)| name)
         .collect();
-    let mut restored: Vec<Message> = loaded_skills(messages)
-        .into_iter()
-        .rev()
-        .filter(|(name, _)| !carried.contains(name))
-        .take(MAX_RESTORED_SKILLS)
-        .map(|(name, text)| restored_skill(&name, &text, created))
-        .collect();
+    let mut restored: Vec<Message> = Vec::new();
+    let mut left = budget;
+    for (name, text) in loaded_skills(window).into_iter().rev() {
+        if carried.contains(&name) || restored.len() == MAX_RESTORED_SKILLS {
+            continue;
+        }
+        let message = restored_skill(&name, &text, created);
+        let cost = message.as_concat_text().len();
+        if cost > left {
+            break;
+        }
+        left -= cost;
+        restored.push(message);
+    }
     restored.reverse();
-    restored
+    (restored, left)
 }
 
 /// The skill as the model last had it, marked so that a later compaction loads
@@ -189,7 +235,7 @@ fn restored_skill(name: &str, text: &str, created: i64) -> Message {
         text
     };
     let mut full = format!(
-        "The /{name} skill was loaded earlier in this conversation. Its instructions follow again, and still apply.\n\n{text}"
+        "The /{name} skill was loaded earlier in this conversation. Its instructions follow again, for any work it guides that is still going on.\n\n{text}"
     );
     if cut {
         full.push_str(&format!(
@@ -234,6 +280,7 @@ mod tests {
             summary,
             latest_prompt(&messages),
             false,
+            usize::MAX,
         );
 
         let agent_texts: Vec<String> = compacted
@@ -288,6 +335,7 @@ mod tests {
             summary,
             latest_prompt(&messages),
             false,
+            usize::MAX,
         );
 
         let agent_texts: Vec<String> = compacted
@@ -300,11 +348,11 @@ mod tests {
             [
                 "summary".to_owned(),
                 CONVERSATION_CONTINUATION_TEXT.to_owned(),
-                "The /second skill was loaded earlier in this conversation. Its instructions follow again, and still apply.\n\nsecond skill text".to_owned(),
-                "The /third skill was loaded earlier in this conversation. Its instructions follow again, and still apply.\n\nthird skill text".to_owned(),
-                "The /fourth skill was loaded earlier in this conversation. Its instructions follow again, and still apply.\n\nfourth skill text".to_owned(),
-                "The /fifth skill was loaded earlier in this conversation. Its instructions follow again, and still apply.\n\nfifth skill text".to_owned(),
-                "The /sixth skill was loaded earlier in this conversation. Its instructions follow again, and still apply.\n\nsixth skill text".to_owned(),
+                "The /second skill was loaded earlier in this conversation. Its instructions follow again, for any work it guides that is still going on.\n\nsecond skill text".to_owned(),
+                "The /third skill was loaded earlier in this conversation. Its instructions follow again, for any work it guides that is still going on.\n\nthird skill text".to_owned(),
+                "The /fourth skill was loaded earlier in this conversation. Its instructions follow again, for any work it guides that is still going on.\n\nfourth skill text".to_owned(),
+                "The /fifth skill was loaded earlier in this conversation. Its instructions follow again, for any work it guides that is still going on.\n\nfifth skill text".to_owned(),
+                "The /sixth skill was loaded earlier in this conversation. Its instructions follow again, for any work it guides that is still going on.\n\nsixth skill text".to_owned(),
                 "the real current request".to_owned(),
             ]
         );
@@ -354,7 +402,14 @@ mod tests {
             .with_text("summary")
             .with_metadata(MessageMetadata::agent_only().with_compaction_summary());
 
-        let compacted = compacted_conversation(&messages, messages.len(), summary, prompt, false);
+        let compacted = compacted_conversation(
+            &messages,
+            messages.len(),
+            summary,
+            prompt,
+            false,
+            usize::MAX,
+        );
 
         let texts: Vec<String> = compacted
             .agent_visible_messages()
@@ -376,8 +431,14 @@ mod tests {
             ["other", "carried"]
         );
 
-        let compacted =
-            compacted_conversation(&messages, messages.len(), summary_clone(), None, false);
+        let compacted = compacted_conversation(
+            &messages,
+            messages.len(),
+            summary_clone(),
+            None,
+            false,
+            usize::MAX,
+        );
         let texts: Vec<String> = compacted
             .agent_visible_messages()
             .iter()
@@ -404,9 +465,9 @@ mod tests {
             .with_text("summary")
             .with_metadata(MessageMetadata::agent_only().with_compaction_summary());
         summary.created = 100;
-        let restored_review = "The /review skill was loaded earlier in this conversation. Its instructions follow again, and still apply.\n\nHOT_SKILL_INSTRUCTION";
+        let restored_review = "The /review skill was loaded earlier in this conversation. Its instructions follow again, for any work it guides that is still going on.\n\nHOT_SKILL_INSTRUCTION";
 
-        let up_to = window_compacted(&messages, 1, 4, summary.clone());
+        let up_to = window_compacted(&messages, 1, 4, summary.clone(), usize::MAX);
         let texts: Vec<String> = up_to
             .agent_visible_messages()
             .iter()
@@ -432,7 +493,7 @@ mod tests {
             "kept messages date no earlier than the summary"
         );
 
-        let from = window_compacted(&messages, 1, 5, summary.clone());
+        let from = window_compacted(&messages, 1, 5, summary.clone(), usize::MAX);
         let texts: Vec<String> = from
             .agent_visible_messages()
             .iter()
@@ -452,12 +513,63 @@ mod tests {
 
         messages[4] = skill_load("review", "the skill as the kept prompt has it");
         messages[4].created = 50;
-        let carried = window_compacted(&messages, 1, 4, summary);
+        let carried = window_compacted(&messages, 1, 4, summary, usize::MAX);
         assert_eq!(
             carried.agent_visible_messages().len(),
             4,
             "a skill the kept messages still carry is not repeated"
         );
+    }
+
+    #[test]
+    fn the_skills_restored_after_a_summary_fit_the_budget_most_recent_first() {
+        let skill = |name: &str| {
+            let mut message = Message::user()
+                .with_text(format!("{name} skill text"))
+                .with_metadata(MessageMetadata::agent_only());
+            message
+                .metadata
+                .set_operation_note(SKILL_NOTE, name, serde_json::Value::Null);
+            message
+        };
+        let cost = |name: &str| {
+            restored_skill(name, &format!("{name} skill text"), 0)
+                .as_concat_text()
+                .len()
+        };
+        assert_eq!(restore_budget(32_000, 0.8), 20_480);
+        let messages = vec![
+            skill("old"),
+            Message::assistant().with_text("a reply"),
+            skill("new"),
+        ];
+        let budget = cost("old") + cost("new") - 1;
+
+        let compacted = compacted_conversation(
+            &messages,
+            messages.len(),
+            summary_clone(),
+            None,
+            false,
+            budget,
+        );
+
+        let visible: Vec<Message> = compacted.agent_visible_messages().into_iter().collect();
+        assert_eq!(
+            loaded_skills(&visible)
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["new"],
+            "the most recent skill goes back and the older one does not fit"
+        );
+        let left = compacted
+            .messages()
+            .iter()
+            .find(|message| message.is_compaction_summary())
+            .and_then(|message| message.metadata.operation_note(NAME, RESTORE_NOTE))
+            .and_then(serde_json::Value::as_u64);
+        assert_eq!(left, Some((budget - cost("new")) as u64));
     }
 
     fn skill_load(name: &str, text: &str) -> Message {
