@@ -666,6 +666,15 @@ async fn rewind_summarizes_part_of_the_conversation_where_it_stands() -> Result<
         .position(|text| text == "second prompt")
         .expect("the prompt kept after the summary");
     assert!(marker < kept_prompt);
+    let now = chrono::Utc::now().timestamp();
+    assert!(
+        up_to
+            .conversation()
+            .messages()
+            .iter()
+            .all(|message| message.created <= now),
+        "nothing is dated ahead of now"
+    );
 
     api.on("third prompt").reply("third answer");
     pipeline.run(["third prompt"]).await?;

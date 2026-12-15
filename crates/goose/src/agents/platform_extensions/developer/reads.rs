@@ -13,6 +13,10 @@ use crate::conversation::message::Message;
 const RESTORED_FILES: usize = 5;
 const RESTORED_LINES: usize = 400;
 const RESTORED_BYTES: usize = 16 * 1024;
+const LEAD: &str =
+    "Files you read or changed before the context was compacted, as they are on disk \
+                    now, most recent first, so you can go on without reading them again. Change \
+                    them with edit or splice; read them again when in doubt.";
 /// A filesystem stamps a write with a coarser clock than `SystemTime::now()`, so a change
 /// this close to the session's own read or write is not taken for someone else's.
 const SAME_MOMENT: Duration = Duration::from_secs(2);
@@ -72,8 +76,9 @@ pub fn stale_write(session_id: &str, path: &Path) -> Option<String> {
 }
 
 /// The files the session saw most recently, as they are on disk now, in one message for
-/// the model alone; `None` when there is nothing to put back.
-pub async fn restored(session_id: &str) -> Option<Message> {
+/// the model alone, the most recent first within `budget` characters; `None` when
+/// nothing fits.
+pub async fn restored(session_id: &str, budget: usize) -> Option<Message> {
     let recent = {
         let seen = SEEN.lock().expect("seen files poisoned");
         let mut recent = seen
@@ -88,46 +93,53 @@ pub async fn restored(session_id: &str) -> Option<Message> {
             .map(|(path, _)| path)
             .collect::<Vec<_>>()
     };
+    let mut left = budget.saturating_sub(LEAD.len());
     let mut files = Vec::new();
     for path in recent {
-        if let Some(file) = head(&path).await {
+        let headroom = format!(
+            "### {} (its first {RESTORED_BYTES} bytes)\n{}",
+            path.display(),
+            fence("", &path)
+        )
+        .len();
+        let max_bytes = RESTORED_BYTES.min(left.saturating_sub(headroom + 2));
+        if max_bytes == 0 {
+            break;
+        }
+        if let Some(file) = head(&path, max_bytes).await {
+            left = left.saturating_sub(file.len() + 2);
             files.push(file);
         }
     }
     if files.is_empty() {
         return None;
     }
-    let text = format!(
-        "Files you read or changed before the context was compacted, as they are on disk \
-         now, most recent first, so you can go on without reading them again. Change them \
-         with edit or splice; read them again when in doubt.\n\n{}",
-        files.join("\n\n")
-    );
+    let text = format!("{LEAD}\n\n{}", files.join("\n\n"));
     Some(Message::user().with_text(text).agent_only())
 }
 
-/// The start of `path`, cut at `RESTORED_LINES` lines or `RESTORED_BYTES`, under its path;
-/// `None` for a file that is missing or holds anything but text.
-async fn head(path: &Path) -> Option<String> {
+/// The start of `path`, cut at `RESTORED_LINES` lines or `max_bytes` bytes, under its
+/// path; `None` for a file that is missing or holds anything but text.
+async fn head(path: &Path, max_bytes: usize) -> Option<String> {
     use tokio::io::AsyncReadExt;
 
     let file = tokio::fs::File::open(path).await.ok()?;
     let mut bytes = Vec::new();
-    file.take(RESTORED_BYTES as u64 + 1)
+    file.take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .await
         .ok()?;
     if bytes.contains(&0) {
         return None;
     }
-    let cut_bytes = bytes.len() > RESTORED_BYTES;
-    bytes.truncate(RESTORED_BYTES);
+    let cut_bytes = bytes.len() > max_bytes;
+    bytes.truncate(max_bytes);
     let text = String::from_utf8_lossy(&bytes);
     let mut lines = text.lines().collect::<Vec<_>>();
     let cut_lines = lines.len() > RESTORED_LINES;
     lines.truncate(RESTORED_LINES);
     let note = if cut_bytes {
-        format!("its first {RESTORED_BYTES} bytes")
+        format!("its first {max_bytes} bytes")
     } else if cut_lines {
         format!("its first {RESTORED_LINES} lines")
     } else if lines.len() == 1 {
@@ -200,7 +212,7 @@ mod tests {
         record("restored", &short);
         std::fs::remove_file(&gone).unwrap();
 
-        let restored = restored("restored").await.unwrap();
+        let restored = restored("restored", usize::MAX).await.unwrap();
         assert!(restored.is_agent_visible());
         assert!(!restored.is_user_visible());
         let text = restored.as_concat_text();
@@ -223,10 +235,33 @@ mod tests {
         std::fs::write(&path, lines).unwrap();
         record("cut", &path);
 
-        let text = restored("cut").await.unwrap().as_concat_text();
+        let text = restored("cut", usize::MAX).await.unwrap().as_concat_text();
         assert!(text.contains(&format!("(its first {RESTORED_LINES} lines)")));
         assert!(text.contains("line 400\n"));
         assert!(!text.contains("line 401"));
-        assert!(restored("nobody").await.is_none());
+        assert!(restored("nobody", usize::MAX).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_files_put_back_fit_the_restore_budget_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = dir.path().join("older.rs");
+        std::fs::write(&older, "fn older() {}\n").unwrap();
+        let newer = dir.path().join("newer.rs");
+        let lines = (1..=1000)
+            .map(|n| format!("fn newer_{n}() {{}}\n"))
+            .collect::<String>();
+        std::fs::write(&newer, lines).unwrap();
+        record("budget", &older);
+        record("budget", &newer);
+
+        let text = restored("budget", 2_000).await.unwrap().as_concat_text();
+        assert!(text.len() <= 2_000, "{} characters", text.len());
+        assert!(text.contains("its first") && text.contains(" bytes)"));
+        assert!(text.contains("fn newer_1()"));
+        assert!(!text.contains("fn older"), "the newer file took the budget");
+
+        assert!(restored("budget", LEAD.len()).await.is_none());
+        drop(dir);
     }
 }

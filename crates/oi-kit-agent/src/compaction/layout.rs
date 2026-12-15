@@ -143,9 +143,9 @@ pub(super) fn compacted_conversation(
 
 /// rabies: the messages from `start` up to `end` leave the model's context and the
 /// summary with its continuation stand in their place at `end`; the messages before
-/// `start` and from `end` on stay as they are. Storage reads messages back in creation
-/// order and a save keeps the dates, so the messages kept after the summary are dated
-/// after it, a millisecond apart.
+/// `start` and from `end` on stay as they are, their dates included. The summary
+/// group is dated as the first message kept after it, or as now when nothing follows,
+/// so the conversation reads back in this order once a save writes its rows in order.
 pub(super) fn window_compacted(
     messages: &[Message],
     start: usize,
@@ -159,9 +159,13 @@ pub(super) fn window_compacted(
             .clone()
             .with_metadata(message.metadata.clone().with_agent_invisible())
     }));
-    let continuation = Message::assistant()
+    let mut continuation = Message::assistant()
         .with_text(MANUAL_COMPACT_CONTINUATION_TEXT)
         .with_metadata(MessageMetadata::agent_only());
+    continuation.created = messages
+        .get(end)
+        .map_or(continuation.created, |message| message.created);
+    let created = continuation.created;
     compacted.extend(summarized(
         summary,
         continuation,
@@ -169,14 +173,8 @@ pub(super) fn window_compacted(
         &messages[end..],
         budget,
     ));
-    let mut latest = compacted.last().map_or(0, |message| message.created);
-    compacted.push(summarized_marker(end < messages.len(), latest));
-    for message in &messages[end..] {
-        let mut kept = message.clone();
-        latest += 1;
-        kept.created = latest;
-        compacted.push(kept);
-    }
+    compacted.push(summarized_marker(end < messages.len(), created));
+    compacted.extend(messages[end..].iter().cloned());
 
     Conversation::new_unvalidated(compacted)
 }
@@ -210,8 +208,10 @@ fn summarized(
     kept: &[Message],
     budget: usize,
 ) -> Vec<Message> {
-    let (restored, left) = restored_skills(window, kept, budget, continuation.created);
+    let created = continuation.created;
+    let (restored, left) = restored_skills(window, kept, budget, created);
     let mut summary = summary;
+    summary.created = created;
     summary
         .metadata
         .set_operation_note(NAME, RESTORE_NOTE, serde_json::json!(left));
@@ -513,14 +513,15 @@ mod tests {
                 "kept after".to_owned(),
             ]
         );
-        let kept = up_to
-            .messages()
-            .last()
-            .expect("the message kept after the summary");
-        let continuation = &up_to.messages()[up_to.messages().len() - 3];
+        assert_eq!(
+            up_to.messages().last().map(|message| message.created),
+            Some(50),
+            "a message kept after the summary keeps its date"
+        );
+        let group = &up_to.messages()[4..8];
         assert!(
-            kept.created >= continuation.created,
-            "kept messages date no earlier than the summary"
+            group.iter().all(|message| message.created == 50),
+            "the summary group is dated as the first message kept after it"
         );
 
         let marker = up_to
@@ -552,6 +553,21 @@ mod tests {
             ]
         );
         assert_eq!(from.messages().len(), messages.len() + 4);
+        let group = &from.messages()[5..8];
+        assert!(
+            group
+                .iter()
+                .all(|message| message.created == group[0].created),
+            "the summary group is dated alike when nothing follows it"
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is after the epoch")
+            .as_secs() as i64;
+        assert!(
+            from.messages().iter().all(|message| message.created <= now),
+            "nothing is dated ahead of now"
+        );
         assert!(!from.messages()[3].is_agent_visible());
         assert_eq!(
             from.messages().last().map(Message::as_concat_text),

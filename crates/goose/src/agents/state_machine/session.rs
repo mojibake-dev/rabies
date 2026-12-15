@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::Result;
@@ -84,13 +85,8 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         .await?;
                 }
                 GooseEffect::CompactConversation(conversation) => {
-                    // rabies: the files the session read go back in after the summary.
-                    if let Some(restored) =
-                        crate::agents::platform_extensions::developer::reads::restored(&session.id)
-                            .await
-                    {
-                        restore_after_summary(conversation, restored);
-                    }
+                    restore_after_summary(conversation, session.conversation.as_ref(), &session.id)
+                        .await;
                     self.save_compacted_conversation(&session.id, conversation)
                         .await?;
                     self.update(&session.id)
@@ -226,36 +222,64 @@ impl EffectHandler<Session, GooseEffect> for TurnRuntime<'_> {
 
 /// rabies: the files put back after a compaction follow its summary, the continuation
 /// that answers it and the skills loaded again, ahead of the prompt the turn issues
-/// again.
-fn restore_after_summary(conversation: &mut Conversation, mut restored: Message) {
+/// again, and take what the skills left of the restore budget. The summary is the one
+/// this compaction made: the newest the model sees whose id is not stored yet, since
+/// an earlier summary stays in the conversation, hidden or kept after the new one.
+async fn restore_after_summary(
+    conversation: &mut Conversation,
+    stored: Option<&Conversation>,
+    session_id: &str,
+) {
+    let stored_ids: HashSet<&str> = stored
+        .map(|stored| {
+            stored
+                .messages()
+                .iter()
+                .filter_map(|message| message.id.as_deref())
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(at) = conversation.messages().iter().rposition(|message| {
+        message.is_compaction_summary()
+            && message.is_agent_visible()
+            && message
+                .id
+                .as_deref()
+                .is_some_and(|id| !stored_ids.contains(id))
+    }) else {
+        return;
+    };
+    let budget = conversation.messages()[at]
+        .metadata
+        .operation_note(
+            oi_kit_agent::compaction::NAME,
+            oi_kit_agent::compaction::RESTORE_NOTE,
+        )
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    let Some(mut restored) =
+        crate::agents::platform_extensions::developer::reads::restored(session_id, budget).await
+    else {
+        return;
+    };
     restored.id = Some(format!("msg_{}", uuid::Uuid::new_v4()));
-    let at = conversation
-        .messages()
+    let messages = &conversation.messages()[at + 1..];
+    let continuations = messages
         .iter()
-        .position(Message::is_compaction_summary)
-        .map_or_else(
-            || conversation.messages().len(),
-            |at| {
-                let messages = &conversation.messages()[at + 1..];
-                let continuations = messages
-                    .iter()
-                    .take_while(|message| message.role == rmcp::model::Role::Assistant)
-                    .count();
-                let skills = messages[continuations..]
-                    .iter()
-                    .take_while(|message| {
-                        message
-                            .metadata
-                            .operations
-                            .as_ref()
-                            .is_some_and(|operations| {
-                                operations.contains_key(oi_kit_agent::skills::SKILL_NOTE)
-                            })
-                    })
-                    .count();
-                at + 1 + continuations + skills
-            },
-        );
+        .take_while(|message| message.role == rmcp::model::Role::Assistant)
+        .count();
+    let skills = messages[continuations..]
+        .iter()
+        .take_while(|message| {
+            message
+                .metadata
+                .operations
+                .as_ref()
+                .is_some_and(|operations| operations.contains_key(oi_kit_agent::skills::SKILL_NOTE))
+        })
+        .count();
+    let at = at + 1 + continuations + skills;
+    restored.created = conversation.messages()[at - 1].created;
     conversation.messages_mut().insert(at, restored);
 }
 
@@ -381,9 +405,12 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::platform_extensions::developer::reads;
     use crate::config::GooseMode;
     use crate::conversation::message::Message;
+    use crate::conversation::message::MessageMetadata;
     use crate::session::session_manager::SessionType;
+    use oi_kit_agent::compaction::{NAME, RESTORE_NOTE};
 
     #[tokio::test]
     async fn live_replacement_preserves_concurrent_transcript_and_hidden_handoff() {
@@ -448,5 +475,80 @@ mod tests {
             .messages()
             .iter()
             .any(|message| message.id.as_deref() == Some("summary")));
+    }
+
+    fn summary(text: &str, id: &str) -> Message {
+        let mut message = Message::user()
+            .with_text(text)
+            .with_metadata(MessageMetadata::agent_only().with_compaction_summary());
+        message.id = Some(id.to_owned());
+        message
+    }
+
+    fn continuation(text: &str, id: &str) -> Message {
+        let mut message = Message::assistant()
+            .with_text(text)
+            .with_metadata(MessageMetadata::agent_only());
+        message.id = Some(id.to_owned());
+        message
+    }
+
+    fn skill(text: &str, id: &str) -> Message {
+        let mut message = Message::user()
+            .with_text(text)
+            .with_metadata(MessageMetadata::agent_only());
+        message.metadata.set_operation_note(
+            oi_kit_agent::skills::SKILL_NOTE,
+            "review",
+            serde_json::Value::Null,
+        );
+        message.id = Some(id.to_owned());
+        message
+    }
+
+    #[tokio::test]
+    async fn the_files_put_back_follow_the_summary_this_compaction_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "notes\n").unwrap();
+        let session_id = "restore_after_summary";
+        reads::record(session_id, &path);
+
+        // The older summary stays in the conversation after where the new one stands.
+        let stored = Conversation::new_unvalidated(vec![
+            Message::user().with_text("kept prompt"),
+            summary("the older summary", "msg_older"),
+            continuation("the older continuation", "msg_older_continuation"),
+        ]);
+        let mut conversation = Conversation::new_unvalidated(vec![
+            summary("the new summary", "msg_new"),
+            continuation("the new continuation", "msg_new_continuation"),
+            skill("the review skill again", "msg_skill"),
+            Message::user().with_text("kept prompt"),
+            summary("the older summary", "msg_older"),
+            continuation("the older continuation", "msg_older_continuation"),
+        ]);
+        conversation.messages_mut()[0].metadata.set_operation_note(
+            NAME,
+            RESTORE_NOTE,
+            serde_json::json!(10_000),
+        );
+
+        restore_after_summary(&mut conversation, Some(&stored), session_id).await;
+
+        let texts: Vec<String> = conversation
+            .messages()
+            .iter()
+            .map(Message::as_concat_text)
+            .collect();
+        assert_eq!(texts.len(), 7);
+        assert!(texts[3].starts_with("Files you read or changed before the context was compacted"));
+        assert_eq!(texts[4], "kept prompt");
+        assert_eq!(
+            conversation.messages()[3].created,
+            conversation.messages()[2].created,
+            "the files are dated as the summary group they follow"
+        );
+        drop(dir);
     }
 }

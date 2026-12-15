@@ -29,7 +29,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{AssertSqlSafe, Pool, Sqlite};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -2287,13 +2287,31 @@ impl SessionStorage {
             .execute(&mut *tx)
             .await?;
 
-        for message in conversation.messages() {
+        Self::insert_in_order(&mut tx, session_id, conversation.messages()).await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Writes `messages` in the order given, each dated no earlier than the one before
+    /// it: messages are read back ordered by creation time and then row, so one built
+    /// before the message it follows, as a reply filled in while a tool runs is, would
+    /// sort ahead of it.
+    async fn insert_in_order(
+        conn: &mut sqlx::SqliteConnection,
+        session_id: &str,
+        messages: &[Message],
+    ) -> Result<()> {
+        let mut latest: Option<i64> = None;
+        for message in messages {
             let metadata_json = serde_json::to_string(&message.metadata)?;
 
             let message_id = message
                 .id
                 .clone()
                 .unwrap_or_else(|| format!("msg_{}_{}", session_id, uuid::Uuid::new_v4()));
+            let created = message.created.max(latest.unwrap_or(message.created));
+            latest = Some(created);
 
             sqlx::query(
                 r#"
@@ -2305,13 +2323,11 @@ impl SessionStorage {
             .bind(session_id)
             .bind(role_to_string(&message.role))
             .bind(serde_json::to_string(&message.content)?)
-            .bind(message.created)
+            .bind(created)
             .bind(metadata_json)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
-
-        tx.commit().await?;
         Ok(())
     }
 
@@ -2324,6 +2340,12 @@ impl SessionStorage {
         Self::replace_conversation_inner(pool, session_id, conversation).await
     }
 
+    /// A compaction hides messages and adds its summary; a summary of part of the
+    /// conversation also stands that summary ahead of messages already stored. Rows
+    /// that match keep their place with their visibility updated, and when they would
+    /// then read back in another order than the conversation's, since messages are
+    /// read back by creation time and then row, the conversation's rows are all written
+    /// again in order.
     async fn save_compacted_conversation(
         &self,
         session_id: &str,
@@ -2332,6 +2354,9 @@ impl SessionStorage {
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut matched_rows = HashMap::new();
+        let mut rows: Vec<i64> = Vec::with_capacity(conversation.messages().len());
+        let mut stored: Vec<Option<MessageMetadata>> =
+            Vec::with_capacity(conversation.messages().len());
         for message in conversation.messages() {
             let message_id = message
                 .id
@@ -2351,16 +2376,15 @@ impl SessionStorage {
                     .and_then(|json| serde_json::from_str::<MessageMetadata>(&json).ok())
                     .unwrap_or_default();
                 metadata.agent_visible = message.metadata.agent_visible;
-                sqlx::query(
-                    "UPDATE messages SET metadata_json = ?, created_timestamp = ? WHERE id = ?",
-                )
-                .bind(serde_json::to_string(&metadata)?)
-                .bind(message.created)
-                .bind(row_id)
-                .execute(&mut *tx)
-                .await?;
+                sqlx::query("UPDATE messages SET metadata_json = ? WHERE id = ?")
+                    .bind(serde_json::to_string(&metadata)?)
+                    .bind(row_id)
+                    .execute(&mut *tx)
+                    .await?;
+                rows.push(row_id);
+                stored.push(Some(metadata));
             } else {
-                sqlx::query(
+                let inserted = sqlx::query(
                     "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
                 )
                 .bind(message_id)
@@ -2369,6 +2393,64 @@ impl SessionStorage {
                 .bind(serde_json::to_string(&message.content)?)
                 .bind(message.created)
                 .bind(serde_json::to_string(&message.metadata)?)
+                .execute(&mut *tx)
+                .await?;
+                rows.push(inserted.last_insert_rowid());
+                stored.push(None);
+            }
+        }
+
+        let read_back: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM messages WHERE session_id = ? ORDER BY created_timestamp, id",
+        )
+        .bind(session_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let rewritten: HashSet<i64> = rows.iter().copied().collect();
+        if !read_back
+            .iter()
+            .filter(|id| rewritten.contains(id))
+            .eq(rows.iter())
+        {
+            // A message appended while the compaction ran is stored but in no
+            // conversation here; its row is written again as it was.
+            let mut others = Vec::new();
+            for id in read_back.iter().filter(|id| !rewritten.contains(id)) {
+                let other: (String, String, String, i64, Option<String>) = sqlx::query_as(
+                    "SELECT message_id, role, content_json, created_timestamp, metadata_json FROM messages WHERE id = ?",
+                )
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+                others.push(other);
+            }
+            sqlx::query("DELETE FROM messages WHERE session_id = ?")
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await?;
+            let messages: Vec<Message> = conversation
+                .messages()
+                .iter()
+                .zip(&stored)
+                .map(|(message, metadata)| {
+                    let mut message = message.clone();
+                    if let Some(metadata) = metadata {
+                        message.metadata = metadata.clone();
+                    }
+                    message
+                })
+                .collect();
+            Self::insert_in_order(&mut tx, session_id, &messages).await?;
+            for (message_id, role, content_json, created, metadata_json) in others {
+                sqlx::query(
+                    "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(message_id)
+                .bind(session_id)
+                .bind(role)
+                .bind(content_json)
+                .bind(created)
+                .bind(metadata_json)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -3784,6 +3866,87 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id.as_deref(), Some("assistant"));
         assert_eq!(messages[0].as_concat_text(), "assistant reply");
+    }
+
+    #[tokio::test]
+    async fn a_summary_stood_ahead_of_stored_messages_is_saved_in_order() {
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let session = sm
+            .create_session(
+                temp_dir.path().to_path_buf(),
+                "window summary".to_string(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        for (id, text) in [
+            ("first", "first prompt"),
+            ("reply", "first answer"),
+            ("second", "second prompt"),
+        ] {
+            sm.add_message(&session.id, &Message::user().with_text(text).with_id(id))
+                .await
+                .unwrap();
+        }
+        let mut messages = sm
+            .get_session(&session.id, true)
+            .await
+            .unwrap()
+            .conversation
+            .unwrap()
+            .messages()
+            .to_vec();
+        let kept_created = messages[2].created;
+        for message in &mut messages[..2] {
+            message.metadata.agent_visible = false;
+        }
+        let mut summary = Message::user().with_text("the summary").agent_only();
+        summary.metadata = summary.metadata.clone().with_compaction_summary();
+        summary.id = Some("summary".to_string());
+        summary.created = kept_created;
+        let mut continuation = Message::assistant().with_text("continuation").agent_only();
+        continuation.id = Some("continuation".to_string());
+        continuation.created = kept_created;
+        messages.splice(2..2, [summary, continuation]);
+        sm.save_compacted_conversation(&session.id, &Conversation::new_unvalidated(messages))
+            .await
+            .unwrap();
+
+        let reloaded = sm
+            .get_session(&session.id, true)
+            .await
+            .unwrap()
+            .conversation
+            .unwrap();
+        let ids: Vec<&str> = reloaded
+            .messages()
+            .iter()
+            .filter_map(|message| message.id.as_deref())
+            .collect();
+        assert_eq!(ids, ["first", "reply", "summary", "continuation", "second"]);
+        assert!(reloaded
+            .messages()
+            .iter()
+            .all(|message| message.created <= chrono::Utc::now().timestamp()));
+
+        let mut later = Message::user().with_text("third prompt");
+        later.id = Some("later".to_string());
+        sm.add_message(&session.id, &later).await.unwrap();
+        let reloaded = sm
+            .get_session(&session.id, true)
+            .await
+            .unwrap()
+            .conversation
+            .unwrap();
+        assert_eq!(
+            reloaded
+                .messages()
+                .last()
+                .and_then(|message| message.id.as_deref()),
+            Some("later")
+        );
     }
 
     #[tokio::test]

@@ -166,11 +166,13 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   binaries the tools say how to install them and the guards stand aside. The session
   remembers which files it has read with `show` or changed with `edit`, `splice` and
   `write`. `write` refuses to overwrite one that changed on disk since, as a formatter
-  or the user may have changed it, and says to read it again. After the context is
-  compacted, the five most recent of them go back into it as they are on disk, each cut
-  at 400 lines or 16 KB, so the model goes on editing without reading them again.
-  The skills it had loaded go back in as well, the five most recent with the text the
-  model was given, so a long task keeps its instructions across the summary.
+  or the user may have changed it, and says to read it again. What goes back after the
+  context is compacted takes a fifth of the room the compaction threshold frees, at
+  about four characters to a token. The skills it had loaded go back first, the five
+  most recent with the text the model was given, so a long task keeps its instructions
+  across the summary; then the files it read or changed go back as they are on disk,
+  the five most recent, each cut at 400 lines, 16 KB or at what is left, so the model
+  goes on editing without reading them again.
   The tool calls of a turn run at the same time; `write`, `edit` and `splice` take
   turns, so two edits made together to one file both land.
 - **An answer cut by the output limit resumes.** When the model stops at its output
