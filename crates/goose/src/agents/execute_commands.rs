@@ -43,11 +43,6 @@ static COMMANDS: &[CommandDef] = &[
         description: "Set a goal the agent must satisfy before finishing, or clear with /goal off",
     },
     CommandDef {
-        name: "grind",
-        description:
-            "Set a goal the agent pursues relentlessly until max_turns, or clear with /grind off",
-    },
-    CommandDef {
         name: "status",
         description: "Show session status: session ID, model, provider, mode, and token usage",
     },
@@ -95,7 +90,7 @@ pub fn context_management_unsupported_message(command: &str, provider: &str) -> 
     )
 }
 
-/// The arguments that clear a `/goal` or `/grind` instead of setting one.
+/// The arguments that clear a `/goal` instead of setting one.
 pub(crate) fn is_clear_goal_param(params_str: &str) -> bool {
     matches!(
         params_str,
@@ -104,13 +99,13 @@ pub(crate) fn is_clear_goal_param(params_str: &str) -> bool {
 }
 
 /// Whether a slash command should kick off an agent turn instead of just
-/// returning a confirmation. Setting a `/goal` or `/grind` (with a description,
+/// returning a confirmation. Setting a `/goal` (with a description,
 /// not the query or `off` forms) makes the agent start pursuing it immediately.
 pub fn command_starts_turn(message_text: &str) -> bool {
     let Some(parsed) = parse_slash_command(message_text) else {
         return false;
     };
-    matches!(parsed.command, "goal" | "grind")
+    parsed.command == "goal"
         && !parsed.params_str.is_empty()
         && !is_clear_goal_param(parsed.params_str)
 }
@@ -141,9 +136,10 @@ mod tests {
     }
 
     #[test]
-    fn command_starts_turn_only_for_goal_and_grind_with_description() {
+    fn command_starts_turn_only_for_goal_with_description() {
         assert!(command_starts_turn("/goal make all tests pass"));
-        assert!(command_starts_turn("/grind keep refactoring"));
+        // rabies: /grind is gone; /goal does what it did, with a check that can stop.
+        assert!(!command_starts_turn("/grind keep refactoring"));
 
         // Query and clear forms must not start a turn.
         assert!(!command_starts_turn("/goal"));
@@ -151,8 +147,6 @@ mod tests {
         assert!(!command_starts_turn("/goal clear"));
         assert!(!command_starts_turn("/goal none"));
         assert!(!command_starts_turn("/goal cancel"));
-        assert!(!command_starts_turn("/grind"));
-        assert!(!command_starts_turn("/grind off"));
 
         // Other commands and plain prompts never start a turn here.
         assert!(!command_starts_turn("/compact"));

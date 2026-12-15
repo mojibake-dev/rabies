@@ -620,21 +620,6 @@ async fn rewind_restores_files_and_conversation_and_can_be_undone() -> Result<()
 }
 
 #[tokio::test]
-async fn grind_is_bounded_by_max_turns() -> Result<()> {
-    let (pipeline, api) = test_pipeline().await?;
-    api.on("go").reply("grinding");
-    api.on("never done").reply("grinding");
-    pipeline.set_grind(Some("never done".to_string())).await;
-
-    let result = pipeline.run(["go"]).await?;
-
-    assert_eq!(api.call_count(), MAX_TURNS as usize);
-    result.assert_message(-1, Error, MAX_TURNS_MESSAGE);
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn slash_commands_yield_or_fall_through_to_inference() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
 

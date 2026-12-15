@@ -27,6 +27,10 @@ pub enum Action {
     Interrupt,
     /// Interrupt, and send what is queued and typed at once.
     SendNow,
+    /// rabies: a command that only changes a setting, to apply now ([`is_instant`]).
+    Command(String),
+    /// rabies: Shift+Tab, the next mode, as at the prompt.
+    CycleMode,
 }
 
 /// What is typed in the box during a turn, and what was sent and has not reached the
@@ -37,6 +41,8 @@ pub struct Draft {
     queued: VecDeque<Queued>,
     /// Ctrl+X was pressed, and the next key finishes the chord.
     chord: bool,
+    /// Long pastes, shown as chips in the text and in what is queued, as at the prompt.
+    pastes: Vec<super::paste::Paste>,
 }
 
 struct Queued {
@@ -70,6 +76,11 @@ impl Draft {
         });
     }
 
+    /// `text` with its paste chips put back to what was pasted: what the model gets.
+    pub fn expand(&self, text: &str) -> String {
+        super::paste::expand_pastes(text, &self.pastes)
+    }
+
     /// The model got the oldest steered message; it is returned for the transcript.
     pub fn delivered(&mut self) -> Option<String> {
         let at = self.queued.iter().position(|queued| queued.steered)?;
@@ -79,8 +90,12 @@ impl Draft {
     /// What never reached the model, in the order it was queued, and what was typed and
     /// not sent.
     pub fn into_leftovers(self) -> (Vec<String>, String) {
-        let queued = self.queued.into_iter().map(|queued| queued.text).collect();
-        (queued, self.text.to_string())
+        let queued = self
+            .queued
+            .iter()
+            .map(|queued| self.expand(&queued.text))
+            .collect();
+        (queued, self.expand(&self.text.to_string()))
     }
 
     /// What is typed joins the queue, unsteered, and all of it goes now.
@@ -105,7 +120,17 @@ impl Draft {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
             Event::Paste(text) => {
                 let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                text.chars().for_each(|c| self.text.insert(c));
+                let shown = match super::paste::paste_marker(&text, self.pastes.len() + 1) {
+                    Some(marker) => {
+                        self.pastes.push(super::paste::Paste {
+                            marker: marker.clone(),
+                            content: text,
+                        });
+                        marker
+                    }
+                    None => text,
+                };
+                shown.chars().for_each(|c| self.text.insert(c));
                 Action::Redraw
             }
             Event::Resize(..) => Action::Redraw,
@@ -121,9 +146,18 @@ impl Draft {
         if std::mem::take(&mut self.chord) && ctrl && key.code == KeyCode::Char('s') {
             return self.send_now();
         }
+        // Backspace or Ctrl+W right after a paste chip removes the whole chip.
+        if key.code == KeyCode::Backspace || (ctrl && key.code == KeyCode::Char('w')) {
+            let before = self.text.split().0.to_string();
+            if let Some(chip) = super::paste::chip_before(&before, &self.pastes) {
+                (0..chip.chars().count()).for_each(|_| self.text.delete_left());
+                return Action::Redraw;
+            }
+        }
         let text = &mut self.text;
         match key.code {
             KeyCode::Esc => return Action::Interrupt,
+            KeyCode::BackTab => return Action::CycleMode,
             KeyCode::Char('c') if ctrl => return Action::Interrupt,
             KeyCode::Char('x') if ctrl => {
                 self.chord = true;
@@ -146,6 +180,9 @@ impl Draft {
                 text.clear();
                 if !is_command(&typed) {
                     return Action::Send(typed);
+                }
+                if is_instant(&typed) {
+                    return Action::Command(typed);
                 }
                 // A slash command runs at the prompt, so it waits for the turn to end.
                 self.queued.push_back(Queued {
@@ -178,6 +215,22 @@ impl Draft {
 /// Whether `text` is a slash command, which only the prompt runs.
 pub fn is_command(text: &str) -> bool {
     text.trim_start().starts_with('/')
+}
+
+/// rabies: the commands that only change a setting, which a turn can take at once, so
+/// the mode and the effort can be steered while the agent works: `/mode <name>`, `/plan`
+/// (with a task, the task goes to the model as a message) and `/effort <level>` or
+/// `/effort ultra`. The rest open a list or start work, and wait for the turn to end.
+pub fn is_instant(text: &str) -> bool {
+    let text = text.trim();
+    let (name, rest) = text
+        .split_once(char::is_whitespace)
+        .map_or((text, ""), |(name, rest)| (name, rest.trim()));
+    match name {
+        "/mode" | "/effort" => !rest.is_empty(),
+        "/plan" => true,
+        _ => false,
+    }
 }
 
 /// What was queued, as the prompt takes it in turn: each command alone, and the messages
@@ -379,18 +432,18 @@ mod tests {
 
     #[test]
     fn a_slash_command_queues_for_the_prompt_and_is_never_steered() {
-        let mut draft = Draft::new("/mode auto");
+        let mut draft = Draft::new("/rename notes");
         assert_eq!(
             draft.on(key(KeyCode::Enter, KeyModifiers::NONE)),
             Action::Redraw
         );
-        assert_eq!(draft.queued().collect::<Vec<_>>(), ["/mode auto"]);
+        assert_eq!(draft.queued().collect::<Vec<_>>(), ["/rename notes"]);
         draft.queue("steered".to_string());
         assert_eq!(draft.delivered().as_deref(), Some("steered"));
         assert_eq!(draft.delivered(), None);
         assert_eq!(
             draft.into_leftovers(),
-            (vec!["/mode auto".to_string()], String::new())
+            (vec!["/rename notes".to_string()], String::new())
         );
     }
 
@@ -465,6 +518,58 @@ mod tests {
             draft.on(key(KeyCode::Enter, KeyModifiers::NONE)),
             Action::Send("first\nsecond".to_string())
         );
+    }
+
+    #[test]
+    fn settings_commands_apply_now_and_the_rest_wait_for_the_turn() {
+        for instant in [
+            "/mode approve",
+            "/plan",
+            "/plan fix the bug",
+            "/effort high",
+            "/effort ultra",
+        ] {
+            let mut draft = Draft::new(instant);
+            assert_eq!(
+                draft.on(key(KeyCode::Enter, KeyModifiers::NONE)),
+                Action::Command(instant.to_string()),
+                "{instant}"
+            );
+        }
+        for later in ["/mode", "/effort", "/model", "/rename x", "/compact"] {
+            let mut draft = Draft::new(later);
+            draft.on(key(KeyCode::Enter, KeyModifiers::NONE));
+            assert_eq!(draft.queued().collect::<Vec<_>>(), [later], "{later}");
+        }
+        let mut draft = Draft::new("");
+        assert_eq!(
+            draft.on(key(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            Action::CycleMode
+        );
+    }
+
+    #[test]
+    fn a_long_paste_shows_as_a_chip_and_leaves_in_full() {
+        let mut draft = Draft::new("look at ");
+        draft.on(Event::Paste("a\nb\nc\nd".to_string()));
+        assert_eq!(
+            draft.text().to_string(),
+            "look at [Pasted text #1 +4 lines]"
+        );
+        assert_eq!(
+            draft.on(key(KeyCode::Enter, KeyModifiers::NONE)),
+            Action::Send("look at [Pasted text #1 +4 lines]".to_string())
+        );
+        assert_eq!(
+            draft.expand("look at [Pasted text #1 +4 lines]"),
+            "look at a\nb\nc\nd"
+        );
+        let mut chip = Draft::new("");
+        chip.on(Event::Paste("a\nb\nc\nd".to_string()));
+        chip.on(key(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(chip.text().to_string(), "", "the chip goes as one");
+        draft.queue("look at [Pasted text #1 +4 lines]".to_string());
+        assert_eq!(draft.into_leftovers().0, ["look at a\nb\nc\nd".to_string()]);
     }
 
     #[test]

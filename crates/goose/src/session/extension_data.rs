@@ -101,7 +101,6 @@ impl TodoState {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GoalState {
     pub goal: Option<String>,
-    pub grind: Option<String>,
     /// rabies: how the active goal is going, as the independent evaluator sees it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<GoalProgress>,
@@ -222,6 +221,25 @@ impl PlanState {
             Some(mode) if mode != GooseMode::Plan => mode,
             _ => GooseMode::Approve,
         }
+    }
+}
+
+/// rabies: ultra mode, which `/effort` turns on for a session, as Claude Code's
+/// ultracode toggle does. While it is on, each turn reminds Lyssa to split work too broad
+/// for one context across subagents with `orchestrate`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UltraState {
+    pub on: bool,
+}
+
+impl ExtensionState for UltraState {
+    const EXTENSION_NAME: &'static str = "ultra";
+    const VERSION: &'static str = "v0";
+}
+
+impl UltraState {
+    pub fn of(session: &Session) -> Self {
+        Self::from_extension_data(&session.extension_data).unwrap_or_default()
     }
 }
 

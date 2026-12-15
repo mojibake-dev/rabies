@@ -62,7 +62,7 @@ impl OutputTokenLimitTracker {
     }
 }
 
-/// Goal and Grind nudges announce themselves inline before prompting the next
+/// Goal nudges announce themselves inline before prompting the next
 /// provider call.
 fn is_inline_notification(message: &Message) -> bool {
     message.content.iter().any(|content| {

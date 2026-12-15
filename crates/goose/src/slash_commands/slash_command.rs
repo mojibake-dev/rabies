@@ -80,8 +80,8 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "prompts", "prompt", "compact", "clear", "skills", "doctor", "goal", "grind",
-                "status", "rewind"
+                "prompts", "prompt", "compact", "clear", "skills", "doctor", "goal", "status",
+                "rewind"
             ]
         );
         assert!(commands

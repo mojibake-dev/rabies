@@ -1,6 +1,7 @@
 use super::completion::GooseCompleter;
 use super::paste::{
-    capture_paste, read_paste_aware_input, PasteAwareEnterHandler, PasteCaptureHandler, PasteState,
+    capture_paste, read_paste_aware_input, take_pasted_key, ChipDeleteHandler, NewlineHandler,
+    PasteAwareEnterHandler, PasteCaptureHandler, PasteEndHandler, PasteStartHandler, PasteState,
 };
 use super::{CompletionCache, HintStatus};
 use anyhow::Result;
@@ -43,6 +44,8 @@ pub enum InputResult {
     Fork(Option<String>),
     /// rabies: where to write the conversation; with none, ask.
     Export(Option<String>),
+    /// rabies: `/effort`, with what follows it (empty opens the list).
+    Effort(String),
 }
 
 #[derive(Debug)]
@@ -172,12 +175,15 @@ struct MenuTabHandler {
 impl rustyline::ConditionalEventHandler for MenuTabHandler {
     fn handle(
         &self,
-        _event: &rustyline::Event,
+        event: &rustyline::Event,
         _n: u16,
         _positive: bool,
         ctx: &rustyline::EventContext,
     ) -> Option<rustyline::Cmd> {
         // This binding shadows the paste capture's, which takes Tab too.
+        if let Some(cmd) = take_pasted_key(&self.paste_state, event) {
+            return Some(cmd);
+        }
         if let Some(paste) = capture_paste(&self.paste_state, '\t') {
             return Some(paste);
         }
@@ -301,8 +307,35 @@ pub fn get_input(
             rustyline::KeyCode::Char(get_newline_key()),
             rustyline::Modifiers::CTRL,
         ),
-        rustyline::EventHandler::Simple(rustyline::Cmd::Newline),
+        rustyline::EventHandler::Conditional(Box::new(NewlineHandler::new(paste_state.clone()))),
     );
+
+    // rabies: a long paste collapses to a chip, as in Claude Code.
+    editor.bind_sequence(
+        rustyline::KeyEvent(
+            rustyline::KeyCode::BracketedPasteStart,
+            rustyline::Modifiers::NONE,
+        ),
+        rustyline::EventHandler::Conditional(Box::new(PasteStartHandler::new(paste_state.clone()))),
+    );
+    editor.bind_sequence(
+        rustyline::KeyEvent(
+            rustyline::KeyCode::BracketedPasteEnd,
+            rustyline::Modifiers::NONE,
+        ),
+        rustyline::EventHandler::Conditional(Box::new(PasteEndHandler::new(paste_state.clone()))),
+    );
+    for (key, modifiers) in [
+        (rustyline::KeyCode::Backspace, rustyline::Modifiers::NONE),
+        (rustyline::KeyCode::Char('w'), rustyline::Modifiers::CTRL),
+    ] {
+        editor.bind_sequence(
+            rustyline::KeyEvent(key, modifiers),
+            rustyline::EventHandler::Conditional(Box::new(ChipDeleteHandler::new(
+                paste_state.clone(),
+            ))),
+        );
+    }
 
     // rabies: Option+Enter, with Option as Meta, as in Claude Code.
     editor.bind_sequence(
@@ -409,7 +442,7 @@ pub fn queued_input(text: &str) -> InputResult {
     }
 }
 
-fn handle_slash_command(input: &str) -> Option<InputResult> {
+pub(super) fn handle_slash_command(input: &str) -> Option<InputResult> {
     let input = input.trim();
 
     // Command prefix constants
@@ -480,6 +513,14 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
         )),
         s if s.starts_with(CMD_BUILTIN) => Some(InputResult::AddBuiltin(
             s.get(CMD_BUILTIN.len()..).unwrap_or("").to_string(),
+        )),
+        // rabies: `/mode` alone opens the list of modes.
+        "/mode" => Some(InputResult::GooseMode(String::new())),
+        s if s == "/effort" || s.starts_with("/effort ") => Some(InputResult::Effort(
+            s.strip_prefix("/effort")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
         )),
         s if s.starts_with(CMD_MODE) => Some(InputResult::GooseMode(
             s.get(CMD_MODE.len()..).unwrap_or("").to_string(),
@@ -649,7 +690,8 @@ fn help_text() -> String {
 /builtin <names> - Add builtin extensions by name (comma-separated)
 /prompts [--extension <name>] - List all available prompts, optionally filtered by extension
 /prompt <n> [--info] [key=value...] - Get prompt info or execute a prompt
-/mode <name> - Set the mode, for this session and the next ones; plan, for this session only ({modes})
+/mode [name] - Pick the mode from a list, or name it ({modes}); saved for the next sessions, except plan
+/effort [level] - Pick how hard the model thinks, or name it (auto, off, low, medium, high, max); /effort ultra turns ultra mode on or off
 /plan [task] - Plan mode for this session, optionally starting on a task
 /rename <name> - Rename this session
 /resume [name or id] - Continue an earlier session, picked from a list if not named
@@ -675,7 +717,9 @@ Ctrl+C - Clear current line if text is entered, otherwise exit the session
 Up/Down arrows - Navigate through command history
 
 While Lyssa works:
-Enter - Queue a message for the model's next call, or a /command to run when the turn ends
+Enter - Queue a message for the model's next call, or a /command to run when the turn ends;
+        /mode <name>, /plan and /effort <level> apply at once
+Shift+Tab - Cycle the mode, as at the prompt
 Esc or Ctrl+C - Interrupt; what is queued goes next
 Ctrl+X Ctrl+S or Ctrl+Enter - Send what is queued and typed now (Ctrl+Enter only where the terminal tells it from Enter)
 GOOSE_CLI_BELL=true - Ring the terminal bell when goose finishes a turn or needs approval"
