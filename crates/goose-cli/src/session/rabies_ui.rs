@@ -50,6 +50,10 @@ pub struct StatusInfo {
     pub cost_usd: Option<f64>,
     /// The active `/goal` condition, if any.
     pub goal: Option<String>,
+    /// rabies: the effort level sent with each request; `None` is the model's default.
+    pub effort: Option<oi_kit_providers::thinking::ThinkingEffort>,
+    /// rabies: whether ultra mode is on.
+    pub ultra: bool,
 }
 
 impl StatusInfo {
@@ -76,6 +80,8 @@ impl StatusInfo {
             "version": env!("CARGO_PKG_VERSION"),
             "mode": mode_label(self.mode),
             "goal": self.goal,
+            "effort": {"level": self.effort.map(|level| level.to_string())},
+            "ultra": self.ultra,
             "context": {
                 "used_tokens": self.context_tokens,
                 "limit": self.context_limit,
@@ -123,6 +129,12 @@ fn status_details(info: &StatusInfo) -> String {
         details.push(branch);
     }
     let mut line = format!(" · {}", style(&info.model).cyan());
+    if let Some(effort) = info.effort {
+        line.push_str(&style(format!(" {effort}")).dim().to_string());
+    }
+    if info.ultra {
+        line.push_str(&format!(" · {}", style("ultra").magenta().bold()));
+    }
     if info.goal.is_some() {
         line.push_str(&format!(" · {}", style("\u{25CE} goal").magenta()));
     }
@@ -299,7 +311,9 @@ pub fn typing_box<'a>(
     let typed_any = !plain.trim().is_empty();
     let command = super::typing::is_command(&plain);
     if typed_any {
-        keys.push(if command {
+        keys.push(if super::typing::is_instant(&plain) {
+            "enter to apply now"
+        } else if command {
             "enter to run after the turn"
         } else {
             "enter to queue"
@@ -832,11 +846,19 @@ mod tests {
             context_limit: 200,
             cost_usd: Some(0.5),
             goal: Some("tests pass".into()),
+            effort: Some(oi_kit_providers::thinking::ThinkingEffort::High),
+            ultra: true,
         };
         let value = info.to_json();
         assert_eq!(value["goal"], "tests pass");
+        assert_eq!(value["effort"]["level"], "high");
+        assert_eq!(value["ultra"], true);
         let details = console::strip_ansi_codes(&status_details(&info)).into_owned();
         assert!(details.contains("\u{25CE} goal"), "{details}");
+        assert!(
+            details.contains("z-ai/glm-5.3 high \u{00B7} ultra"),
+            "{details}"
+        );
         assert!(details.starts_with(" \u{00B7} z-ai"), "{details}");
         assert_eq!(value["model"]["display_name"], "z-ai/glm-5.3");
         assert_eq!(value["workspace"]["current_dir"], "/tmp/x");

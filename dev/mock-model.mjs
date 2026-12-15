@@ -131,6 +131,18 @@ function decide(body) {
     if (!called('write')) return call(tool('write'), { path: 'notes.txt', content: 'written by the agent' });
     return say('notes written.');
   }
+  // `show turn`: what reached the model this turn: the ultra reminder, the request's
+  // parameters (effort), and the last message, whose length shows a paste arrived whole.
+  const everything = JSON.stringify(msgs);
+  if (flat(msgs.at(-1).content).includes('show turn') && !system.includes('title')) {
+    const params = Object.fromEntries(
+      Object.entries(body).filter(([k]) => !['messages', 'tools', 'system', 'stream'].includes(k)),
+    );
+    const user = [...msgs].reverse().find((m) => m.role === 'user' && !flat(m.content).includes('Ultra mode is on'));
+    const said = flat(user?.content);
+    log(`TURN ultra=${everything.includes('Ultra mode is on')} params=${JSON.stringify(params)} user_len=${said.length} user=${JSON.stringify(said.slice(0, 120))}`);
+    return say('turn shown');
+  }
   if (first.includes('show context')) {
     // Logs the system prompt, then reads the named file and logs the result, with any
     // hints that file's path brought in.

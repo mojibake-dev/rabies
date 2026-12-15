@@ -1,4 +1,13 @@
-//! Windows multi-line paste capture for the interactive prompt.
+//! Multi-line paste capture for the interactive prompt.
+//!
+//! rabies: a long paste collapses to a chip everywhere, as in Claude Code: more than
+//! three lines or 800 characters show as `[Pasted text #1 +42 lines]`, and the full text
+//! is sent. Off Windows the terminal marks a paste (bracketed paste), and the handlers
+//! here collect its keys between the start and end marks instead of letting rustyline
+//! insert it; Backspace or Ctrl+W at the end of a chip removes the whole chip. The input
+//! box under a running turn collapses pastes the same way ([`super::typing`]).
+//!
+//! Upstream's Windows path:
 //!
 //! rustyline handles pastes natively via bracketed paste off Windows, but the
 //! Windows console has no such mechanism, so a pasted block arrives as an
@@ -16,20 +25,22 @@ use std::sync::Arc;
 /// keystroke to be treated as the start of a paste rather than fast typing /
 /// type-ahead. A single keypress leaves at most its own key-up event queued.
 const PASTE_QUEUE_THRESHOLD: u32 = 2;
-/// Collapse a paste into a chip once it spans at least this many lines.
-const PASTE_CHIP_MIN_LINES: usize = 2;
-/// ...or once a single-line paste is at least this many characters.
-const PASTE_CHIP_MIN_CHARS: usize = 400;
+/// Collapse a paste into a chip once it spans more than three lines, as Claude Code does...
+const PASTE_CHIP_MIN_LINES: usize = 4;
+/// ...or more than 800 characters.
+const PASTE_CHIP_MIN_CHARS: usize = 801;
 
-struct Paste {
-    marker: String,
-    content: String,
+pub(super) struct Paste {
+    pub(super) marker: String,
+    pub(super) content: String,
 }
 
 #[derive(Default)]
 pub(super) struct PasteState {
     pastes: Vec<Paste>,
     next_id: usize,
+    /// rabies: a bracketed paste arriving, its keys so far.
+    incoming: Option<String>,
 }
 
 /// Number of events still queued in the console input buffer, i.e. keystrokes
@@ -247,8 +258,14 @@ pub(super) fn capture_paste(
 
     let content = drain_console_paste(first);
     let mut state = state.write().ok()?;
+    Some(insert_paste(&mut state, content))
+}
+
+/// The command that puts a finished paste in the line: its chip when it is long, its
+/// text when it is short.
+fn insert_paste(state: &mut PasteState, content: String) -> rustyline::Cmd {
     let id = state.next_id + 1;
-    Some(match paste_marker(&content, id) {
+    match paste_marker(&content, id) {
         Some(marker) => {
             state.next_id = id;
             let cmd = rustyline::Cmd::Insert(1, marker.clone());
@@ -256,7 +273,149 @@ pub(super) fn capture_paste(
             cmd
         }
         None => rustyline::Cmd::Insert(1, content),
-    })
+    }
+}
+
+/// rabies: while a bracketed paste arrives, its keys go into the paste rather than the
+/// line, and this answers them with nothing to do. `None` when no paste is arriving.
+/// Keys a paste can't hold as text (arrows, other control keys) are dropped.
+pub(super) fn take_pasted_key(
+    state: &Arc<std::sync::RwLock<PasteState>>,
+    event: &rustyline::Event,
+) -> Option<rustyline::Cmd> {
+    use rustyline::{KeyCode, KeyEvent, Modifiers};
+    let mut state = state.write().ok()?;
+    let incoming = state.incoming.as_mut()?;
+    match event.get(0) {
+        Some(KeyEvent(KeyCode::Char(c), m)) if *m == Modifiers::NONE || *m == Modifiers::SHIFT => {
+            incoming.push(*c)
+        }
+        Some(KeyEvent(KeyCode::Enter, _)) => incoming.push('\n'),
+        Some(KeyEvent(KeyCode::Char('j' | 'J'), Modifiers::CTRL)) => incoming.push('\n'),
+        Some(KeyEvent(KeyCode::Tab, _)) => incoming.push('\t'),
+        _ => {}
+    }
+    Some(rustyline::Cmd::Noop)
+}
+
+/// rabies: the terminal's paste-start mark: collect what follows.
+pub(super) struct PasteStartHandler {
+    paste_state: Arc<std::sync::RwLock<PasteState>>,
+}
+
+impl PasteStartHandler {
+    pub(super) fn new(paste_state: Arc<std::sync::RwLock<PasteState>>) -> Self {
+        Self { paste_state }
+    }
+}
+
+impl rustyline::ConditionalEventHandler for PasteStartHandler {
+    fn handle(
+        &self,
+        _event: &rustyline::Event,
+        _n: u16,
+        _positive: bool,
+        _ctx: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        self.paste_state.write().ok()?.incoming = Some(String::new());
+        Some(rustyline::Cmd::Noop)
+    }
+}
+
+/// rabies: the paste-end mark: the paste goes in, as a chip when it is long.
+pub(super) struct PasteEndHandler {
+    paste_state: Arc<std::sync::RwLock<PasteState>>,
+}
+
+impl PasteEndHandler {
+    pub(super) fn new(paste_state: Arc<std::sync::RwLock<PasteState>>) -> Self {
+        Self { paste_state }
+    }
+}
+
+impl rustyline::ConditionalEventHandler for PasteEndHandler {
+    fn handle(
+        &self,
+        _event: &rustyline::Event,
+        _n: u16,
+        _positive: bool,
+        _ctx: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        let mut state = self.paste_state.write().ok()?;
+        let content = state.incoming.take()?;
+        let content = content.replace("\r\n", "\n").replace('\r', "\n");
+        Some(insert_paste(&mut state, content))
+    }
+}
+
+/// rabies: Backspace or Ctrl+W right after a chip removes the whole chip, as Claude Code
+/// removes a collapsed paste; anywhere else they edit as usual.
+pub(super) struct ChipDeleteHandler {
+    paste_state: Arc<std::sync::RwLock<PasteState>>,
+}
+
+impl ChipDeleteHandler {
+    pub(super) fn new(paste_state: Arc<std::sync::RwLock<PasteState>>) -> Self {
+        Self { paste_state }
+    }
+}
+
+impl rustyline::ConditionalEventHandler for ChipDeleteHandler {
+    fn handle(
+        &self,
+        event: &rustyline::Event,
+        _n: u16,
+        _positive: bool,
+        ctx: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        if let Some(cmd) = take_pasted_key(&self.paste_state, event) {
+            return Some(cmd);
+        }
+        let before = ctx.line().get(..ctx.pos())?;
+        let state = self.paste_state.read().ok()?;
+        let chip = chip_before(before, &state.pastes)?;
+        // The line up to the cursor again, without the chip. A kill of the chip's width
+        // won't do: rustyline gives a kill the key's repeat count, 1, as its width.
+        let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+        let kept = before
+            .get(line_start..before.len() - chip.len())?
+            .to_string();
+        Some(rustyline::Cmd::Replace(
+            rustyline::Movement::BeginningOfLine,
+            Some(kept),
+        ))
+    }
+}
+
+/// The chip `before` ends with, if any.
+pub(super) fn chip_before<'a>(before: &str, pastes: &'a [Paste]) -> Option<&'a str> {
+    pastes
+        .iter()
+        .map(|paste| paste.marker.as_str())
+        .find(|marker| before.ends_with(marker))
+}
+
+/// rabies: the newline key (Ctrl+J by default), which a paste's line feeds arrive as.
+pub(super) struct NewlineHandler {
+    paste_state: Arc<std::sync::RwLock<PasteState>>,
+}
+
+impl NewlineHandler {
+    pub(super) fn new(paste_state: Arc<std::sync::RwLock<PasteState>>) -> Self {
+        Self { paste_state }
+    }
+}
+
+impl rustyline::ConditionalEventHandler for NewlineHandler {
+    fn handle(
+        &self,
+        event: &rustyline::Event,
+        _n: u16,
+        _positive: bool,
+        _ctx: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        take_pasted_key(&self.paste_state, event).or(Some(rustyline::Cmd::Newline))
+    }
 }
 
 /// Intercepts printable characters so a pasted burst is captured into
@@ -279,6 +438,9 @@ impl rustyline::ConditionalEventHandler for PasteCaptureHandler {
         _positive: bool,
         _ctx: &rustyline::EventContext,
     ) -> Option<rustyline::Cmd> {
+        if let Some(cmd) = take_pasted_key(&self.paste_state, event) {
+            return Some(cmd);
+        }
         let ch = match event.get(0)? {
             rustyline::KeyEvent(rustyline::KeyCode::Char(c), m)
                 if *m == rustyline::Modifiers::NONE || *m == rustyline::Modifiers::SHIFT =>
@@ -309,11 +471,14 @@ impl PasteAwareEnterHandler {
 impl rustyline::ConditionalEventHandler for PasteAwareEnterHandler {
     fn handle(
         &self,
-        _event: &rustyline::Event,
+        event: &rustyline::Event,
         _n: u16,
         _positive: bool,
         ctx: &rustyline::EventContext,
     ) -> Option<rustyline::Cmd> {
+        if let Some(cmd) = take_pasted_key(&self.paste_state, event) {
+            return Some(cmd);
+        }
         if let Some(paste) = capture_paste(&self.paste_state, '\n') {
             return Some(paste);
         }
@@ -349,13 +514,16 @@ fn normalize_paste_text(text: &str) -> String {
 /// Build the chip shown in place of a pasted block, or `None` when the paste is
 /// small enough to keep inline. `id` makes the marker unique to this paste
 /// instance so a cleared chip can never be expanded into a later, identical-
-/// looking one (see [`expand_pastes`]).
-fn paste_marker(content: &str, id: usize) -> Option<String> {
+/// looking one (see [`expand_pastes`]). rabies: in Claude Code's words.
+pub(super) fn paste_marker(content: &str, id: usize) -> Option<String> {
     let lines = content.trim_end_matches('\n').matches('\n').count() + 1;
     if lines >= PASTE_CHIP_MIN_LINES {
-        Some(format!("[Pasted {lines} lines #{id}]"))
+        Some(format!("[Pasted text #{id} +{lines} lines]"))
     } else if content.chars().count() >= PASTE_CHIP_MIN_CHARS {
-        Some(format!("[Pasted {} chars #{id}]", content.chars().count()))
+        Some(format!(
+            "[Pasted text #{id} +{} chars]",
+            content.chars().count()
+        ))
     } else {
         None
     }
@@ -365,7 +533,7 @@ fn paste_marker(content: &str, id: usize) -> Option<String> {
 /// the order the chips appear in the line, so `> summarize [Pasted 50 lines]`
 /// submits the full text. Chips are matched by position rather than by capture
 /// order, so reordering them in the prompt still expands every block.
-fn expand_pastes(line: &str, pastes: &[Paste]) -> String {
+pub(super) fn expand_pastes(line: &str, pastes: &[Paste]) -> String {
     if pastes.is_empty() {
         return line.to_string();
     }
@@ -393,6 +561,10 @@ pub(super) fn read_paste_aware_input(
     paste_state: Arc<std::sync::RwLock<PasteState>>,
     draft: &str,
 ) -> rustyline::Result<String> {
+    // A paste whose end mark never came must not swallow this line's keys.
+    if let Ok(mut state) = paste_state.write() {
+        state.incoming = None;
+    }
     let input = editor.readline_with_initial("> ", (draft, ""))?;
     let expanded = paste_state
         .read()
@@ -409,19 +581,76 @@ mod tests {
     #[test]
     fn test_paste_marker() {
         assert_eq!(paste_marker("single line", 1), None);
+        // Up to three lines, and up to 800 characters, stay as they are.
+        assert_eq!(paste_marker("one\ntwo\nthree", 1), None);
+        assert_eq!(paste_marker(&"x".repeat(800), 1), None);
         assert_eq!(
-            paste_marker("line one\nline two", 1),
-            Some("[Pasted 2 lines #1]".to_string())
+            paste_marker("one\ntwo\nthree\nfour", 1),
+            Some("[Pasted text #1 +4 lines]".to_string())
         );
         // Trailing newline is not counted as an extra line.
         assert_eq!(
-            paste_marker("line one\nline two\n", 2),
-            Some("[Pasted 2 lines #2]".to_string())
+            paste_marker("one\ntwo\nthree\nfour\n", 2),
+            Some("[Pasted text #2 +4 lines]".to_string())
         );
         let long = "x".repeat(PASTE_CHIP_MIN_CHARS);
         assert_eq!(
             paste_marker(&long, 3),
-            Some(format!("[Pasted {PASTE_CHIP_MIN_CHARS} chars #3]"))
+            Some(format!("[Pasted text #3 +{PASTE_CHIP_MIN_CHARS} chars]"))
+        );
+    }
+
+    fn key(code: rustyline::KeyCode, m: rustyline::Modifiers) -> rustyline::Event {
+        rustyline::Event::KeySeq(vec![rustyline::KeyEvent(code, m)])
+    }
+
+    #[test]
+    fn a_bracketed_paste_is_collected_and_goes_in_as_a_chip() {
+        use rustyline::{KeyCode, Modifiers};
+        let state = Arc::new(std::sync::RwLock::new(PasteState::default()));
+        let typed = key(KeyCode::Char('a'), Modifiers::NONE);
+        assert!(
+            take_pasted_key(&state, &typed).is_none(),
+            "no paste: typing edits"
+        );
+        state.write().unwrap().incoming = Some(String::new());
+        for event in [
+            key(KeyCode::Char('l'), Modifiers::NONE),
+            key(KeyCode::Char('1'), Modifiers::NONE),
+            key(KeyCode::Enter, Modifiers::NONE),
+            key(KeyCode::Char('L'), Modifiers::SHIFT),
+            key(KeyCode::Char('2'), Modifiers::NONE),
+            key(KeyCode::Char('J'), Modifiers::CTRL),
+            key(KeyCode::Tab, Modifiers::NONE),
+            key(KeyCode::Char('3'), Modifiers::NONE),
+            key(KeyCode::Enter, Modifiers::NONE),
+            key(KeyCode::Char('4'), Modifiers::NONE),
+            key(KeyCode::Up, Modifiers::NONE),
+        ] {
+            assert!(matches!(
+                take_pasted_key(&state, &event),
+                Some(rustyline::Cmd::Noop)
+            ));
+        }
+        let content = state.write().unwrap().incoming.take().unwrap();
+        assert_eq!(content, "l1\nL2\n\t3\n4");
+        let cmd = insert_paste(&mut state.write().unwrap(), content);
+        assert!(
+            matches!(&cmd, rustyline::Cmd::Insert(1, chip) if chip == "[Pasted text #1 +4 lines]"),
+            "{cmd:?}"
+        );
+        let state = state.read().unwrap();
+        assert_eq!(
+            expand_pastes("see [Pasted text #1 +4 lines]", &state.pastes),
+            "see l1\nL2\n\t3\n4"
+        );
+        assert_eq!(
+            chip_before("see [Pasted text #1 +4 lines]", &state.pastes),
+            Some("[Pasted text #1 +4 lines]")
+        );
+        assert_eq!(
+            chip_before("see [Pasted text #1 +4 lines] x", &state.pastes),
+            None
         );
     }
 

@@ -28,12 +28,6 @@ fn retry_error(error: &str) -> Message {
     )
 }
 
-#[derive(Clone, Copy)]
-enum GoalKind {
-    Goal,
-    Grind,
-}
-
 pub struct RetryOperation {
     retry_timeout: Duration,
     on_failure_timeout: Duration,
@@ -91,7 +85,6 @@ impl RetryOperation {
 
     async fn goal_command(
         &self,
-        kind: GoalKind,
         params: &str,
         session: &Session,
         conversation: &Conversation,
@@ -103,11 +96,9 @@ impl RetryOperation {
         let mut starts_turn = !params.is_empty() && !clearing;
         let mut changed = !params.is_empty();
 
-        let response = match kind {
-            GoalKind::Goal if params.is_empty() => {
-                Message::assistant().with_text(goal_status(&state))
-            }
-            GoalKind::Goal if clearing => {
+        let response = match () {
+            _ if params.is_empty() => Message::assistant().with_text(goal_status(&state)),
+            _ if clearing => {
                 let text = match state.goal.take() {
                     Some(goal) => format!("Goal cleared: {goal}"),
                     None => "No goal set".to_string(),
@@ -115,7 +106,7 @@ impl RetryOperation {
                 state.progress = None;
                 Message::assistant().with_text(text)
             }
-            GoalKind::Goal => match goal_check::validate_condition(params) {
+            _ => match goal_check::validate_condition(params) {
                 Ok(condition) => {
                     state.goal = Some(condition.clone());
                     state.progress = Some(GoalProgress {
@@ -135,22 +126,6 @@ impl RetryOperation {
                     Message::assistant().with_text(why)
                 }
             },
-            GoalKind::Grind if params.is_empty() => {
-                Message::assistant().with_text(match &state.grind {
-                    Some(value) => format!("Current grind goal: {value}"),
-                    None => "No grind goal set. Use `/grind <description>` to set one.".to_string(),
-                })
-            }
-            GoalKind::Grind if clearing => {
-                state.grind = None;
-                Message::assistant().with_text("Grind cleared. The agent will finish normally.")
-            }
-            GoalKind::Grind => {
-                state.grind = Some(params.to_string());
-                Message::assistant().with_text(format!(
-                    "Grind goal set. The agent will keep working until max_turns is reached:\n\n> {params}"
-                ))
-            }
         };
 
         let command_message = messages_since_kickoff(conversation)?
@@ -179,10 +154,7 @@ impl RetryOperation {
             effects.push(GooseEffect::extension_state(&state)?);
         }
         if starts_turn {
-            let goal = match kind {
-                GoalKind::Goal => state.goal.as_deref().unwrap_or(params),
-                GoalKind::Grind => params,
-            };
+            let goal = state.goal.as_deref().unwrap_or(params);
             effects.push(
                 Message::user()
                     .with_text(format!(
@@ -331,34 +303,18 @@ impl Operation<Session, GooseEffect> for RetryOperation {
     }
 
     async fn commands(&self, _session: &Session) -> Result<Vec<Command<'_, Session, GooseEffect>>> {
-        Ok(vec![
-            Command::new(
-                "goal",
-                "Set a goal the agent must satisfy before finishing, or clear with /goal off",
-                move |call| {
-                    Box::pin(self.goal_command(
-                        GoalKind::Goal,
-                        call.arguments,
-                        call.session,
-                        call.conversation,
-                        call.emit,
-                    ))
-                },
-            ),
-            Command::new(
-                "grind",
-                "Set a goal the agent pursues relentlessly until max_turns, or clear with /grind off",
-                move |call| {
-                    Box::pin(self.goal_command(
-                        GoalKind::Grind,
-                        call.arguments,
-                        call.session,
-                        call.conversation,
-                        call.emit,
-                    ))
-                },
-            ),
-        ])
+        Ok(vec![Command::new(
+            "goal",
+            "Set a goal the agent must satisfy before finishing, or clear with /goal off",
+            move |call| {
+                Box::pin(self.goal_command(
+                    call.arguments,
+                    call.session,
+                    call.conversation,
+                    call.emit,
+                ))
+            },
+        )])
     }
 
     async fn run(
@@ -377,23 +333,6 @@ impl Operation<Session, GooseEffect> for RetryOperation {
             return self
                 .check_goal(goal, state, session, conversation, messages, emit)
                 .await;
-        }
-
-        if let Some(grind) = &state.grind {
-            let nudge = format!(
-                "Keep working. The grind goal is not yet complete:\n\n\
-                 **Goal:** {grind}\n\n\
-                 Continue until it is fully done.\n\n{}",
-                goal_check::LIMITS
-            );
-            let message = Message::user()
-                .with_text(&nudge)
-                .with_visibility(false, true);
-            emit.message(Message::assistant().with_system_notification(
-                SystemNotificationType::InlineMessage,
-                format!("Grind: {grind}"),
-            ));
-            return applied([message.into()]);
         }
 
         let Some(retry_config) = Self::retry_config(session) else {

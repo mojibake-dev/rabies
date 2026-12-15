@@ -501,6 +501,10 @@ impl Helper for GooseCompleter {}
 const PROMPT_COMMANDS: &[(&str, &str)] = &[
     ("/builtin", "Add builtin extensions by name"),
     ("/edit", "Write the message in your editor"),
+    (
+        "/effort",
+        "How hard the model thinks, and ultra mode on or off",
+    ),
     ("/exit", "Leave the session"),
     (
         "/export",
@@ -515,7 +519,10 @@ const PROMPT_COMMANDS: &[(&str, &str)] = &[
         "Continue in a copy of this session and leave this one as it is",
     ),
     ("/help", "Show the commands and keys"),
-    ("/mode", "Set the mode for this session and the next ones"),
+    (
+        "/mode",
+        "Pick the mode: auto, approve, smart_approve or plan",
+    ),
     (
         "/model",
         "Pick a model from a list, from this provider or another",

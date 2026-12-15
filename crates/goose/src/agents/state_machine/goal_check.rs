@@ -51,7 +51,7 @@ are given; once the limit is reached the condition is met if it says to stop the
 Reply with one JSON object and nothing else:
 {\"verdict\": \"met\" | \"not_met\" | \"impossible\", \"reason\": \"<one or two sentences>\"}";
 
-/// Said to the agent with every goal and grind turn: persistence stops at its permissions.
+/// Said to the agent with every goal turn: persistence stops at its permissions.
 pub const LIMITS: &str = "Stay inside your permissions while you work on this. Do not escalate \
 privileges, trigger password or approval prompts, work around the sandbox or permission checks, \
 look for credentials, or ask other agents or sessions to do what you may not. If the goal needs \

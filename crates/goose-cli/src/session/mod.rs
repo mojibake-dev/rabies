@@ -9,6 +9,7 @@ mod input;
 mod model_picker;
 mod output;
 mod paste;
+mod pickers;
 mod program_status;
 mod rabies_ui;
 pub(crate) use rabies_ui::PromptTheme;
@@ -951,7 +952,20 @@ impl CliSession {
             }
             InputResult::GooseMode(mode) => {
                 history.save(editor);
-                self.handle_goose_mode(&mode, true).await?;
+                if mode.trim().is_empty() {
+                    // rabies: `/mode` alone lists the modes to pick from.
+                    let current = self.get_session().await?.goose_mode;
+                    if let Some(mode) = pickers::pick_mode(current) {
+                        self.handle_goose_mode(rabies_ui::mode_label(mode), true)
+                            .await?;
+                    }
+                } else {
+                    self.handle_goose_mode(&mode, true).await?;
+                }
+            }
+            InputResult::Effort(args) => {
+                history.save(editor);
+                self.handle_effort(&args).await?;
             }
             InputResult::Plan(task) => {
                 history.save(editor);
@@ -1154,10 +1168,9 @@ impl CliSession {
             .await
     }
 
-    /// The top of the input box, and the status line its footer shows (or upstream's
-    /// context meter above it when the status line is off). Also starts Shift+Tab from
-    /// the session's mode.
-    pub async fn display_status_line(&self) -> Result<()> {
+    /// rabies: what the status line shows: the mode, model, effort, ultra, context and
+    /// cost.
+    async fn status_info(&self) -> Result<rabies_ui::StatusInfo> {
         let provider = self.services.provider(&self.session_id).await?;
         let model_config = self
             .services
@@ -1188,8 +1201,21 @@ impl CliSession {
             goal: session
                 .as_ref()
                 .and_then(|s| goose::session::GoalState::of(s).goal),
+            effort: model_config.thinking_effort(),
+            ultra: session
+                .as_ref()
+                .is_some_and(|s| goose::session::UltraState::of(s).on),
         };
+        Ok(info)
+    }
+
+    /// The top of the input box, and the status line its footer shows (or upstream's
+    /// context meter above it when the status line is off). Also starts Shift+Tab from
+    /// the session's mode.
+    pub async fn display_status_line(&self) -> Result<()> {
+        let info = self.status_info().await?;
         let status = rabies_ui::status_line(&info).await;
+
         let off = matches!(status, rabies_ui::Status::Off);
         {
             let mut cache = self.completion_cache.write().unwrap();
@@ -1206,16 +1232,121 @@ impl CliSession {
 
     /// Sets the session's mode; `save` keeps it for later sessions too, as `/mode` does.
     /// rabies: Shift+Tab and `/plan` change only this session, as in Claude Code.
+    /// rabies: `/effort`, as in Claude Code: how hard the model thinks, picked from a list
+    /// or named, and ultra mode on or off. A level holds for the session and is saved as
+    /// the default, except `max`, which Claude Code also keeps to the session; `auto` sends
+    /// no level and clears the saved one. Ultra holds for the session only.
+    async fn handle_effort(&mut self, args: &str) -> Result<()> {
+        let ultra = goose::session::UltraState::of(&self.get_session().await?).on;
+        let pick = if args.trim().is_empty() {
+            let provider = self.services.provider(&self.session_id).await?;
+            let model_config = self
+                .services
+                .model_config_for_session(&self.session_id)
+                .await?;
+            let levels = pickers::effort_levels(&model_config, provider.get_name());
+            match pickers::pick_effort(&levels, model_config.thinking_effort(), ultra) {
+                Some(pick) => pick,
+                None => return Ok(()),
+            }
+        } else {
+            match pickers::parse_effort(args, ultra) {
+                Ok(pick) => pick,
+                Err(why) => {
+                    output::render_error(&why);
+                    return Ok(());
+                }
+            }
+        };
+        say(self.apply_effort(pick).await?);
+        Ok(())
+    }
+
+    /// Applies an `/effort` pick and says what changed, or why nothing did.
+    async fn apply_effort(&self, pick: pickers::EffortPick) -> Result<Said> {
+        use goose::session::UltraState;
+        use oi_kit_providers::thinking::ThinkingEffort;
+
+        let provider = self.services.provider(&self.session_id).await?;
+        let provider_name = provider.get_name().to_string();
+        let model_config = self
+            .services
+            .model_config_for_session(&self.session_id)
+            .await?;
+        let levels = pickers::effort_levels(&model_config, &provider_name);
+        if !matches!(pick, pickers::EffortPick::Ultra(_)) && provider.manages_own_context() {
+            return Ok(Err(format!(
+                "'{provider_name}' sets its own reasoning effort; /effort can only turn ultra mode on or off here."
+            )));
+        }
+        let config = Config::global();
+        match pick {
+            pickers::EffortPick::Ultra(on) => {
+                self.services
+                    .session_manager
+                    .set_extension_state(&self.session_id, &UltraState { on })
+                    .await?;
+                Ok(Ok(if on {
+                    "Ultra mode on for this session: Lyssa splits big work across subagents"
+                        .to_string()
+                } else {
+                    "Ultra mode off".to_string()
+                }))
+            }
+            pickers::EffortPick::Auto => {
+                // Before the switch, which would put the saved level back.
+                let _ = config.delete("GOOSE_THINKING_EFFORT");
+                let mut model_config = model_config;
+                if let Some(params) = model_config.request_params.as_mut() {
+                    params.remove("thinking_effort");
+                }
+                self.services
+                    .switch_provider(&self.session_id, &provider_name, model_config)
+                    .await?;
+                Ok(Ok("Effort: auto, the model's own default".to_string()))
+            }
+            pickers::EffortPick::Level(wanted) => {
+                let level = pickers::fit(wanted, &levels);
+                self.services
+                    .switch_provider(
+                        &self.session_id,
+                        &provider_name,
+                        model_config.with_thinking_effort(level),
+                    )
+                    .await?;
+                let fell_back = if level == wanted {
+                    String::new()
+                } else {
+                    format!(" ({} has no {wanted})", provider_name)
+                };
+                if level == ThinkingEffort::Max {
+                    Ok(Ok(format!("Effort: max for this session{fell_back}")))
+                } else {
+                    config.set_goose_thinking_effort(level)?;
+                    Ok(Ok(format!(
+                        "Effort: {level}, for this session and the next ones{fell_back}"
+                    )))
+                }
+            }
+        }
+    }
+
     async fn handle_goose_mode(&self, mode: &str, save: bool) -> Result<()> {
+        say(self.set_goose_mode(mode, save).await?);
+        Ok(())
+    }
+
+    /// Sets the mode and says how, or why not (rabies: returned, so a turn can print it
+    /// above its status line).
+    async fn set_goose_mode(&self, mode: &str, save: bool) -> Result<Said> {
         let config = Config::global();
         let mode = match GooseMode::from_str(&mode.to_lowercase()) {
             Ok(mode) => mode,
             Err(_) => {
-                output::render_error(&format!(
+                return Ok(Err(format!(
                     "Invalid mode '{mode}'. Mode must be one of: {}",
                     GooseMode::VARIANTS.join(", ")
-                ));
-                return Ok(());
+                )));
             }
         };
         // Plan mode ends in the mode it came from, so it is never saved as the default.
@@ -1225,11 +1356,42 @@ impl CliSession {
             .await?;
         if save {
             config.set_goose_mode(mode)?;
-            output::goose_mode_message(&format!("rabies mode set to '{mode}'"));
+            Ok(Ok(format!("rabies mode set to '{mode}'")))
         } else {
-            output::goose_mode_message(&format!("rabies mode set to '{mode}' for this session"));
+            Ok(Ok(format!("rabies mode set to '{mode}' for this session")))
         }
-        Ok(())
+    }
+
+    /// rabies: a command typed during a turn that only changes a setting
+    /// ([`typing::is_instant`]), applied at once. Returns what it says, and the task
+    /// `/plan <task>` gave, for the model.
+    async fn apply_now(&self, text: &str) -> Result<(Said, Option<String>)> {
+        Ok(match input::handle_slash_command(text) {
+            Some(InputResult::GooseMode(mode)) if !mode.trim().is_empty() => {
+                (self.set_goose_mode(&mode, true).await?, None)
+            }
+            Some(InputResult::Plan(task)) => (self.set_goose_mode("plan", false).await?, task),
+            Some(InputResult::Effort(args)) if !args.trim().is_empty() => {
+                let ultra = goose::session::UltraState::of(&self.get_session().await?).on;
+                match pickers::parse_effort(&args, ultra) {
+                    Ok(pick) => (self.apply_effort(pick).await?, None),
+                    Err(why) => (Err(why), None),
+                }
+            }
+            _ => (Err(format!("{text} runs when the turn ends")), None),
+        })
+    }
+
+    /// rabies: the status under the input box as it stands now, for a turn whose mode or
+    /// effort changed while it ran.
+    async fn footer_now(&self) -> Result<(rabies_ui::Status, GooseMode)> {
+        let info = self.status_info().await?;
+        let status = rabies_ui::status_line(&info).await;
+        let mut cache = self.completion_cache.write().unwrap();
+        cache.mode = info.mode;
+        cache.mode_changed = false;
+        cache.status = status.clone();
+        Ok((status, info.mode))
     }
 
     /// rabies: `/rename`, as in Claude Code; without a name it says the current one.
@@ -2191,9 +2353,35 @@ impl CliSession {
                     typing::Action::Nothing => {}
                     typing::Action::Redraw => show_draft(&draft, &footer),
                     typing::Action::Send(text) => {
-                        let message = rabies_ui::message_with_mentions(&text, &cwd);
+                        // The chips stay in the queue and the transcript; the model
+                        // gets what was pasted.
+                        let message =
+                            rabies_ui::message_with_mentions(&draft.expand(&text), &cwd);
                         self.services.steer(&self.session_id, message).await?;
                         draft.queue(text);
+                        show_draft(&draft, &footer);
+                    }
+                    typing::Action::Command(text) => {
+                        let (said, task) = self.apply_now(&text).await?;
+                        status::print(|| {
+                            rabies_ui::print_steered(&text);
+                            say(said);
+                        });
+                        if let Some(task) = task {
+                            let message = rabies_ui::message_with_mentions(&task, &cwd);
+                            self.services.steer(&self.session_id, message).await?;
+                            draft.queue(task);
+                        }
+                        footer = self.footer_now().await?;
+                        show_draft(&draft, &footer);
+                    }
+                    typing::Action::CycleMode => {
+                        let mode = self.get_session().await?.goose_mode.next();
+                        let said = self
+                            .set_goose_mode(rabies_ui::mode_label(mode), false)
+                            .await?;
+                        status::print(|| say(said));
+                        footer = self.footer_now().await?;
                         show_draft(&draft, &footer);
                     }
                     typing::Action::Interrupt | typing::Action::SendNow => {
@@ -3844,6 +4032,16 @@ fn format_elapsed_time(duration: std::time::Duration) -> String {
         let minutes = total_secs / 60;
         let seconds = total_secs % 60;
         format!("{}m {:02}s", minutes, seconds)
+    }
+}
+
+/// rabies: what a command says: done, or why not.
+type Said = std::result::Result<String, String>;
+
+fn say(said: Said) {
+    match said {
+        Ok(text) => output::goose_mode_message(&text),
+        Err(why) => output::render_error(&why),
     }
 }
 

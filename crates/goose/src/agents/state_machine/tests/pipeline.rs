@@ -415,15 +415,6 @@ impl TestPipeline {
             .unwrap();
     }
 
-    pub(super) async fn set_grind(&self, grind: Option<String>) {
-        let mut state = GoalState::of(&self.session().await.unwrap());
-        state.grind = grind;
-        self.session_manager
-            .set_extension_state(&self.session_id, &state)
-            .await
-            .unwrap();
-    }
-
     pub(super) async fn session(&self) -> Result<Session> {
         self.session_manager
             .get_session(&self.session_id, true)

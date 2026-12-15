@@ -11,6 +11,11 @@
 //! again at the new width, as Claude Code does. A cleared screen is one the model knows
 //! exactly, so the host starts watching it again, and the bat drawn again flaps again.
 //!
+//! The session marks each redraw of its status line and input box as one synchronized
+//! update ([`crate::session::status`]), and the host holds output while an update is open
+//! and writes it whole, so the terminal never shows a redraw half done, even one that
+//! ignores the marks, and the bat's frames land between redraws.
+//!
 //! Otherwise the host stays out of the way. The pty's size follows the terminal's, signals
 //! pass through to the session, Ctrl+Z suspends both, and the host exits with the
 //! session's status. `RABIES_HOST=off` runs a session unhosted; the host sets it for its
@@ -43,6 +48,12 @@ const REDRAW_KEY: &[u8] = b"\x1b[24~";
 const SETTLE: Duration = Duration::from_millis(150);
 /// What the session writes to clear the screen before drawing it again.
 const CLEARED: &[u8] = b"\x1b[H\x1b[2J";
+/// Synchronized output (DEC private mode 2026): a terminal that supports it shows what
+/// comes between these as one update (<https://gist.github.com/christianparpart/d8a62cc1ab659194337d73e399004036>).
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+/// The longest the host holds an update that hasn't ended before writing what it has.
+const HOLD: Duration = Duration::from_millis(50);
 
 /// Runs this invocation as a hosted session when it starts an interactive one on a
 /// terminal, and returns the session's exit code. `None` means run it here, unhosted.
@@ -77,6 +88,53 @@ struct Host {
     redraw_at: Option<Instant>,
     /// Whether a full-screen program, such as the pager, has the screen.
     alternate: bool,
+    frames: Frames,
+}
+
+/// Output held while a synchronized update is open, so it goes to the terminal whole.
+#[derive(Default)]
+struct Frames {
+    held: Vec<u8>,
+    since: Option<Instant>,
+}
+
+impl Frames {
+    /// Takes the session's output and returns what can be written now: everything,
+    /// unless an update is still open (or its opening mark is cut off at the end), for no
+    /// longer than [`HOLD`].
+    fn take(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
+        self.held.extend_from_slice(bytes);
+        if update_open(&self.held) {
+            let since = *self.since.get_or_insert_with(Instant::now);
+            if since.elapsed() < HOLD {
+                return None;
+            }
+        }
+        self.release()
+    }
+
+    /// When what is held must go out whether or not its update ended.
+    fn due(&self) -> Option<Instant> {
+        self.since.map(|since| since + HOLD)
+    }
+
+    fn release(&mut self) -> Option<Vec<u8>> {
+        self.since = None;
+        (!self.held.is_empty()).then(|| std::mem::take(&mut self.held))
+    }
+}
+
+/// Whether `bytes` leave a synchronized update open: its last opening mark comes after
+/// its last closing one, or they end in the first part of an opening mark.
+fn update_open(bytes: &[u8]) -> bool {
+    let last = |mark: &[u8]| bytes.windows(mark.len()).rposition(|window| window == mark);
+    let cut_off = (1..SYNC_BEGIN.len()).any(|n| bytes.ends_with(&SYNC_BEGIN[..n]));
+    cut_off
+        || match (last(SYNC_BEGIN), last(SYNC_END)) {
+            (Some(begin), Some(end)) => begin > end,
+            (Some(_), None) => true,
+            _ => false,
+        }
 }
 
 impl Host {
@@ -155,16 +213,37 @@ impl Host {
             cols: cols.get(),
             redraw_at: None,
             alternate: false,
+            frames: Frames::default(),
         })
+    }
+
+    /// Writes the session's output to the terminal, keeping the model of the screen.
+    fn forward(&mut self, out: &mut File, bytes: &[u8]) {
+        self.alternate = alternate_screen(bytes, self.alternate);
+        if contains(bytes, CLEARED) {
+            self.watch = fresh_watch();
+        }
+        self.write_out(out, bytes);
+    }
+
+    fn write_out(&mut self, out: &mut File, bytes: &[u8]) {
+        if let Some(rest) = self.watch.as_mut().and_then(|watch| watch.output(bytes)) {
+            let _ = out.write_all(rest.as_bytes());
+        }
+        let _ = out.write_all(bytes);
     }
 
     fn run(mut self) -> i32 {
         let mut out = ManuallyDrop::new(unsafe { File::from_raw_fd(libc::STDOUT_FILENO) });
         let status = loop {
-            let due = [self.watch.as_ref().and_then(Watch::due), self.redraw_at]
-                .into_iter()
-                .flatten()
-                .min();
+            let due = [
+                self.watch.as_ref().and_then(Watch::due),
+                self.redraw_at,
+                self.frames.due(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let event = match due {
                 Some(due) => match self
                     .events
@@ -181,14 +260,9 @@ impl Host {
             };
             match event {
                 Some(Event::Output(bytes)) => {
-                    self.alternate = alternate_screen(&bytes, self.alternate);
-                    if contains(&bytes, CLEARED) {
-                        self.watch = fresh_watch();
+                    if let Some(ready) = self.frames.take(&bytes) {
+                        self.forward(&mut out, &ready);
                     }
-                    if let Some(rest) = self.watch.as_mut().and_then(|watch| watch.output(&bytes)) {
-                        let _ = out.write_all(rest.as_bytes());
-                    }
-                    let _ = out.write_all(&bytes);
                 }
                 Some(Event::Resize) => {
                     // A terminal may rewrap its lines on a resize, which the model can't follow.
@@ -202,6 +276,9 @@ impl Host {
                     }
                 }
                 Some(Event::Suspend) => {
+                    if let Some(ready) = self.frames.release() {
+                        self.forward(&mut out, &ready);
+                    }
                     if let Some(watch) = self.watch.take() {
                         watch.settle(&mut *out);
                     }
@@ -211,6 +288,11 @@ impl Host {
                 }
                 Some(Event::Exited(status)) => break Some(status),
                 None => {}
+            }
+            if self.frames.due().is_some_and(|due| Instant::now() >= due) {
+                if let Some(ready) = self.frames.release() {
+                    self.forward(&mut out, &ready);
+                }
             }
             if self.redraw_at.is_some_and(|at| Instant::now() >= at) {
                 self.redraw_at = None;
@@ -230,11 +312,13 @@ impl Host {
         };
         while let Ok(event) = self.events.recv_timeout(DRAIN) {
             if let Event::Output(bytes) = event {
-                if let Some(rest) = self.watch.as_mut().and_then(|watch| watch.output(&bytes)) {
-                    let _ = out.write_all(rest.as_bytes());
+                if let Some(ready) = self.frames.take(&bytes) {
+                    self.write_out(&mut out, &ready);
                 }
-                let _ = out.write_all(&bytes);
             }
+        }
+        if let Some(ready) = self.frames.release() {
+            self.write_out(&mut out, &ready);
         }
         if let Some(watch) = self.watch.take() {
             watch.settle(&mut *out);
@@ -603,6 +687,40 @@ fn open_pty(termios: &libc::termios, size: &libc::winsize) -> io::Result<(OwnedF
         }
     }
     Ok((master, slave))
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn an_update_is_held_until_it_ends_then_goes_whole() {
+        let mut frames = Frames::default();
+        assert_eq!(frames.take(b"plain").as_deref(), Some(&b"plain"[..]));
+        assert_eq!(frames.take(b"\x1b[?2026h\x1b[3A\x1b[2K"), None);
+        assert!(frames.due().is_some());
+        assert_eq!(frames.take(b"status line\r\n"), None);
+        assert_eq!(
+            frames.take(b"box\x1b[?2026l").as_deref(),
+            Some(&b"\x1b[?2026h\x1b[3A\x1b[2Kstatus line\r\nbox\x1b[?2026l"[..])
+        );
+        assert!(frames.due().is_none());
+    }
+
+    #[test]
+    fn a_mark_cut_in_two_still_holds_and_an_open_update_goes_after_the_hold() {
+        let mut frames = Frames::default();
+        assert_eq!(frames.take(b"text\x1b[?20"), None, "the mark's first half");
+        assert_eq!(frames.take(b"26hframe"), None);
+        frames.since = Some(Instant::now() - HOLD);
+        assert_eq!(
+            frames.take(b" more").as_deref(),
+            Some(&b"text\x1b[?2026hframe more"[..]),
+            "an update that never ends is not held forever"
+        );
+        assert!(!update_open(b"\x1b[?2026hx\x1b[?2026l"));
+        assert!(update_open(b"\x1b[?2026lx\x1b[?2026h"));
+    }
 }
 
 #[cfg(test)]

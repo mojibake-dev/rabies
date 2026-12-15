@@ -25,6 +25,128 @@ use rmcp::model::CallToolRequestParams;
 use serde_json::Value;
 
 const TICK: Duration = Duration::from_millis(100);
+
+/// rabies: synchronized output (DEC private mode 2026). A terminal that supports it shows
+/// what is written between these as one update, so a redraw of the line and the box under
+/// it never shows half done; one that doesn't ignores them, and the host
+/// ([`crate::host`]) writes each update whole anyway.
+/// <https://gist.github.com/christianparpart/d8a62cc1ab659194337d73e399004036>
+const SYNC_BEGIN: &str = "\x1b[?2026h";
+const SYNC_END: &str = "\x1b[?2026l";
+
+/// Set while [`print`] wraps a whole lift, print and redraw in one update. The mode does
+/// not nest, so the draw target's own marks would end it early.
+static WRAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// indicatif's terminal, each redraw marked as one synchronized update: the first write
+/// after a flush opens it, the flush closes it.
+#[derive(Debug)]
+struct SyncedTerm {
+    term: console::Term,
+    open: std::sync::atomic::AtomicBool,
+}
+
+impl SyncedTerm {
+    fn stderr() -> Self {
+        Self {
+            term: console::Term::buffered_stderr(),
+            open: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn begin(&self) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !WRAPPED.load(SeqCst) && !self.open.swap(true, SeqCst) {
+            self.term.write_str(SYNC_BEGIN)?;
+        }
+        Ok(())
+    }
+}
+
+impl indicatif::TermLike for SyncedTerm {
+    fn width(&self) -> u16 {
+        self.term.size().1
+    }
+
+    fn height(&self) -> u16 {
+        self.term.size().0
+    }
+
+    fn move_cursor_up(&self, n: usize) -> std::io::Result<()> {
+        self.begin()?;
+        self.term.move_cursor_up(n)
+    }
+
+    fn move_cursor_down(&self, n: usize) -> std::io::Result<()> {
+        self.begin()?;
+        self.term.move_cursor_down(n)
+    }
+
+    fn move_cursor_right(&self, n: usize) -> std::io::Result<()> {
+        self.begin()?;
+        self.term.move_cursor_right(n)
+    }
+
+    fn move_cursor_left(&self, n: usize) -> std::io::Result<()> {
+        self.begin()?;
+        self.term.move_cursor_left(n)
+    }
+
+    fn write_line(&self, s: &str) -> std::io::Result<()> {
+        self.begin()?;
+        self.term.write_line(s)
+    }
+
+    fn write_str(&self, s: &str) -> std::io::Result<()> {
+        self.begin()?;
+        self.term.write_str(s)
+    }
+
+    fn clear_line(&self) -> std::io::Result<()> {
+        self.begin()?;
+        self.term.clear_line()
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        if self.open.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.term.write_str(SYNC_END)?;
+        }
+        self.term.flush()
+    }
+}
+
+/// Where the line and the box are drawn, at most 20 times a second, as indicatif's own
+/// stderr target draws.
+fn target() -> ProgressDrawTarget {
+    ProgressDrawTarget::term_like_with_hz(Box::new(SyncedTerm::stderr()), 20)
+}
+
+/// One synchronized update around [`print`]'s lift, print and redraw, closed even if the
+/// printing panics.
+struct Wrapped;
+
+impl Wrapped {
+    fn open() -> Self {
+        use std::io::Write;
+        let mut err = std::io::stderr();
+        let _ = err.write_all(SYNC_BEGIN.as_bytes());
+        let _ = err.flush();
+        WRAPPED.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Wrapped {
+    fn drop(&mut self) {
+        use std::io::Write;
+        // What was printed goes before the update ends.
+        let _ = std::io::stdout().flush();
+        WRAPPED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut err = std::io::stderr();
+        let _ = err.write_all(SYNC_END.as_bytes());
+        let _ = err.flush();
+    }
+}
 /// The longest command or path the line quotes.
 const SUBJECT_CHARS: usize = 60;
 
@@ -73,7 +195,7 @@ pub fn begin(doing: &str) {
         set(doing);
         return;
     }
-    let bars = MultiProgress::with_draw_target(ProgressDrawTarget::stderr());
+    let bars = MultiProgress::with_draw_target(target());
     let line = bars.add(
         ProgressBar::new_spinner()
             .with_style(line_style("ctrl+c"))
@@ -114,7 +236,10 @@ pub fn print<R>(f: impl FnOnce() -> R) -> R {
         return f();
     };
     PRINTING.with(|printing| printing.set(true));
-    let result = bars.suspend(f);
+    let result = {
+        let _update = Wrapped::open();
+        bars.suspend(f)
+    };
     PRINTING.with(|printing| printing.set(false));
     if let Some(doing) = DEFERRED.with(|deferred| deferred.borrow_mut().take()) {
         set(&doing);
@@ -142,7 +267,7 @@ pub fn pause() {
 pub fn resume() {
     STATUS.with(|status| {
         if let Some(status) = status.borrow().as_ref() {
-            status.bars.set_draw_target(ProgressDrawTarget::stderr());
+            status.bars.set_draw_target(target());
             status.line.tick();
             if let Some((_, keys)) = &status.typing {
                 keys.resume();

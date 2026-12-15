@@ -44,6 +44,13 @@ const DEFAULT_MAX_DELEGATION_DEPTH: usize = 2;
 /// Upper bound on the subagents one `orchestrate` plan may create, across all stages.
 const MAX_PIPELINE_SUBAGENTS: usize = 50;
 
+/// rabies: said each turn while ultra mode is on.
+const ULTRA_REMINDER: &str = "Ultra mode is on: the user turned it on with /effort. For work \
+     too broad for one context (an audit, a change across many files, research with many \
+     independent questions), load the `ultra` skill and run the work through `orchestrate` \
+     instead of doing it alone; for an answer researched from the web, the `deep-research` \
+     skill. Answer questions and small tasks directly.";
+
 /// rabies: the most voters a voting stage may put on one output.
 const MAX_VOTES: usize = 3;
 
@@ -1984,6 +1991,19 @@ impl PlatformExtension for SummonClient {
                 name
             ))])),
         }
+    }
+
+    /// rabies: the ultra mode reminder, while the session has it on.
+    async fn get_moim(&self, session_id: &str) -> Option<String> {
+        let session = self
+            .context
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .ok()?;
+        crate::session::UltraState::of(&session)
+            .on
+            .then(|| ULTRA_REMINDER.to_string())
     }
 
     fn get_info(&self) -> Option<&InitializeResult> {

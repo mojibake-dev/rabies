@@ -73,6 +73,8 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     sandbox counts as impossible.
   - The semantics follow
     [Claude Code's `/goal`](https://code.claude.com/docs/en/goal).
+  - goose's `/grind`, which kept the agent going until the turn limit with nothing
+    to judge when it was done, is gone; `/goal` does that job and can stop.
 - **Checkpoints and `/rewind`.** Before each prompt, the working directory is
   snapshotted into a shadow git repository under rabies's data directory.
   - `/rewind` lists the checkpoints.
@@ -153,6 +155,21 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     Claude Code's does; "Another provider…" lists the providers, asks for the key of
     one that has none the way `rabies configure` does, then lists its models. The
     pick holds for the session; `/model <name>` still switches by name;
+  - `/effort` sets how hard the model thinks, as [Claude Code's
+    does](https://code.claude.com/docs/en/model-config.md): alone it lists `auto` and
+    the levels the model takes (GLM 5.3 takes low, high and max), or it takes one by
+    name. A level holds for the session and is saved, except `max`, which holds for
+    the session only, as in Claude Code; a level the model lacks falls back to the
+    next one below; `auto` sends none and clears the saved one. The same list turns
+    ultra mode on or off for the session, where Claude Code has its ultracode toggle:
+    each turn then reminds Lyssa to split work too broad for one context across
+    subagents with `orchestrate`. The status line shows the level and `ultra`;
+  - `/mode` alone lists the modes to pick from, as `/model` lists models;
+  - a paste of more than three lines or 800 characters collapses to
+    `[Pasted text #1 +42 lines]`, as in [Claude
+    Code](https://code.claude.com/docs/en/terminal-config.md#paste-large-content), at
+    the prompt and in the box under a running turn. The full text is sent, and
+    Backspace or Ctrl+W right after a chip removes all of it;
   - Claude Code's custom commands, `.claude/commands/*.md` in the project and in
     `~/.claude/commands`, are skills here, as Claude Code itself now treats them:
     `/name args` runs one with `$ARGUMENTS` filled in. A skill of the same name wins.
@@ -169,7 +186,10 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - the input box stays under it while the agent works, and queues as Claude Code's
     does ([its docs](https://code.claude.com/docs/en/interactive-mode.md)). Enter
     queues what you type, and goose's steer queue puts it in before the model's next
-    call; a slash command queues to run when the turn ends. Esc interrupts, as Ctrl+C
+    call. A command that only changes a setting applies at once, so the turn can be
+    steered: `/mode <name>`, `/plan` (its task, if any, goes to the model) and
+    `/effort <level>` or `/effort ultra`; Shift+Tab cycles the mode, as at the
+    prompt. Any other slash command queues to run when the turn ends. Esc interrupts, as Ctrl+C
     does, and what is queued goes next. Ctrl+X Ctrl+S sends what is queued and typed
     now, interrupting the turn; Ctrl+Enter does too in terminals that tell it from
     Enter, which Terminal.app doesn't. Text typed and not sent comes back in the
@@ -186,6 +206,12 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     interactive session in a pseudo-terminal it hosts, as script(1) and tmux do, and
     tracks the screen itself. `RABIES_HOST=off` runs a session unhosted, with a still
     bat;
+  - no flicker from the status line and the box under it: each redraw, and each
+    lift-print-redraw around output, is one [synchronized
+    update](https://gist.github.com/christianparpart/d8a62cc1ab659194337d73e399004036)
+    (mode 2026), which a terminal that supports it shows at once. The host holds
+    output while an update is open, up to 50 ms, and writes it whole, so a terminal
+    that ignores the mode gets whole redraws too;
   - the screen drawn again when the terminal's width changes, as Claude Code draws
     it: a terminal rewraps its lines, which breaks the rules and the input box. Once
     the width holds, the host has the session clear the screen and draw the session
@@ -350,9 +376,12 @@ Two workflows keep it current, and they are the only workflows that run here:
   clippy and the goose and goose-cli tests pass. The workflow also turns off any
   workflow that upstream adds. The script is `.github/rabies/upstream-sync.sh`, and
   `DRY_RUN=1` runs it locally without pushing.
-- **`rabies-release`, Thursdays.** It builds master on macOS, attests the
+- **`rabies-release`, Thursdays.** It builds master for Apple silicon, attests the
   archive's provenance and publishes a release, unless master hasn't changed
-  since the last one. Run it from the Actions tab to release sooner.
+  since the last one. Run it from the Actions tab to release sooner. It builds on
+  an Intel runner (`macos-15-intel`) and cross-compiles for arm64, since GitHub's
+  arm64 runners went short of machines for days, and refuses to publish anything
+  `lipo` doesn't report as arm64.
 
 `dev/mock-model.mjs` is a scripted stand-in for the Anthropic API. It drives the
 real binary through these features without a paid model.

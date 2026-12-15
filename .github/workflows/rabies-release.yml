@@ -1,7 +1,10 @@
 # rabies: every Thursday, build rabies for Apple silicon from master and publish it as a GitHub
 # release with SLSA build provenance. `rabies update` installs the latest release after checking
 # that provenance came from this workflow. A week with no change to master publishes nothing.
-# The build steps are goose's own, from bundle-macos.yml and release.yml.
+# The build steps are goose's own, from bundle-macos.yml and release.yml. It builds on an Intel
+# runner and cross-compiles for Apple silicon, as goose builds its Intel binary the other way
+# round: the arm64 runners (macos-latest) went short of machines for days in December 2026, and
+# a check below refuses to publish anything but an arm64 binary.
 name: rabies release
 
 on:
@@ -16,8 +19,10 @@ concurrency:
 
 jobs:
   release:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 150
+    env:
+      TARGET: aarch64-apple-darwin
     permissions:
       contents: write
       id-token: write
@@ -45,19 +50,27 @@ jobs:
         if: steps.changed.outputs.build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
-          key: rabies-release
+          key: rabies-release-intel-${{ env.TARGET }}
 
       - name: Build
         if: steps.changed.outputs.build
         run: |
           source ./bin/activate-hermit
-          cargo build --locked --release -p goose-cli --bin rabies
+          rustup target add "$TARGET"
+          cargo build --locked --release -p goose-cli --bin rabies --target "$TARGET"
+
+      - name: Refuse anything but an Apple silicon binary
+        if: steps.changed.outputs.build
+        run: |
+          archs=$(lipo -archs "target/$TARGET/release/rabies")
+          echo "rabies is built for: $archs"
+          [ "$archs" = "arm64" ]
 
       - name: Package
         if: steps.changed.outputs.build
         run: |
           mkdir -p package dist
-          cp target/release/rabies package/rabies
+          cp "target/$TARGET/release/rabies" package/rabies
           tar -cjf dist/rabies-aarch64-apple-darwin.tar.bz2 -C package .
 
       - name: Attest build provenance
