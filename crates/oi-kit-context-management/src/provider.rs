@@ -39,7 +39,7 @@ impl CompactingProvider {
         messages: &[Message],
     ) -> Result<Vec<Message>, ProviderError> {
         let model = ProviderModel::new(self.inner.clone(), model_config.clone());
-        let summary = crate::summarize(&model, None, &self.templates, messages)
+        let summary = crate::summarize(&model, None, &self.templates, messages, None)
             .await
             .map_err(|error| ProviderError::ExecutionError(error.to_string()))?;
         Ok(vec![summary.message])

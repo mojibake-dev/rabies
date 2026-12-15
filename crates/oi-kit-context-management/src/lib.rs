@@ -28,7 +28,7 @@ pub use format::format_message_for_compacting;
 pub use model::{CompactionModel, ProviderModel, TokenEstimator};
 pub use provider::CompactingProvider;
 pub use structured::{FileActivity, StructuredSummary};
-pub use summarize::{summarize, summary_message, Summary};
+pub use summarize::{summarize, summary_message, summary_request, Summary};
 pub use templates::Templates;
 
 pub const DEFAULT_COMPACTION_THRESHOLD: f64 = 0.8;
@@ -59,7 +59,7 @@ where
     O: CompactionOutput + ?Sized,
 {
     let templates = input.templates();
-    let summary = summarize(model, estimator, &templates, &input.messages()).await?;
+    let summary = summarize(model, estimator, &templates, &input.messages(), None).await?;
     output.set_summary(summary.message);
     output.set_usage(summary.usage);
     Ok(())

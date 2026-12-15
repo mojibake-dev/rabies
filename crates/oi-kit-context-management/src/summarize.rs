@@ -14,6 +14,17 @@ const REMOVAL_PERCENTAGES: [u32; 5] = [0, 10, 20, 50, 100];
 
 const SUMMARIZE_REQUEST_TEXT: &str =
     "Please summarize the conversation history provided in the system prompt.";
+/// How a user's instructions for what the summary is to focus on are introduced.
+const FOCUS_LEAD: &str = "The user asks that the summary focus this way:";
+
+/// The request for a summary, followed by the user's `instructions` for its focus
+/// when there are any.
+pub fn summary_request(request: &str, instructions: Option<&str>) -> String {
+    match instructions {
+        None => request.to_string(),
+        Some(instructions) => format!("{request}\n\n{FOCUS_LEAD}\n{instructions}"),
+    }
+}
 
 #[derive(Serialize)]
 struct SummarizeContext {
@@ -129,8 +140,10 @@ pub async fn summarize(
     estimator: Option<&dyn TokenEstimator>,
     templates: &Templates,
     messages: &[Message],
+    instructions: Option<&str>,
 ) -> Result<Summary> {
-    let request = vec![Message::user().with_text(SUMMARIZE_REQUEST_TEXT)];
+    let request =
+        vec![Message::user().with_text(summary_request(SUMMARIZE_REQUEST_TEXT, instructions))];
     let has_tool_responses = messages.iter().any(has_tool_response);
 
     for (attempt, &remove_percent) in REMOVAL_PERCENTAGES.iter().enumerate() {
@@ -185,6 +198,15 @@ mod tests {
     use crate::model::CompactionModel;
     use crate::templates::Templates;
     use async_trait::async_trait;
+
+    #[test]
+    fn the_instructions_for_a_summary_follow_its_request() {
+        assert_eq!(summary_request("summarize", None), "summarize");
+        assert_eq!(
+            summary_request("summarize", Some("keep the error messages")),
+            "summarize\n\nThe user asks that the summary focus this way:\nkeep the error messages"
+        );
+    }
     use rmcp::model::CallToolResult;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -223,7 +245,7 @@ mod tests {
         let model = OverflowingModel::new();
         let messages = vec![Message::user().with_text("oversized conversation")];
 
-        let error = summarize(&model, None, &Templates::default(), &messages)
+        let error = summarize(&model, None, &Templates::default(), &messages, None)
             .await
             .unwrap_err();
         let error_message = error.to_string();
@@ -249,7 +271,7 @@ mod tests {
             ),
         ];
 
-        let error = summarize(&model, None, &Templates::default(), &messages)
+        let error = summarize(&model, None, &Templates::default(), &messages, None)
             .await
             .unwrap_err();
 

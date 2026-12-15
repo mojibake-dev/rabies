@@ -98,8 +98,10 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - `/rewind N code` and `/rewind N chat` restore only one of the two.
   - `/rewind N summarize-up-to` summarizes the conversation before prompt N where
     it stands, keeping what followed in the context; `/rewind N summarize-from`
-    summarizes it from prompt N on, keeping what came before. The semantics follow
-    the "Summarize up to here" and "Summarize from here" actions of
+    summarizes it from prompt N on, keeping what came before. Either takes
+    instructions for what the summary is to focus on after it, as `/compact` does
+    with `/compact [instructions]`. The semantics follow the "Summarize up to here"
+    and "Summarize from here" actions of
     [Claude Code's checkpointing](https://code.claude.com/docs/en/checkpointing).
   - `/rewind undo` reverses the last rewind.
 

@@ -632,11 +632,17 @@ async fn rewind_summarizes_part_of_the_conversation_where_it_stands() -> Result<
     // Up to the latest prompt: the first turn leaves the context, the second stays.
     api.on("Please summarize the conversation history")
         .reply("first turn summary");
-    let up_to = pipeline.run(["/rewind 1 summarize-up-to"]).await?;
+    let up_to = pipeline
+        .run(["/rewind 1 summarize-up-to keep the error messages"])
+        .await?;
     up_to.assert_emitted("Compaction complete");
     up_to.assert_message(-1, Agent, "summarized up to before the prompt");
     up_to.assert_message(-1, Agent, "second prompt");
     assert_eq!(api.call_count(), 3, "the summary is the only request made");
+    let calls = api.calls();
+    let summary_request = &calls[2];
+    assert!(summary_request.input_contains("keep the error messages"));
+    assert!(summary_request.input_contains("The user asks that the summary focus this way"));
     let visible = agent_text(&up_to);
     assert!(visible.iter().any(|t| t.contains("first turn summary")));
     assert!(visible.iter().any(|t| t.contains("second answer")));

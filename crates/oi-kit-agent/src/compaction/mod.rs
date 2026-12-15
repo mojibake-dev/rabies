@@ -14,7 +14,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use oi_kit_context_management::{
-    summarize, summary_message, CompactionModel, Templates, TokenEstimator,
+    summarize, summary_message, summary_request, CompactionModel, Templates, TokenEstimator,
 };
 use oi_kit_provider_types::conversation::message::{
     Message, MessageContent, MessageErrorKind, MessageMetadata, SystemNotificationType,
@@ -39,6 +39,8 @@ pub const NAME: &str = "compaction";
 const REQUEST_NOTE: &str = "request";
 const MANUAL_NOTE: &str = "manual";
 const PROMPT_NOTE: &str = "prompt";
+/// The instructions the request carries for what the summary is to focus on.
+const FOCUS_NOTE: &str = "focus";
 /// What the skills left of the restore budget, in characters, for the files the host
 /// puts back after a summary.
 pub const RESTORE_NOTE: &str = "restore";
@@ -244,9 +246,9 @@ impl CompactionOperation {
         self
     }
 
-    fn request_message(&self, manual: bool) -> Message {
+    fn request_message(&self, manual: bool, instructions: Option<&str>) -> Message {
         let mut request = Message::user()
-            .with_text(&self.templates.request)
+            .with_text(summary_request(&self.templates.request, instructions))
             .with_metadata(MessageMetadata::agent_only());
         request.metadata.hide_response = true;
         request
@@ -255,6 +257,11 @@ impl CompactionOperation {
         request
             .metadata
             .set_operation_note(NAME, MANUAL_NOTE, serde_json::Value::Bool(manual));
+        if let Some(instructions) = instructions {
+            request
+                .metadata
+                .set_operation_note(NAME, FOCUS_NOTE, serde_json::json!(instructions));
+        }
         request
     }
 
@@ -279,7 +286,7 @@ impl CompactionOperation {
                 }));
             }
         }
-        effects.push(E::from(self.request_message(manual)));
+        effects.push(E::from(self.request_message(manual, None)));
         Ok(effects)
     }
 
@@ -324,6 +331,7 @@ impl CompactionOperation {
         request_index: Option<usize>,
         prompt: Option<usize>,
         manual: bool,
+        instructions: Option<&str>,
         before: Vec<E>,
         emit: &Emitter,
     ) -> Result<OperationResult<E>> {
@@ -340,6 +348,7 @@ impl CompactionOperation {
             Some(self.estimator.as_ref()),
             &self.templates,
             &summarizable,
+            instructions,
         )
         .await
         {
@@ -455,6 +464,11 @@ impl CompactionOperation {
                 message.is_tool_call() || message.metadata.output_token_limit_reached
             });
         if unusable {
+            let focus = request
+                .metadata
+                .operation_note(NAME, FOCUS_NOTE)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
             return self
                 .standalone(
                     messages,
@@ -462,6 +476,7 @@ impl CompactionOperation {
                     Some(request_index),
                     prompt,
                     manual,
+                    focus.as_deref(),
                     Vec::new(),
                     emit,
                 )
@@ -483,6 +498,7 @@ impl CompactionOperation {
     async fn compact<E: CompactionEffect>(
         &self,
         conversation: &Conversation,
+        instructions: Option<&str>,
         emit: &Emitter,
     ) -> Result<OperationResult<E>> {
         let command_message = messages_since_kickoff(conversation)?
@@ -490,9 +506,10 @@ impl CompactionOperation {
             .ok_or_else(|| anyhow!("compact command conversation has no kickoff message"))?;
         let command_hidden = E::from(set_visibility(command_message, true, false)?);
         match self.mode {
-            CompactionMode::InBand => {
-                applied([command_hidden, E::from(self.request_message(true))])
-            }
+            CompactionMode::InBand => applied([
+                command_hidden,
+                E::from(self.request_message(true, instructions)),
+            ]),
             CompactionMode::Standalone => {
                 let messages = conversation.messages();
                 self.standalone(
@@ -501,6 +518,7 @@ impl CompactionOperation {
                     None,
                     None,
                     true,
+                    instructions,
                     vec![command_hidden],
                     emit,
                 )
@@ -526,6 +544,7 @@ impl CompactionOperation {
         messages: &[Message],
         start: usize,
         end: usize,
+        instructions: Option<&str>,
         emit: &Emitter,
     ) -> std::result::Result<Vec<E>, E> {
         let summarizable = Conversation::new_unvalidated(
@@ -540,6 +559,7 @@ impl CompactionOperation {
             Some(self.estimator.as_ref()),
             &self.templates,
             &summarizable,
+            instructions,
         )
         .await
         {
@@ -570,10 +590,12 @@ impl<S: MachineSession, E: CompactionEffect> Operation<S, E> for CompactionOpera
         if !self.compact_command {
             return Ok(Vec::new());
         }
-        let mut compact =
-            Command::new("compact", "Compact the conversation history", move |call| {
-                Box::pin(self.compact(call.conversation, call.emit))
-            });
+        let mut compact = Command::new(
+            "compact",
+            "Compact the conversation history, with focus instructions for the summary when \
+             given: /compact [instructions]",
+            move |call| Box::pin(self.compact(call.conversation, focus(call.arguments), call.emit)),
+        );
         compact.aliases.push("summarize".to_string());
         Ok(vec![compact])
     }
@@ -614,6 +636,7 @@ impl<S: MachineSession, E: CompactionEffect> Operation<S, E> for CompactionOpera
                     None,
                     latest_prompt(messages),
                     false,
+                    None,
                     Vec::new(),
                     emit,
                 )
@@ -645,6 +668,7 @@ impl<S: MachineSession, E: CompactionEffect> Operation<S, E> for CompactionOpera
                     None,
                     latest_prompt(messages),
                     false,
+                    None,
                     Vec::new(),
                     emit,
                 )
@@ -652,4 +676,11 @@ impl<S: MachineSession, E: CompactionEffect> Operation<S, E> for CompactionOpera
             }
         }
     }
+}
+
+/// The instructions a command's arguments hold for the summary's focus; none when
+/// they hold none.
+pub fn focus(arguments: &str) -> Option<&str> {
+    let arguments = arguments.trim();
+    (!arguments.is_empty()).then_some(arguments)
 }

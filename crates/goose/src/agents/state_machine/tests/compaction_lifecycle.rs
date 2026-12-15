@@ -214,6 +214,28 @@ async fn a_failed_compact_command_reports_the_error_and_keeps_working() -> Resul
 }
 
 #[tokio::test]
+async fn compact_takes_instructions_for_what_the_summary_focuses_on() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    api.on("do some work").reply("worked");
+    pipeline.run(["do some work"]).await?;
+    api.on(WRITE_SUMMARY).reply("focused summary");
+
+    let compacted = pipeline
+        .run(["/compact keep the names of the files touched"])
+        .await?;
+    compacted.assert_message(-1, Agent, "Compaction complete");
+    let calls = api.calls();
+    let request = calls
+        .iter()
+        .find(|call| call.input_contains(WRITE_SUMMARY))
+        .expect("the summary request");
+    assert!(request.input_contains("The user asks that the summary focus this way"));
+    assert!(request.input_contains("keep the names of the files touched"));
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn context_owning_provider_has_no_compaction_operation() -> Result<()> {
     let (pipeline, api) = pipeline::test_pipeline_with(ProviderFeatures {
         manages_own_context: true,

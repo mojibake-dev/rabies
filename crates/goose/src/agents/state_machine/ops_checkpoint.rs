@@ -7,7 +7,8 @@
 //!   `/rewind undo` puts the files back as they were before the last rewind;
 //!   `/rewind N summarize-up-to` summarizes the conversation before that prompt and
 //!   keeps what followed in the context; `/rewind N summarize-from` summarizes it
-//!   from that prompt on and keeps what came before.
+//!   from that prompt on and keeps what came before; either takes instructions for what
+//!   the summary is to focus on after it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -88,6 +89,8 @@ impl CheckpointOperation {
                  `summarize-from`, or nothing for both."
             )),
         };
+        let rest = words.collect::<Vec<_>>().join(" ");
+        let instructions = oi_kit_agent::compaction::focus(&rest);
 
         let mut effects: Vec<GooseEffect> = Vec::new();
         let text = match (first, part) {
@@ -114,8 +117,15 @@ impl CheckpointOperation {
                     Ok(n) if n >= 1 && n <= state.entries.len() => {
                         let index = state.entries.len() - n;
                         let checkpoint = state.entries[index].clone();
-                        self.summarize(part, &checkpoint, conversation, emit, &mut effects)
-                            .await
+                        self.summarize(
+                            part,
+                            &checkpoint,
+                            instructions,
+                            conversation,
+                            emit,
+                            &mut effects,
+                        )
+                        .await
                     }
                     _ => format!("`{n}` is not a checkpoint number. Run `/rewind` to list them."),
                 }
@@ -241,7 +251,7 @@ fn list(state: &CheckpointState) -> String {
         "\n\n`/rewind N` restores files and conversation to before prompt N; add `code` or \
          `chat` for one half, `summarize-up-to` to summarize what came before it and keep \
          the rest, or `summarize-from` to summarize it and what followed and keep what \
-         came before.",
+         came before; either takes instructions for the summary after it.",
     );
     text
 }
@@ -253,6 +263,7 @@ impl CheckpointOperation {
         &self,
         part: Part,
         checkpoint: &Checkpoint,
+        instructions: Option<&str>,
         conversation: &Conversation,
         emit: &Emitter,
         effects: &mut Vec<GooseEffect>,
@@ -285,7 +296,7 @@ impl CheckpointOperation {
             );
         }
         match compaction
-            .summarize_window(messages, start, end, emit)
+            .summarize_window(messages, start, end, instructions, emit)
             .await
         {
             Ok(mut summarized) => {
@@ -350,7 +361,7 @@ impl Operation<Session, GooseEffect> for CheckpointOperation {
     async fn commands(&self, _session: &Session) -> Result<Vec<Command<'_, Session, GooseEffect>>> {
         Ok(vec![Command::new(
             "rewind",
-            "Restore files and conversation to before an earlier prompt, or summarize part of it: /rewind [N [code|chat|summarize-up-to|summarize-from] | undo]",
+            "Restore files and conversation to before an earlier prompt, or summarize part of it with optional focus instructions: /rewind [N [code|chat|summarize-up-to|summarize-from [instructions]] | undo]",
             move |call| {
                 Box::pin(self.rewind(call.arguments, call.session, call.conversation, call.emit))
             },

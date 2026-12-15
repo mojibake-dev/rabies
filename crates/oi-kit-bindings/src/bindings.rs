@@ -1200,7 +1200,7 @@ impl Provider {
         );
 
         let summary = run_on_runtime(async move {
-            oi_kit_context_management::summarize(&model, None, &templates, &messages).await
+            oi_kit_context_management::summarize(&model, None, &templates, &messages, None).await
         })
         .await?
         .map_err(OiKitError::generic)?;
