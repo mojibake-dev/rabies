@@ -155,6 +155,12 @@ impl ApiCall {
         request_input(&self.body).contains(needle)
     }
 
+    /// Whether `first` comes before `later` in the request's input, both being in it.
+    pub(super) fn input_orders(&self, first: &str, later: &str) -> bool {
+        let input = request_input(&self.body);
+        matches!((input.find(first), input.find(later)), (Some(a), Some(b)) if a < b)
+    }
+
     pub(super) fn uses_model(&self, model: &str) -> bool {
         self.body["model"].as_str() == Some(model)
     }

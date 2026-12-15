@@ -130,7 +130,8 @@ pub(super) fn compacted_conversation(
 /// rabies: the messages from `start` up to `end` leave the model's context and the
 /// summary with its continuation stand in their place at `end`; the messages before
 /// `start` and from `end` on stay as they are. Storage reads messages back in creation
-/// order, so the messages kept after the summary are dated no earlier than it.
+/// order and a save keeps the dates, so the messages kept after the summary are dated
+/// after it, a millisecond apart.
 pub(super) fn window_compacted(
     messages: &[Message],
     start: usize,
@@ -155,14 +156,29 @@ pub(super) fn window_compacted(
         budget,
     ));
     let mut latest = compacted.last().map_or(0, |message| message.created);
+    compacted.push(summarized_marker(end < messages.len(), latest));
     for message in &messages[end..] {
         let mut kept = message.clone();
-        latest = latest.max(kept.created);
+        latest += 1;
         kept.created = latest;
         compacted.push(kept);
     }
 
     Conversation::new_unvalidated(compacted)
+}
+
+/// What the user sees where a stretch of the conversation was summarized: the model
+/// gets the summary above it and nothing of the marker.
+fn summarized_marker(followed: bool, created: i64) -> Message {
+    let mut marker = Message::assistant()
+        .with_text(if followed {
+            "The conversation up to here is summarized; what follows is as it was."
+        } else {
+            "The conversation from here on is summarized."
+        })
+        .with_visibility(true, false);
+    marker.created = created;
+    marker
 }
 
 /// rabies: what goes back after a summary, in characters: [`RESTORED_SHARE`] of the
@@ -493,6 +509,19 @@ mod tests {
             "kept messages date no earlier than the summary"
         );
 
+        let marker = up_to
+            .messages()
+            .iter()
+            .position(|message| {
+                message
+                    .as_concat_text()
+                    .starts_with("The conversation up to here is summarized")
+            })
+            .expect("the marker where the summary stands");
+        assert_eq!(marker, up_to.messages().len() - 2);
+        assert!(up_to.messages()[marker].is_user_visible());
+        assert!(!up_to.messages()[marker].is_agent_visible());
+
         let from = window_compacted(&messages, 1, 5, summary.clone(), usize::MAX);
         let texts: Vec<String> = from
             .agent_visible_messages()
@@ -508,8 +537,12 @@ mod tests {
                 restored_review.to_owned(),
             ]
         );
-        assert_eq!(from.messages().len(), messages.len() + 3);
+        assert_eq!(from.messages().len(), messages.len() + 4);
         assert!(!from.messages()[3].is_agent_visible());
+        assert_eq!(
+            from.messages().last().map(Message::as_concat_text),
+            Some("The conversation from here on is summarized.".to_owned())
+        );
 
         messages[4] = skill_load("review", "the skill as the kept prompt has it");
         messages[4].created = 50;

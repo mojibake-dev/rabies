@@ -2351,11 +2351,14 @@ impl SessionStorage {
                     .and_then(|json| serde_json::from_str::<MessageMetadata>(&json).ok())
                     .unwrap_or_default();
                 metadata.agent_visible = message.metadata.agent_visible;
-                sqlx::query("UPDATE messages SET metadata_json = ? WHERE id = ?")
-                    .bind(serde_json::to_string(&metadata)?)
-                    .bind(row_id)
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "UPDATE messages SET metadata_json = ?, created_timestamp = ? WHERE id = ?",
+                )
+                .bind(serde_json::to_string(&metadata)?)
+                .bind(message.created)
+                .bind(row_id)
+                .execute(&mut *tx)
+                .await?;
             } else {
                 sqlx::query(
                     "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",

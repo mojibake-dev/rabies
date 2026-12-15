@@ -648,30 +648,55 @@ async fn rewind_summarizes_part_of_the_conversation_where_it_stands() -> Result<
     assert!(visible.iter().any(|t| t.contains("second answer")));
     assert!(!visible.iter().any(|t| t.contains("first answer")));
     assert!(!visible.iter().any(|t| t.contains("first prompt")));
+    let shown: Vec<String> = up_to
+        .conversation()
+        .messages()
+        .iter()
+        .filter(|message| message.is_user_visible())
+        .map(|message| message.as_concat_text())
+        .collect();
+    let marker = shown
+        .iter()
+        .position(|text| text.starts_with("The conversation up to here is summarized"))
+        .expect("the marker where the summary stands");
+    let kept_prompt = shown
+        .iter()
+        .position(|text| text == "second prompt")
+        .expect("the prompt kept after the summary");
+    assert!(marker < kept_prompt);
+
+    api.on("third prompt").reply("third answer");
+    pipeline.run(["third prompt"]).await?;
+    let calls = api.calls();
+    let request = calls.last().expect("the request after the summary");
+    assert!(request.input_orders("first turn summary", "second prompt"));
+    assert!(request.input_contains("second answer"));
 
     // From the first prompt on: what was kept before stays, the rest is summarized.
     api.on("Please summarize the conversation history")
         .reply("the rest summary");
-    let from = pipeline.run(["/rewind 2 summarize-from"]).await?;
+    let from = pipeline.run(["/rewind 3 summarize-from"]).await?;
     from.assert_message(-1, Agent, "summarized from the prompt");
     from.assert_message(-1, Agent, "first prompt");
     let visible = agent_text(&from);
     assert!(visible.iter().any(|t| t.contains("the rest summary")));
     assert!(!visible.iter().any(|t| t.contains("first turn summary")));
     assert!(!visible.iter().any(|t| t.contains("second answer")));
+    assert!(!visible.iter().any(|t| t.contains("third answer")));
 
-    api.on("third prompt").reply("third answer");
-    let next = pipeline.run(["third prompt"]).await?;
-    next.assert_message(-1, Agent, "third answer");
+    api.on("fourth prompt").reply("fourth answer");
+    let next = pipeline.run(["fourth prompt"]).await?;
+    next.assert_message(-1, Agent, "fourth answer");
     let calls = api.calls();
     let request = calls.last().expect("the request after both summaries");
     assert!(request.input_contains("the rest summary"));
     assert!(!request.input_contains("first answer"));
     assert!(!request.input_contains("second answer"));
+    assert!(!request.input_contains("third answer"));
 
-    let earliest = pipeline.run(["/rewind 3 summarize-up-to"]).await?;
+    let earliest = pipeline.run(["/rewind 4 summarize-up-to"]).await?;
     earliest.assert_message(-1, Agent, "Nothing to summarize before that prompt yet");
-    let nothing = pipeline.run(["/rewind 4 summarize-up-to"]).await?;
+    let nothing = pipeline.run(["/rewind 5 summarize-up-to"]).await?;
     nothing.assert_message(-1, Agent, "is not a checkpoint number");
     Ok(())
 }
