@@ -218,11 +218,12 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     one that has none the way `rabies configure` does, then lists its models. The
     pick holds for the session; `/model <name>` still switches by name;
   - `/effort` sets how hard the model thinks, as [Claude Code's
-    does](https://code.claude.com/docs/en/model-config.md): alone it lists `auto` and
-    the levels the model takes (GLM 5.3 takes low, high and max), or it takes one by
-    name. A level holds for the session and is saved, except `max`, which holds for
-    the session only, as in Claude Code; a level the model lacks falls back to the
-    next one below; `auto` sends none and clears the saved one. The same list turns
+    does](https://code.claude.com/docs/en/model-config.md): alone it lists the
+    levels the model takes (GLM 5.3 takes low, high and max), or it takes one by
+    name. Max is the default, sent unless another level is saved, so rabies thinks
+    as hard as the model allows; a model without max gets its highest. Another level
+    holds for the session and is saved; picking max, or `auto`, clears the saved
+    one. A level the model lacks falls back to the next one below. The same list turns
     ultra mode on or off for the session, where Claude Code has its ultracode toggle:
     each turn then reminds Lyssa to split work too broad for one context across
     subagents with `orchestrate`. The status line shows the level and `ultra`;

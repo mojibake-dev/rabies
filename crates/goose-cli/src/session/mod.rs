@@ -1234,8 +1234,8 @@ impl CliSession {
     /// rabies: Shift+Tab and `/plan` change only this session, as in Claude Code.
     /// rabies: `/effort`, as in Claude Code: how hard the model thinks, picked from a list
     /// or named, and ultra mode on or off. A level holds for the session and is saved as
-    /// the default, except `max`, which Claude Code also keeps to the session; `auto` sends
-    /// no level and clears the saved one. Ultra holds for the session only.
+    /// the default. Max is the default already, so picking it, or `auto`, clears the saved
+    /// level instead; a model without max gets its highest. Ultra holds for the session only.
     async fn handle_effort(&mut self, args: &str) -> Result<()> {
         let ultra = goose::session::UltraState::of(&self.get_session().await?).on;
         let pick = if args.trim().is_empty() {
@@ -1303,7 +1303,7 @@ impl CliSession {
                 self.services
                     .switch_provider(&self.session_id, &provider_name, model_config)
                     .await?;
-                Ok(Ok("Effort: auto, the model's own default".to_string()))
+                Ok(Ok("Effort: max, the default".to_string()))
             }
             pickers::EffortPick::Level(wanted) => {
                 let level = pickers::fit(wanted, &levels);
@@ -1319,8 +1319,9 @@ impl CliSession {
                 } else {
                     format!(" ({} has no {wanted})", provider_name)
                 };
-                if level == ThinkingEffort::Max {
-                    Ok(Ok(format!("Effort: max for this session{fell_back}")))
+                if wanted == ThinkingEffort::Max {
+                    let _ = config.delete("GOOSE_THINKING_EFFORT");
+                    Ok(Ok(format!("Effort: max, the default{fell_back}")))
                 } else {
                     config.set_goose_thinking_effort(level)?;
                     Ok(Ok(format!(
@@ -4584,6 +4585,7 @@ mod tests {
             ("GOOSE_CONTEXT_LIMIT", None::<&str>),
             ("GOOSE_TOOLSHIM", None::<&str>),
             ("GOOSE_TOOLSHIM_OLLAMA_MODEL", None::<&str>),
+            ("GOOSE_THINKING_EFFORT", None::<&str>),
         ]);
 
         let current_model_config = oi_kit_providers::model::ModelConfig {
@@ -4608,7 +4610,8 @@ mod tests {
             .with_canonical_limits("openai")
             .with_temperature(Some(0.25))
             .with_toolshim(true)
-            .with_toolshim_model(Some("qwen2.5-coder".to_string()));
+            .with_toolshim_model(Some("qwen2.5-coder".to_string()))
+            .with_thinking_effort(oi_kit_providers::thinking::ThinkingEffort::Max);
 
         assert_eq!(switched.model_name, expected.model_name);
         assert_eq!(switched.context_limit, expected.context_limit);

@@ -50,7 +50,7 @@ pub struct StatusInfo {
     pub cost_usd: Option<f64>,
     /// The active `/goal` condition, if any.
     pub goal: Option<String>,
-    /// rabies: the effort level sent with each request; `None` is the model's default.
+    /// rabies: the effort level sent with each request, max unless another is saved.
     pub effort: Option<oi_kit_providers::thinking::ThinkingEffort>,
     /// rabies: whether ultra mode is on.
     pub ultra: bool,

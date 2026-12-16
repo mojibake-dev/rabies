@@ -1434,11 +1434,14 @@ impl Config {
         }
     }
 
+    /// The saved level, else a legacy setting, else max: rabies thinks as hard as the
+    /// model allows unless told otherwise. Each provider fits max to what its model takes.
     pub fn get_goose_thinking_effort(&self) -> Option<ThinkingEffort> {
         self.get_param::<String>("GOOSE_THINKING_EFFORT")
             .ok()
             .and_then(|e| e.parse().ok())
             .or_else(|| self.legacy_thinking_effort())
+            .or(Some(ThinkingEffort::Max))
     }
 
     pub fn set_goose_thinking_effort(&self, v: ThinkingEffort) -> Result<(), ConfigError> {
@@ -3059,6 +3062,22 @@ extensions:
         assert_eq!(
             config.get_goose_thinking_effort(),
             Some(ThinkingEffort::High)
+        );
+    }
+
+    #[test]
+    fn thinking_effort_is_max_when_nothing_is_saved() {
+        let _guard = env_lock::lock_env([
+            ("GOOSE_THINKING_EFFORT", None::<&str>),
+            ("CLAUDE_THINKING_TYPE", None::<&str>),
+            ("CLAUDE_THINKING_ENABLED", None::<&str>),
+            ("GEMINI3_THINKING_LEVEL", None::<&str>),
+        ]);
+        let config = new_test_config();
+
+        assert_eq!(
+            config.get_goose_thinking_effort(),
+            Some(ThinkingEffort::Max)
         );
     }
 

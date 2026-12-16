@@ -1,8 +1,8 @@
 //! rabies: the lists `/mode` and `/effort` open when given nothing, as `/model` does:
 //! the current choice first, picked with the arrows.
 //!
-//! `/effort` follows Claude Code's: the levels the model supports, `auto` to send none
-//! and let the model decide, and ultra mode, which Claude Code toggles in the same place
+//! `/effort` follows Claude Code's: the levels the model supports, max the default, and
+//! ultra mode, which Claude Code toggles in the same place
 //! (its ultracode). Ultra is a mode, not a level: it does not change how hard the model
 //! thinks, only whether Lyssa splits big work across subagents.
 
@@ -13,7 +13,7 @@ use oi_kit_providers::thinking::ThinkingEffort;
 /// What `/effort` was asked to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EffortPick {
-    /// Send no level: the model's own default. Clears the saved level.
+    /// The default, max. Clears the saved level.
     Auto,
     Level(ThinkingEffort),
     /// Ultra mode on or off.
@@ -90,7 +90,7 @@ fn level_hint(level: ThinkingEffort) -> &'static str {
         ThinkingEffort::Low => "quick answers, least thinking",
         ThinkingEffort::Medium => "a balance of speed and depth",
         ThinkingEffort::High => "thinks harder before acting",
-        ThinkingEffort::Max => "the deepest thinking; this session only",
+        ThinkingEffort::Max => "the deepest thinking; the default",
     }
 }
 
@@ -107,21 +107,16 @@ pub fn pick_effort(
             hint.to_string()
         }
     };
-    let mut rows: Vec<(EffortPick, String, String)> = vec![(
-        EffortPick::Auto,
-        "auto".to_string(),
-        mark(
-            "the model's own default; clears the saved level",
-            current.is_none(),
-        ),
-    )];
-    rows.extend(levels.iter().map(|level| {
-        (
-            EffortPick::Level(*level),
-            level.to_string(),
-            mark(level_hint(*level), current == Some(*level)),
-        )
-    }));
+    let mut rows: Vec<(EffortPick, String, String)> = levels
+        .iter()
+        .map(|level| {
+            (
+                EffortPick::Level(*level),
+                level.to_string(),
+                mark(level_hint(*level), current == Some(*level)),
+            )
+        })
+        .collect();
     rows.push(if ultra {
         (
             EffortPick::Ultra(false),
@@ -135,7 +130,7 @@ pub fn pick_effort(
             "big work split across subagents with orchestrate; this session only".to_string(),
         )
     });
-    let initial = current.map_or(EffortPick::Auto, EffortPick::Level);
+    let initial = EffortPick::Level(current.unwrap_or(ThinkingEffort::Max));
     cliclack::select("How hard should the model think?")
         .items(&rows)
         .initial_value(initial)

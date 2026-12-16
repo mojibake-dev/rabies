@@ -691,7 +691,7 @@ fn help_text() -> String {
 /prompts [--extension <name>] - List all available prompts, optionally filtered by extension
 /prompt <n> [--info] [key=value...] - Get prompt info or execute a prompt
 /mode [name] - Pick the mode from a list, or name it ({modes}); saved for the next sessions, except plan
-/effort [level] - Pick how hard the model thinks, or name it (auto, off, low, medium, high, max); /effort ultra turns ultra mode on or off
+/effort [level] - Pick how hard the model thinks, or name it (off, low, medium, high, max; max is the default); /effort ultra turns ultra mode on or off
 /plan [task] - Plan mode for this session, optionally starting on a task
 /rename <name> - Rename this session
 /resume [name or id] - Continue an earlier session, picked from a list if not named
