@@ -276,7 +276,7 @@ function decide(body) {
   }
   // The scenarios below run several to a session, so they go by the latest prompt that
   // names one, and count only what followed it.
-  const at = msgs.findLastIndex((m) => m.role === 'user' && /\brun (cut|stale|table|notion|sshcheck|present)\b/.test(flat(m.content)));
+  const at = msgs.findLastIndex((m) => m.role === 'user' && /\brun (cut|stale|table|notion|sshcheck|present|ask)\b/.test(flat(m.content)));
   // A prompt after an empty reply arrives merged with the one before it: take the last.
   const merged = at < 0 ? '' : flat(msgs[at].content);
   const latest = merged.slice(merged.lastIndexOf('run ')).trim();
@@ -329,6 +329,24 @@ function decide(body) {
     if (done > 0) return say(`plan answer: ${last.slice(0, 200)}`);
     if (!latest.includes('go')) return say('Which drive should the test use?');
     return call(tool('present_plan'), { plan: '1. Document the cutover in docs/plans.\n2. Add a ROADMAP item.' });
+  }
+  // `run ask`: asks the user two questions with ask_user, one with options and one
+  // open, and logs the answers that came back.
+  if (latest.startsWith('run ask')) {
+    const done = since.filter((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')).length;
+    if (done > 0) {
+      log(`ASK result: ${JSON.stringify(last.slice(0, 400))}`);
+      return say('ask scenario finished');
+    }
+    return call(tool('ask_user'), {
+      questions: [
+        { question: 'Erase media-2tb-copy on the 990 PRO?', options: [
+          { label: 'Erase', description: 'the test gets the whole drive' },
+          { label: 'Keep', description: 'the test shrinks to the free space' },
+        ] },
+        { question: 'Which host should I read first?' },
+      ],
+    });
   }
   if (latest.startsWith('run notion')) {
     const done = since.filter((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')).length;

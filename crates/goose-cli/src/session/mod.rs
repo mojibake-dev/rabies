@@ -2208,15 +2208,28 @@ impl CliSession {
                                 }
                             } else if let Some(request) = find_elicitation_request(&message) {
                                 if !interactive {
-                                    // Non-interactive/headless mode: cannot collect user input
+                                    // rabies: nobody is at a terminal to answer, so the request
+                                    // is declined and the turn goes on; a tool that asked
+                                    // (ask_user) hears there was no answer. goose stopped the run.
                                     tracing::warn!(
-                                        "Elicitation requested in non-interactive mode, cancelling"
+                                        "Elicitation requested in non-interactive mode, declining"
                                     );
-                                    cancel_token_clone.cancel();
-                                    drain_stopped_run(&mut stream, &mut self.messages, &mut last_usage).await;
-                                    return Err(anyhow::anyhow!(
-                                        "Elicitation requested but no interactive terminal is available to collect user input"
-                                    ));
+                                    let (request_id, _, _) = request;
+                                    if let Err(error) = answer_elicitation(
+                                        &self.services,
+                                        &mut self.messages,
+                                        &session_config,
+                                        &cancel_token_clone,
+                                        request_id,
+                                        HashMap::new(),
+                                        ElicitationAction::Decline,
+                                        false,
+                                    ).await {
+                                        cancel_token_clone.cancel();
+                                        drain_stopped_run(&mut stream, &mut self.messages, &mut last_usage).await;
+                                        return Err(error);
+                                    }
+                                    continue;
                                 }
 
                                 output::hide_thinking();
@@ -3635,17 +3648,44 @@ async fn prompt_elicitation(
         return Ok(cancel_token.is_cancelled());
     };
 
-    let should_cancel = input.action == ElicitationAction::Cancel;
-    let status = match input.action {
+    answer_elicitation(
+        services,
+        messages,
+        session,
+        cancel_token,
+        request_id,
+        input.user_data,
+        input.action,
+        true,
+    )
+    .await
+}
+
+/// Sends the answer to an information request and says whether the turn should stop.
+/// `say` prints that it was declined or cancelled.
+#[allow(clippy::too_many_arguments)]
+async fn answer_elicitation(
+    services: &Arc<StateMachineServices>,
+    messages: &mut Conversation,
+    session: &SessionConfig,
+    cancel_token: &CancellationToken,
+    request_id: String,
+    user_data: HashMap<String, Value>,
+    action: ElicitationAction,
+    say: bool,
+) -> Result<bool> {
+    let should_cancel = action == ElicitationAction::Cancel;
+    let status = match action {
         ElicitationAction::Decline => Some("Information request declined."),
         ElicitationAction::Cancel => Some("Information request cancelled."),
         _ => None,
-    };
+    }
+    .filter(|_| say);
     let response_message = Message::user()
         .with_content(MessageContent::action_required_elicitation_response(
             request_id,
-            serde_json::to_value(input.user_data)?,
-            input.action,
+            serde_json::to_value(user_data)?,
+            action,
         ))
         .with_visibility(false, true);
 

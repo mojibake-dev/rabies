@@ -5,6 +5,11 @@
 //! planning, or to `approve` when that is unknown, never silently to `auto`.
 //! `enter_plan_mode` is the way in when the model would rather plan a change than make
 //! it; it asks too, in every mode, since plan mode is the user's decision.
+//!
+//! `ask_user` stops the turn for the user's answers, in every mode, as Claude Code's
+//! AskUserQuestion does: a decision only they can make, a fact only they have. Without
+//! it a model decides for them or buries the question in a plan; in the core-to-FreeBSD
+//! test, no run asked whether to erase a pool before planning to.
 
 use crate::agents::extension::PlatformExtensionContext;
 use crate::agents::platform_extensions::PlatformExtension;
@@ -24,11 +29,17 @@ use rmcp::model::{
 };
 use schemars::{schema_for, JsonSchema};
 use serde::Deserialize;
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 pub static EXTENSION_NAME: &str = "plan";
 pub const PRESENT_PLAN_TOOL_NAME: &str = "present_plan";
 pub const ENTER_PLAN_TOOL_NAME: &str = "enter_plan_mode";
+pub const ASK_TOOL_NAME: &str = "ask_user";
+/// How long a question waits for its answer: the user may have stepped away.
+const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
+/// The choice that asks for the answer in the user's own words.
+const OWN_ANSWER: &str = "__own_answer__";
 /// What the model hears when the user declines a plan: revise it, don't stop.
 pub const PLAN_DECLINED: &str = "The user did not approve this plan. Plan mode is still on, \
     so nothing may change yet. Revise the plan using what the user says next, then present it \
@@ -55,7 +66,10 @@ const PLAN_MODE_REMINDER: &str = indoc! {"
     1. Explore until you understand it: the code the change touches and what calls it,
        and the specs, issues and pages it rests on. Check what you assume by reading or
        running read-only commands rather than guessing.
-    2. Where what the user wants is unclear, ask, and end the turn with the question.
+    2. Where what the user wants is unclear, or a decision is theirs to make (which
+       disk, erase or keep, which design, what may go down and when), ask with ask_user
+       and wait for the answer. Don't decide for them, and don't leave the question
+       inside a plan.
     3. Call present_plan with a complete plan: what will change, in which files, in
        what order, and how you will verify it.
     In plan mode, end every turn with a question for the user, an answer that changes
@@ -105,6 +119,93 @@ struct PresentPlanParams {
     plan: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct AskParams {
+    /// One to four questions. Each is asked on its own, in order.
+    questions: Vec<AskQuestion>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct AskQuestion {
+    /// The question, complete on its own: the user may see only it.
+    question: String,
+    /// Two to four answers to choose from when the answer is a choice, each with what it
+    /// means. The user can always answer in their own words instead. Leave it out for an
+    /// open question.
+    #[serde(default)]
+    options: Vec<AskOption>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct AskOption {
+    /// The answer, in a few words.
+    label: String,
+    /// What choosing it means or leads to.
+    #[serde(default)]
+    description: Option<String>,
+}
+
+/// What came of one question.
+enum Asked {
+    Answer(String),
+    Declined,
+    /// The user stopped answering (Esc or Ctrl+C), so no more questions are asked.
+    Stopped,
+}
+
+/// A form with one field, `answer`: a list of `question`'s options and "something
+/// else" when it has options, so the CLI offers a list to pick from, or a line to type
+/// the answer in when it has none.
+fn ask_schema(question: &AskQuestion) -> Value {
+    if question.options.is_empty() {
+        return serde_json::json!({
+            "type": "object",
+            "properties": {"answer": {"type": "string", "description": "your answer"}},
+        });
+    }
+    let mut choices: Vec<Value> = question
+        .options
+        .iter()
+        .map(|option| {
+            let title = match &option.description {
+                Some(description) if !description.trim().is_empty() => {
+                    format!("{}: {}", option.label, description.trim())
+                }
+                _ => option.label.clone(),
+            };
+            serde_json::json!({"const": option.label, "title": title})
+        })
+        .collect();
+    choices.push(serde_json::json!({
+        "const": OWN_ANSWER,
+        "title": "Something else (in my own words)",
+    }));
+    serde_json::json!({
+        "type": "object",
+        "properties": {"answer": {"type": "string", "oneOf": choices}},
+    })
+}
+
+/// The answers as the model reads them.
+fn answers_text(answers: &[(String, String)], stopped: bool) -> String {
+    let mut text = String::from("The user's answers:\n");
+    for (n, (question, answer)) in answers.iter().enumerate() {
+        text.push_str(&format!("\n{}. {question}\n   {answer}\n", n + 1));
+    }
+    if stopped {
+        text.push_str(
+            "\nThe user stopped answering here. Don't ask the rest again now: go on with \
+             what you have and say what you assumed.",
+        );
+    } else if answers.iter().any(|(_, answer)| answer == "(no answer)") {
+        text.push_str(
+            "\nWhere there is no answer, nobody may be there to give one: decide, and say \
+             what you assumed.",
+        );
+    }
+    text
+}
+
 pub struct PlanClient {
     info: InitializeResult,
     context: PlatformExtensionContext,
@@ -141,6 +242,101 @@ impl PlanClient {
             Some(true),
             Some(false),
         ))
+    }
+
+    fn ask_tool() -> Tool {
+        let schema =
+            serde_json::to_value(schema_for!(AskParams)).expect("AskParams schema serializes");
+        Tool::new(
+            ASK_TOOL_NAME.to_string(),
+            indoc! {"
+                Ask the user and wait for their answers. Use it for a decision only they can
+                make (which disk, erase or keep, which of two designs, what may go down and
+                when) and for a fact only they have, before you plan or act on a guess. Ask
+                one to four questions at once. Where the answer is a choice, give two to four
+                options, each saying what it means; they can always answer in their own
+                words. Don't ask what you can find out by reading, searching or running a
+                read-only command.
+            "}
+            .to_string(),
+            schema.as_object().unwrap().clone(),
+        )
+        .annotate(ToolAnnotations::from_raw(
+            Some("Ask the user".to_string()),
+            Some(true),
+            Some(false),
+            Some(true),
+            Some(false),
+        ))
+    }
+
+    /// Asks each question as its own form, waiting for each answer.
+    async fn ask(
+        &self,
+        ctx: &ToolCallContext,
+        arguments: Option<JsonObject>,
+    ) -> std::result::Result<String, String> {
+        let params: AskParams =
+            serde_json::from_value(Value::Object(arguments.unwrap_or_default()))
+                .map_err(|error| format!("Invalid questions: {error}"))?;
+        if params.questions.is_empty() {
+            return Err("Ask at least one question.".to_string());
+        }
+        let request_id = ctx
+            .tool_call_request_id
+            .clone()
+            .ok_or("ask_user needs a tool call id")?;
+        let manager = self.context.session_manager.action_required();
+        let mut answers = Vec::new();
+        for question in params.questions.iter().take(4) {
+            let asked = Self::ask_one(&manager, &ctx.session_id, &request_id, question).await?;
+            let answer = match asked {
+                Asked::Answer(answer) => answer,
+                Asked::Declined => "(no answer)".to_string(),
+                Asked::Stopped => return Ok(answers_text(&answers, true)),
+            };
+            answers.push((question.question.clone(), answer));
+        }
+        Ok(answers_text(&answers, false))
+    }
+
+    async fn ask_one(
+        manager: &oi_kit_agent::action_required_manager::ActionRequiredManager,
+        session_id: &str,
+        request_id: &str,
+        question: &AskQuestion,
+    ) -> std::result::Result<Asked, String> {
+        use oi_kit_agent::action_required_manager::ElicitationOutcome;
+        let mut schema = ask_schema(question);
+        loop {
+            let outcome = manager
+                .request_and_wait(
+                    session_id.to_string(),
+                    request_id.to_string(),
+                    question.question.clone(),
+                    schema,
+                    ASK_WAIT,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(match outcome {
+                ElicitationOutcome::Accept(value) => {
+                    match value.get("answer").and_then(Value::as_str).map(str::trim) {
+                        Some(OWN_ANSWER) => {
+                            schema = ask_schema(&AskQuestion {
+                                question: question.question.clone(),
+                                options: Vec::new(),
+                            });
+                            continue;
+                        }
+                        Some(answer) if !answer.is_empty() => Asked::Answer(answer.to_string()),
+                        _ => Asked::Answer("(skipped)".to_string()),
+                    }
+                }
+                ElicitationOutcome::Decline => Asked::Declined,
+                ElicitationOutcome::Cancel => Asked::Stopped,
+            });
+        }
     }
 
     fn enter_plan_tool() -> Tool {
@@ -277,11 +473,14 @@ impl PlatformExtension for PlanClient {
         if session.session_type == SessionType::SubAgent {
             return Ok(Vec::new());
         }
-        Ok(vec![if session.goose_mode == GooseMode::Plan {
-            Self::present_plan_tool()
-        } else {
-            Self::enter_plan_tool()
-        }])
+        Ok(vec![
+            if session.goose_mode == GooseMode::Plan {
+                Self::present_plan_tool()
+            } else {
+                Self::enter_plan_tool()
+            },
+            Self::ask_tool(),
+        ])
     }
 
     async fn call_tool(
@@ -294,6 +493,7 @@ impl PlatformExtension for PlanClient {
         let result = match name {
             PRESENT_PLAN_TOOL_NAME => self.approve(&ctx.session_id, arguments).await,
             ENTER_PLAN_TOOL_NAME => self.enter(&ctx.session_id).await,
+            ASK_TOOL_NAME => self.ask(ctx, arguments).await,
             _ => Err(format!("Unknown tool: {name}")),
         };
         Ok(match result {
@@ -376,7 +576,14 @@ mod tests {
                 },
             )
             .await?;
-        assert_eq!(client.list_tools(&id).await.unwrap().len(), 1);
+        let names: Vec<String> = client
+            .list_tools(&id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert_eq!(names, [PRESENT_PLAN_TOOL_NAME, ASK_TOOL_NAME]);
         assert!(client.get_moim(&id).await.is_some());
 
         let text = client
@@ -387,8 +594,8 @@ mod tests {
         let session = sessions.get_session(&id, false).await?;
         assert_eq!(session.goose_mode, GooseMode::SmartApprove);
         let tools = client.list_tools(&id).await.unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name, ENTER_PLAN_TOOL_NAME);
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+        assert_eq!(names, [ENTER_PLAN_TOOL_NAME, ASK_TOOL_NAME]);
         assert!(client.get_moim(&id).await.is_none());
         Ok(())
     }
@@ -403,6 +610,67 @@ mod tests {
         let session = sessions.get_session(&id, false).await?;
         assert_eq!(session.goose_mode, GooseMode::Approve);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_user_can_be_asked_in_every_mode_but_not_by_a_subagent() -> Result<()> {
+        for mode in [GooseMode::Auto, GooseMode::Approve, GooseMode::Plan] {
+            let (_dir, _sessions, client, id) = fixture(mode, SessionType::User).await?;
+            let names: Vec<String> = client
+                .list_tools(&id)
+                .await
+                .unwrap()
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect();
+            assert!(
+                names.iter().any(|name| name == ASK_TOOL_NAME),
+                "{mode}: {names:?}"
+            );
+        }
+        let (_dir, _sessions, client, id) = fixture(GooseMode::Auto, SessionType::SubAgent).await?;
+        assert!(client.list_tools(&id).await.unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_question_offers_its_options_and_the_users_own_words() {
+        let question = AskQuestion {
+            question: "Erase media-2tb-copy?".to_string(),
+            options: vec![
+                AskOption {
+                    label: "Erase".to_string(),
+                    description: Some("the test gets the whole drive".to_string()),
+                },
+                AskOption {
+                    label: "Keep".to_string(),
+                    description: None,
+                },
+            ],
+        };
+        let schema = ask_schema(&question);
+        let choices = schema["properties"]["answer"]["oneOf"].as_array().unwrap();
+        assert_eq!(choices.len(), 3);
+        assert_eq!(choices[0]["const"], "Erase");
+        assert_eq!(choices[0]["title"], "Erase: the test gets the whole drive");
+        assert_eq!(choices[1]["title"], "Keep");
+        assert_eq!(choices[2]["const"], OWN_ANSWER);
+        let open = ask_schema(&AskQuestion {
+            question: "Which host?".to_string(),
+            options: Vec::new(),
+        });
+        assert!(open["properties"]["answer"].get("oneOf").is_none());
+
+        let text = answers_text(
+            &[
+                ("Erase?".to_string(), "Keep".to_string()),
+                ("Which host?".to_string(), "(no answer)".to_string()),
+            ],
+            false,
+        );
+        assert!(text.contains("1. Erase?\n   Keep"), "{text}");
+        assert!(text.contains("nobody may be there"), "{text}");
+        assert!(answers_text(&[], true).contains("stopped answering"));
     }
 
     #[tokio::test]
@@ -481,8 +749,8 @@ mod tests {
     async fn outside_plan_mode_there_is_nothing_to_present() -> Result<()> {
         let (_dir, _sessions, client, id) = fixture(GooseMode::Auto, SessionType::User).await?;
         let tools = client.list_tools(&id).await.unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name, ENTER_PLAN_TOOL_NAME);
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+        assert_eq!(names, [ENTER_PLAN_TOOL_NAME, ASK_TOOL_NAME]);
         assert!(client.get_moim(&id).await.is_none());
         assert!(client.approve(&id, plan_args()).await.is_err());
         Ok(())

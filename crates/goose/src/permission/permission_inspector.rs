@@ -445,6 +445,10 @@ impl ToolInspector for PermissionInspector {
                         "This command asks to write outside the sandbox, to {}",
                         writes.join(", ")
                     ))),
+                    // rabies: asking the user a question needs no permission in any mode.
+                    _ if tool_name == crate::agents::platform_extensions::plan::ASK_TOOL_NAME => {
+                        InspectionAction::Allow
+                    }
                     GooseMode::Plan => plan_mode_action(tool_name, self.trust(tool_name)),
                     // These two ask in every mode, so they come before auto's allow.
                     _ if tool_name
@@ -643,6 +647,35 @@ mod tests {
     ) {
         let (action, _) = inspect_tool(mode, smart_approved, None, cache).await;
         assert_eq!(action, expected);
+    }
+
+    #[tokio::test]
+    async fn asking_the_user_needs_no_permission_in_any_mode() {
+        let inspector = PermissionInspector::new(
+            Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep())),
+            Default::default(),
+            Arc::new(crate::session::SessionManager::new(
+                tempfile::tempdir().unwrap().keep(),
+            )),
+        );
+        for mode in [
+            GooseMode::Auto,
+            GooseMode::Approve,
+            GooseMode::SmartApprove,
+            GooseMode::Plan,
+        ] {
+            let request = ToolRequest {
+                id: "req".into(),
+                tool_call: Ok(CallToolRequestParams::new("ask_user").with_arguments(object!({}))),
+                metadata: None,
+                tool_meta: None,
+            };
+            let results = inspector
+                .inspect(goose_test_support::TEST_SESSION_ID, &[request], &[], mode)
+                .await
+                .unwrap();
+            assert_eq!(results[0].action, InspectionAction::Allow, "{mode}");
+        }
     }
 
     #[test_case(PermissionLevel::AlwaysAllow, InspectionAction::Allow; "explicit_allow")]

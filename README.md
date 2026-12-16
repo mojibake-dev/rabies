@@ -28,8 +28,14 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   `RABIES_READ_ONLY_TOOLS` in the config file, and from then on plan mode and
   `smart_approve` run it without asking; rabies's own tools go by their own
   annotations. Each turn reminds it, as Claude Code's plan mode does, to explore until
-  it understands the task, to ask where what you want is unclear, and to end the turn
-  with a question or a plan. It leaves through
+  it understands the task, to ask where what you want is unclear or a decision is
+  yours, and to end the turn with a question or a plan. It asks with `ask_user`, in any
+  mode, as Claude Code asks with AskUserQuestion: one to four questions, each a list of
+  its options plus "Something else" for your own words, or a line to type in, and the
+  turn waits for the answers. A headless run (`rabies run`) declines the question, and
+  the model hears that nobody answered, where goose stopped the run. In a test of
+  planning core's move to FreeBSD, no run asked before planning to erase a pool. It
+  leaves through
   `present_plan`: the CLI shows the plan as markdown and asks whether to carry it
   out. Yes goes back to the mode the session came from, and "Yes, in auto mode"
   carries the plan out without asking first; no keeps planning and returns to the
