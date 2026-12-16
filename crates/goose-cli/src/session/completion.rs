@@ -675,7 +675,9 @@ impl Hinter for GooseCompleter {
             if !commands.is_empty() {
                 let mut cache = self.completion_cache.write().unwrap();
                 let row = cache.menu.row(line, commands.len());
-                return Some(super::rabies_ui::command_menu(&commands, row, cache.mode));
+                return Some(
+                    super::rabies_ui::command_menu(&commands, row, cache.mode).under(line),
+                );
             }
         }
         let cache = self.completion_cache.read().unwrap();
@@ -685,25 +687,28 @@ impl Hinter for GooseCompleter {
             HintStatus::MaybeExit => Some("Ctrl+C again to exit, or type to continue"),
             HintStatus::Default => None,
         };
-        Some(super::rabies_ui::footer(
-            &cache.status,
-            cache.mode,
-            notice,
-            super::input::get_newline_key(),
-        ))
+        Some(
+            super::rabies_ui::footer(
+                &cache.status,
+                cache.mode,
+                notice,
+                super::input::get_newline_key(),
+            )
+            .under(line),
+        )
     }
 }
 
 impl Highlighter for GooseCompleter {
-    /// The prompt takes the mode's color, so the mode shows even while typing. Color
-    /// codes take no width, so rustyline's cursor math is unchanged.
+    /// The prompt's `> ` takes the mode's color, so the mode shows even while typing.
+    /// Color codes take no width, so rustyline's cursor math is unchanged.
     fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
         &'s self,
         prompt: &'p str,
         _default: bool,
     ) -> Cow<'b, str> {
         let mode = self.completion_cache.read().unwrap().mode;
-        Cow::Owned(super::rabies_ui::paint_mode(prompt, mode))
+        Cow::Owned(super::rabies_ui::prompt_as_drawn(prompt, mode))
     }
 
     fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {

@@ -21,7 +21,8 @@ pub use export_markdown::{
 };
 pub use extension_data::{
     BtwExchange, BtwState, Checkpoint, CheckpointState, EnabledExtensionsState, ExtensionData,
-    ExtensionState, GoalOutcome, GoalProgress, GoalState, TodoState, UltraState, WorktreeState,
+    ExtensionState, GoalOutcome, GoalProgress, GoalState, TaskState, TodoState, UltraState,
+    WorktreeState,
 };
 pub use session_manager::{
     Session, SessionInsights, SessionManager, SessionNameUpdate, SessionType, SessionUpdateBuilder,

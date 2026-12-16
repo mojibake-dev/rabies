@@ -155,6 +155,9 @@ struct Status {
     line: ProgressBar,
     /// The input box under the line, and what reads the keys typed into it.
     typing: Option<(ProgressBar, KeyReader)>,
+    /// rabies: the task list, pinned between the line and the input box while a task on
+    /// it is open ([`show_tasks`]).
+    tasks: Option<ProgressBar>,
 }
 
 thread_local! {
@@ -165,6 +168,8 @@ thread_local! {
     static DEFERRED: RefCell<Option<String>> = const { RefCell::new(None) };
     /// What [`show_input`] was asked to show while [`print`] ran.
     static DEFERRED_INPUT: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Whether [`show_tasks`] was asked for while [`print`] ran.
+    static DEFERRED_TASKS: Cell<bool> = const { Cell::new(false) };
 }
 
 fn line_style(interrupt: &'static str) -> ProgressStyle {
@@ -207,8 +212,10 @@ pub fn begin(doing: &str) {
             bars,
             line,
             typing: None,
+            tasks: None,
         })
     });
+    show_tasks();
 }
 
 /// Changes what the line says, if it is up.
@@ -246,6 +253,9 @@ pub fn print<R>(f: impl FnOnce() -> R) -> R {
     }
     if let Some(input) = DEFERRED_INPUT.with(|deferred| deferred.borrow_mut().take()) {
         show_input(input);
+    }
+    if DEFERRED_TASKS.with(|deferred| deferred.replace(false)) {
+        show_tasks();
     }
     result
 }
@@ -312,6 +322,40 @@ pub fn show_input(text: String) {
     });
 }
 
+/// rabies: pins the task list ([`super::output::pinned_task_rows`]) under the line, above
+/// the input box, as Claude Code keeps its list above the prompt; it comes down once no
+/// task is open. Only while the line is up: between turns the prompt pins it.
+pub fn show_tasks() {
+    if PRINTING.with(Cell::get) {
+        DEFERRED_TASKS.with(|deferred| deferred.set(true));
+        return;
+    }
+    let rows = super::output::pinned_task_rows();
+    STATUS.with(|status| {
+        let mut status = status.borrow_mut();
+        let Some(status) = status.as_mut() else {
+            return;
+        };
+        match (rows.is_empty(), status.tasks.take()) {
+            (true, Some(bar)) => {
+                bar.finish_and_clear();
+                status.bars.remove(&bar);
+            }
+            (true, None) => {}
+            (false, Some(bar)) => {
+                bar.set_message(rows.join("\n"));
+                status.tasks = Some(bar);
+            }
+            (false, None) => {
+                let bar = ProgressBar::new_spinner()
+                    .with_style(ProgressStyle::with_template("{msg}").expect("{msg} parses"))
+                    .with_message(rows.join("\n"));
+                status.tasks = Some(status.bars.insert_after(&status.line, bar));
+            }
+        }
+    });
+}
+
 pub struct Turn;
 
 impl Drop for Turn {
@@ -326,6 +370,9 @@ pub fn end() {
         if let Some((input, keys)) = status.typing {
             drop(keys);
             input.finish_and_clear();
+        }
+        if let Some(tasks) = status.tasks {
+            tasks.finish_and_clear();
         }
         status.line.finish_and_clear();
         let _ = status.bars.clear();

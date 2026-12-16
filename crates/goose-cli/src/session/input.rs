@@ -260,6 +260,8 @@ pub fn get_input(
     let editor_always = should_use_editor_always(prompt_editor.as_deref(), editor_always_override);
 
     if editor_always {
+        // rabies: the box's top rule, which the prompt draws otherwise.
+        super::rabies_ui::print_rule();
         if let Ok(Some(editor_cmd)) = config.get_goose_prompt_editor() {
             if !editor_cmd.is_empty() {
                 let messages = extract_recent_messages(conversation_messages);

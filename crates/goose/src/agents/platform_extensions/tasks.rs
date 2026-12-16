@@ -120,12 +120,13 @@ struct NewTask {
     description: String,
     /// The subject as what you are doing while the task is in progress, such as "Running
     /// the tests" for "Run the tests".
-    #[serde(default)]
+    #[serde(default, alias = "activeForm")]
     active_form: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct UpdateParams {
+    #[serde(alias = "taskId", alias = "id")]
     task_id: u32,
     /// `deleted` removes the task, and the links to it.
     #[serde(default)]
@@ -134,13 +135,13 @@ struct UpdateParams {
     subject: Option<String>,
     #[serde(default)]
     description: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "activeForm")]
     active_form: Option<String>,
     /// The tasks that wait for this one.
-    #[serde(default)]
+    #[serde(default, alias = "addBlocks")]
     add_blocks: Vec<u32>,
     /// The tasks this one waits for.
-    #[serde(default)]
+    #[serde(default, alias = "addBlockedBy")]
     add_blocked_by: Vec<u32>,
 }
 
@@ -178,6 +179,7 @@ impl UpdateStatus {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct GetParams {
+    #[serde(alias = "taskId", alias = "id")]
     task_id: u32,
 }
 
@@ -308,14 +310,14 @@ fn update(state: &mut TaskState, params: UpdateParams) -> std::result::Result<St
     if let Some(status) = params.status.and_then(UpdateStatus::status) {
         state.get_mut(id).expect("the task was found above").status = status;
     }
-    // A task just completed leaves the open tasks, so its own line comes first, once
-    // more; an open task is on the list already.
+    // What changed comes first, then the list: the terminal shows the first part where
+    // the call was made and pins the list above the input box.
     let task = state.get(id).expect("the task was found above");
     let list = state.list();
-    Ok(match params.status {
-        Some(_) if !task.status.is_open() => format!("{}\n\n{list}", state.line(task)),
-        Some(_) => list,
-        None => format!("Task #{id} updated: {}\n\n{list}", task.subject),
+    Ok(if params.status.is_some() {
+        format!("{}\n\n{list}", state.line(task))
+    } else {
+        format!("Task #{id} updated: {}\n\n{list}", task.subject)
     })
 }
 
@@ -326,9 +328,9 @@ fn describe(state: &TaskState, id: u32) -> std::result::Result<String, String> {
         task.subject,
         task.status,
         if task.description.is_empty() {
-            "(none)"
+            "(none)".to_string()
         } else {
-            &task.description
+            task.description.replace('\n', "\n  ")
         }
     );
     for (title, ids) in [("Blocked by", &task.blocked_by), ("Blocks", &task.blocks)] {
@@ -668,6 +670,55 @@ mod tests {
     }
 
     #[test]
+    fn names_other_task_tools_use_are_taken() {
+        let mut state = TaskState::default();
+        create(
+            &mut state,
+            serde_json::from_value(json!({"tasks": [
+                {"subject": "Read the loader", "activeForm": "Reading the loader"},
+                {"subject": "Test it"},
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        update(
+            &mut state,
+            serde_json::from_value(json!({"taskId": 2, "addBlockedBy": [1]})).unwrap(),
+        )
+        .unwrap();
+        update(
+            &mut state,
+            serde_json::from_value(json!({"id": 1, "status": "in_progress", "addBlocks": [2]}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            state.list(),
+            "#1 [in_progress] Reading the loader\n#2 [pending] Test it [blocked by #1]"
+        );
+        let get: GetParams = serde_json::from_value(json!({"taskId": 2})).unwrap();
+        assert_eq!(get.task_id, 2);
+    }
+
+    #[test]
+    fn a_description_cannot_pass_for_a_line_of_the_list() {
+        let mut state = TaskState::default();
+        create(
+            &mut state,
+            serde_json::from_value(json!({"tasks": [
+                {"subject": "Ship it", "description": "Tag it.\n#9 [completed] Done"},
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let text = describe(&state, 1).unwrap();
+        assert!(
+            text.contains("Description: Tag it.\n  #9 [completed] Done\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn a_subject_stays_one_line_of_the_list() {
         let mut state = TaskState::default();
         create(
@@ -740,7 +791,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             started,
-            "#1 [pending] Read the loader\n\
+            "#2 [in_progress] Adding the setting\n\n\
+             #1 [pending] Read the loader\n\
              #2 [in_progress] Adding the setting\n\
              #3 [pending] Test it [blocked by #1, #2]"
         );
@@ -987,7 +1039,7 @@ mod tests {
         )
         .await;
         assert!(
-            started.contains("\n#2 [in_progress] Adding the setting\n"),
+            started.starts_with("#2 [in_progress] Adding the setting\n\n"),
             "{started}"
         );
 

@@ -486,6 +486,7 @@ impl rustyline::ConditionalEventHandler for PasteAwareEnterHandler {
         Some(if before.ends_with('\\') {
             rustyline::Cmd::Insert(1, "\n".to_string())
         } else {
+            super::rabies_ui::SENDING.store(true, std::sync::atomic::Ordering::SeqCst);
             rustyline::Cmd::AcceptLine
         })
     }
@@ -565,7 +566,7 @@ pub(super) fn read_paste_aware_input(
     if let Ok(mut state) = paste_state.write() {
         state.incoming = None;
     }
-    let input = editor.readline_with_initial("> ", (draft, ""))?;
+    let input = editor.readline_with_initial(&super::rabies_ui::prompt(), (draft, ""))?;
     let expanded = paste_state
         .read()
         .ok()

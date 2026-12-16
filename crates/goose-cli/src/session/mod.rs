@@ -839,6 +839,7 @@ impl CliSession {
                     // What was queued answers whatever notice an interrupt left, and shows
                     // in the transcript as if typed there.
                     self.completion_cache.write().unwrap().hint_status = HintStatus::Default;
+                    rabies_ui::print_rule();
                     rabies_ui::print_typed(&text);
                     input::queued_input(&text)
                 }
@@ -1792,6 +1793,20 @@ impl CliSession {
             ))
             .apply()
             .await?;
+        // rabies: the task list goes with the conversation it was kept for; its ids go on
+        // counting, so none is used twice in the session.
+        let tasks = goose::session::TaskState::of(&self.get_session().await?);
+        self.services
+            .session_manager
+            .set_extension_state(
+                &self.session_id,
+                &goose::session::TaskState {
+                    tasks: Vec::new(),
+                    next_id: tasks.next_id,
+                },
+            )
+            .await?;
+        output::recall_task(&[]);
         self.messages.clear();
         Ok(())
     }
@@ -4265,7 +4280,7 @@ mod tests {
         };
         output::recall_task(&[
             updated.clone(),
-            drawn("#2 [in_progress] Adding the setting"),
+            drawn("#2 [in_progress] Adding the setting\n\n#2 [in_progress] Adding the setting"),
         ]);
         assert_eq!(doing_now(&said, &mut Vec::new()), "Adding the setting");
         let thinking = Message::assistant().with_thinking("which file first", "");

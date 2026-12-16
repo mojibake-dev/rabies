@@ -688,7 +688,7 @@ fn render_tool_response(resp: &ToolResponse, debug: bool) {
                     if tasks::is_task_tool(&name) {
                         let tracks =
                             tasks::returns_the_list(&name) && result.is_error != Some(true);
-                        print_task_list(&text.text, &title, tracks);
+                        print_task_result(&text.text, &title, tracks);
                     } else {
                         print_tool_output(&text.text, &title, is_read_tool_name(&name));
                     }
@@ -850,21 +850,45 @@ fn keep_output(title: &str, text: &str) {
 }
 
 thread_local! {
-    /// rabies: the task in progress, as the last task list drawn said; the status line
-    /// names it while the model works between tools.
-    static CURRENT_TASK: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// rabies: the task list as the last task tool to return it said, while a task on it
+    /// is open: its open tasks, then how many are done. It is pinned above the input box,
+    /// and the status line names its task in progress while the model works between tools.
+    static TASK_LIST: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-/// rabies: the task in progress, cut to fit the status line.
+/// rabies: how many open tasks the pinned list shows at once; the rest are counted.
+const PINNED_TASKS: usize = 8;
+
+/// rabies: the task in progress, as the pinned list says.
 pub(super) fn current_task() -> Option<String> {
-    CURRENT_TASK.with(|current| current.borrow().clone())
+    TASK_LIST.with(|list| task_in_progress(&list.borrow().join("\n")))
 }
 
-/// rabies: finds the task in progress from `messages`, as a session that was just opened
-/// or resumed has no task list drawn yet.
+/// rabies: a task tool's result in its two parts: what the call did, for the transcript,
+/// and the list after it, for the pin. A task read and an error have no list.
+fn task_result(text: &str) -> (&str, Option<&str>) {
+    match text.split_once("\n\n") {
+        Some((done, list)) => (done, Some(list)),
+        None => (text, None),
+    }
+}
+
+/// rabies: keeps `list` to pin, or nothing once no task on it is open.
+fn keep_task_list(list: &str) {
+    let open = list.lines().any(|line| task_line(line).is_some());
+    let lines = if open {
+        list.lines().map(str::to_string).collect()
+    } else {
+        Vec::new()
+    };
+    TASK_LIST.with(|kept| *kept.borrow_mut() = lines);
+}
+
+/// rabies: finds the task list from `messages`, as a session that was just opened or
+/// resumed has drawn none yet; none for no messages.
 pub(super) fn recall_task(messages: &[Message]) {
     let mut requests: HashSet<&str> = Default::default();
-    let mut current = None;
+    let mut last = None;
     for content in messages.iter().flat_map(|message| &message.content) {
         match content {
             MessageContent::ToolRequest(request) => {
@@ -883,13 +907,13 @@ pub(super) fn recall_task(messages: &[Message]) {
                     .filter(|result| result.is_error != Some(true))
                     .and_then(|result| result.content.iter().find_map(|block| block.as_text()))
                 {
-                    current = task_in_progress(&text.text);
+                    last = task_result(&text.text).1.or(last);
                 }
             }
             _ => {}
         }
     }
-    CURRENT_TASK.with(|cell| *cell.borrow_mut() = current);
+    keep_task_list(last.unwrap_or_default());
 }
 
 /// rabies: a line of the task list, as the task tools write it
@@ -930,59 +954,99 @@ fn task_in_progress(text: &str) -> Option<String> {
     })
 }
 
-/// rabies: a task tool's result as the task list, marked as Claude Code's task list is
-/// (<https://code.claude.com/docs/en/agent-sdk/todo-tracking#display-progress-in-real-time>):
-/// the task in progress filled, the open ones empty, and completed ones struck through.
-/// When `tracks`, the result is the whole list, and the status line follows its task in
-/// progress; a task read or a refused change leaves it as it was.
-fn print_task_list(text: &str, title: &str, tracks: bool) {
-    if tracks {
-        CURRENT_TASK.with(|current| *current.borrow_mut() = task_in_progress(text));
+/// rabies: a task tool's result where the call was made: only what it did, as the list
+/// itself is pinned above the input box ([`pinned_task_rows`]). A task read shows in full.
+/// When `tracks`, the result carries the whole list, and the pin follows it; a task read
+/// or a refused change leaves the pin as it was.
+fn print_task_result(text: &str, title: &str, tracks: bool) {
+    let (done, list) = task_result(text);
+    if let Some(list) = list.filter(|_| tracks) {
+        keep_task_list(list);
+        super::status::show_tasks();
     }
     if !std::io::stdout().is_terminal() {
         print!("{text}");
         return;
     }
     keep_output(title, text);
-    println!();
-    for line in text.lines() {
-        let done = line
-            .strip_suffix(" completed")
-            .and_then(|count| count.parse::<usize>().ok())
-            .filter(|count| *count > 0);
-        if let Some(count) = done {
-            println!("    {}", style(format!("{count} completed")).dim());
-        } else {
-            print_task_line(line);
-        }
+    let cols = terminal_cols();
+    for line in done.lines() {
+        println!("{}", task_row(line, cols));
     }
 }
 
-fn print_task_line(line: &str) {
-    let Some((task, blockers)) = task_line(line) else {
-        println!("    {}", style(sanitize_terminal_line(line)).dim());
-        return;
+/// rabies: the terminal's width, for rows that must not wrap.
+fn terminal_cols() -> usize {
+    usize::from(Term::stdout().size().1).max(20)
+}
+
+/// rabies: the task list to pin above the input box, a row each and none once no task is
+/// open, marked as Claude Code's list is
+/// (<https://code.claude.com/docs/en/agent-sdk/todo-tracking#display-progress-in-real-time>):
+/// the task in progress filled, the open ones empty. A long list shows the tasks around
+/// the one in progress and counts the rest, then how many are done.
+pub(super) fn pinned_task_rows() -> Vec<String> {
+    let cols = terminal_cols();
+    TASK_LIST.with(|list| {
+        let list = list.borrow();
+        let (open, rest): (Vec<&String>, Vec<&String>) =
+            list.iter().partition(|line| task_line(line).is_some());
+        let at = open
+            .iter()
+            .position(|line| matches!(task_line(line), Some((TaskLine::InProgress(_), _))))
+            .unwrap_or(0);
+        let first = at
+            .saturating_sub(1)
+            .min(open.len().saturating_sub(PINNED_TASKS));
+        let shown = &open[first..open.len().min(first + PINNED_TASKS)];
+        let mut rows: Vec<String> = shown.iter().map(|line| task_row(line, cols)).collect();
+        let mut tally = Vec::new();
+        if open.len() > shown.len() {
+            tally.push(format!("{} more", open.len() - shown.len()));
+        }
+        tally.extend(
+            rest.iter()
+                .filter(|line| !line.is_empty())
+                .map(|line| line.to_string()),
+        );
+        if !tally.is_empty() && !rows.is_empty() {
+            rows.push(format!("    {}", style(tally.join(" \u{00B7} ")).dim()));
+        }
+        rows
+    })
+}
+
+/// rabies: one line of a task tool's result as a row of `cols`: a task with its mark,
+/// id and label, and anything else dim.
+fn task_row(line: &str, cols: usize) -> String {
+    let row = match task_line(line) {
+        None => format!("    {}", style(sanitize_terminal_line(line)).dim()),
+        Some((task, blockers)) => {
+            // The labels are the model's words, so they are cleaned as any tool output is.
+            let (icon, label) = match task {
+                TaskLine::InProgress(label) => {
+                    ("\u{25A0}", accent(sanitize_terminal_line(&label)).bold())
+                }
+                TaskLine::Pending(label) => ("\u{25A1}", style(sanitize_terminal_line(&label))),
+                TaskLine::Completed(label) => (
+                    "\u{2714}",
+                    style(sanitize_terminal_line(&label)).dim().strikethrough(),
+                ),
+            };
+            let blockers = match blockers {
+                Some(blockers) => format!(" [blocked by {}", sanitize_terminal_line(blockers)),
+                None => String::new(),
+            };
+            // The id, which "blocked by" and the results' own lines name.
+            let id = line.split_once(' ').map_or("", |(id, _)| id);
+            format!(
+                "    {icon} {} {label}{}",
+                style(id).dim(),
+                style(blockers).dim()
+            )
+        }
     };
-    // The labels are the model's words, so they are cleaned as any tool output is.
-    let (icon, label) = match task {
-        TaskLine::InProgress(label) => ("\u{25A0}", accent(sanitize_terminal_line(&label)).bold()),
-        TaskLine::Pending(label) => ("\u{25A1}", style(sanitize_terminal_line(&label))),
-        TaskLine::Completed(label) => (
-            "\u{2714}",
-            style(sanitize_terminal_line(&label)).dim().strikethrough(),
-        ),
-    };
-    let blockers = match blockers {
-        Some(blockers) => format!(" [blocked by {}", sanitize_terminal_line(blockers)),
-        None => String::new(),
-    };
-    // The id, which "blocked by" and the results' own lines name.
-    let id = line.split_once(' ').map_or("", |(id, _)| id);
-    println!(
-        "    {icon} {} {label}{}",
-        style(id).dim(),
-        style(blockers).dim()
-    );
+    console::truncate_str(&row, cols - 1, "\u{2026}").into_owned()
 }
 
 /// Opens every kept tool output in `$PAGER` (`less -R` by default), newest first, so any
@@ -2102,6 +2166,9 @@ mod tests {
 
     #[test]
     fn the_task_in_progress_is_recalled_from_the_conversation_and_follows_the_latest_list() {
+        const STARTED: &str = "#2 [in_progress] Adding the setting\n\n\
+                               #1 [pending] Read the loader\n\
+                               #2 [in_progress] Adding the setting";
         let updated = |id: &str| {
             Message::assistant().with_tool_request(
                 id,
@@ -2121,7 +2188,7 @@ mod tests {
         recall_task(&[
             Message::user().with_text("go"),
             updated("a"),
-            drawn("a", "#2 [in_progress] Adding the setting"),
+            drawn("a", STARTED),
             ran,
             drawn("c", "#9 [in_progress] not a task"),
         ]);
@@ -2148,7 +2215,7 @@ mod tests {
         );
         recall_task(&[
             updated("a"),
-            drawn("a", "#2 [in_progress] Adding the setting"),
+            drawn("a", STARTED),
             read,
             drawn(
                 "g",
@@ -2158,6 +2225,44 @@ mod tests {
             refused,
         ]);
         assert_eq!(current_task().as_deref(), Some("Adding the setting"));
+    }
+
+    #[test]
+    fn the_pin_shows_the_open_tasks_around_the_one_in_progress_and_counts_the_rest() {
+        let mut list: Vec<String> = (1..=12)
+            .map(|id| match id {
+                7 => format!("#{id} [in_progress] Doing step {id}"),
+                _ => format!("#{id} [pending] Step {id}"),
+            })
+            .collect();
+        list.push("3 completed".to_string());
+        keep_task_list(&list.join("\n"));
+        let rows: Vec<String> = pinned_task_rows()
+            .iter()
+            .map(|row| console::strip_ansi_codes(row).trim().to_string())
+            .collect();
+        assert_eq!(rows.len(), PINNED_TASKS + 1, "{rows:?}");
+        // The window starts a task before the one in progress, or earlier to stay full.
+        assert_eq!(rows[0], "\u{25A1} #5 Step 5");
+        assert_eq!(rows[2], "\u{25A0} #7 Doing step 7");
+        assert_eq!(rows[PINNED_TASKS - 1], "\u{25A1} #12 Step 12");
+        assert_eq!(rows[PINNED_TASKS], "4 more \u{00B7} 3 completed");
+        assert_eq!(current_task().as_deref(), Some("Doing step 7"));
+
+        // Once every task is done, nothing is pinned.
+        keep_task_list("15 completed");
+        assert!(pinned_task_rows().is_empty());
+        assert_eq!(current_task(), None);
+
+        // What the call did is the transcript's; the list after it is the pin's.
+        assert_eq!(
+            task_result("Task #3 updated: Test it\n\n#3 [pending] Test it"),
+            ("Task #3 updated: Test it", Some("#3 [pending] Test it"))
+        );
+        assert_eq!(
+            task_result("Error: There is no task #4."),
+            ("Error: There is no task #4.", None)
+        );
     }
 
     #[test]

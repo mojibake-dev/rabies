@@ -191,16 +191,83 @@ fn terminal_cols() -> usize {
     usize::from(console::Term::stdout().size().1).max(20)
 }
 
-/// The rule above the input. The one below comes with the [`Footer`].
+/// The line before the input box. The box's top rule comes with the [`prompt`], and the
+/// one below with the [`Footer`].
 pub fn print_input_top() {
     println!();
+}
+
+/// The box's top rule alone, for what is sent without the prompt, such as a message
+/// queued during a turn.
+pub fn print_rule() {
     println!("{}", rule(terminal_cols()));
+}
+
+/// rabies: set when Enter sends the input, for the prompt's last draw ([`prompt_as_drawn`]).
+pub static SENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// rabies: what rustyline prompts with: the task list pinned above the input box while a
+/// task on it is open, as Claude Code keeps its list above the prompt, then the box's top
+/// rule and `> `. rustyline draws it with the input, so the list stays above the box while
+/// typing, however the box changes.
+pub fn prompt() -> String {
+    SENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut prompt = String::new();
+    let tasks = super::output::pinned_task_rows();
+    if !tasks.is_empty() {
+        prompt.push_str(&tasks.join("\n"));
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str(&rule(terminal_cols()));
+    prompt.push_str("\n> ");
+    prompt
+}
+
+/// rabies: the prompt as rustyline draws it: `> ` in the mode's color, so the mode shows
+/// while typing. Once the input is sent ([`SENDING`]), rustyline draws it once more
+/// without the footer, and then without the list too: what was sent stays in the
+/// transcript under the rule, and the list only where it is pinned. Only that last draw
+/// drops rows, since rustyline clears what it drew before by the rows it counted.
+pub fn prompt_as_drawn(prompt: &str, mode: GooseMode) -> String {
+    let Some((above, last)) = prompt.rsplit_once('\n') else {
+        return paint_mode(prompt, mode);
+    };
+    let above = if SENDING.load(std::sync::atomic::Ordering::SeqCst) {
+        above.rsplit('\n').next().unwrap_or(above)
+    } else {
+        above
+    };
+    format!("{above}\n{}", paint_mode(last, mode))
 }
 
 /// The lower half of the input box, drawn by rustyline as the input's hint: the rule,
 /// then the status on the left and the keys, or a notice, on the right. It can't be
 /// completed into the input, and rustyline erases it when the input is sent.
 pub struct Footer(String);
+
+impl Footer {
+    /// The footer as it follows `line`. Input that ends at the terminal's edge leaves the
+    /// cursor waiting to wrap there, so the footer's opening line break only moves down a
+    /// row, where rustyline counts two; with the break dropped, the wrap itself moves the
+    /// footer down, as rustyline counts. Otherwise rustyline's next draw clears a row too
+    /// many above the box.
+    pub fn under(self, line: &str) -> Self {
+        if ends_at_the_edge(line, terminal_cols()) {
+            Footer(self.0.strip_prefix('\n').unwrap_or(&self.0).to_string())
+        } else {
+            self
+        }
+    }
+}
+
+/// Whether `line`, typed after the prompt's `> `, ends at the right edge of `cols`.
+fn ends_at_the_edge(line: &str, cols: usize) -> bool {
+    let width = match line.rsplit_once('\n') {
+        Some((_, last)) => console::measure_text_width(last),
+        None => 2 + console::measure_text_width(line),
+    };
+    width > 0 && width.is_multiple_of(cols)
+}
 
 impl rustyline::hint::Hint for Footer {
     fn display(&self) -> &str {
@@ -703,6 +770,38 @@ fn wrap_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_that_ends_at_the_edge_is_told_from_input_that_wraps_past_it() {
+        assert!(ends_at_the_edge(&"x".repeat(98), 100));
+        assert!(!ends_at_the_edge(&"x".repeat(97), 100));
+        assert!(!ends_at_the_edge(&"x".repeat(99), 100));
+        assert!(ends_at_the_edge(&"x".repeat(198), 100));
+        assert!(ends_at_the_edge(
+            &format!("short\n{}", "x".repeat(100)),
+            100
+        ));
+        assert!(!ends_at_the_edge("short\n", 100));
+        assert!(!ends_at_the_edge("", 100));
+    }
+
+    #[test]
+    fn the_prompt_keeps_the_pinned_list_until_the_input_is_sent() {
+        let prompt = "    \u{25A0} #1 Reading the loader\n\n\u{2500}\u{2500}\n> ";
+        SENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let typing =
+            console::strip_ansi_codes(&prompt_as_drawn(prompt, GooseMode::Auto)).to_string();
+        assert_eq!(typing, prompt);
+        SENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+        let sent = console::strip_ansi_codes(&prompt_as_drawn(prompt, GooseMode::Auto)).to_string();
+        assert_eq!(sent, "\u{2500}\u{2500}\n> ");
+        SENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        // A prompt of one line, such as rustyline's search, takes the mode's color whole.
+        assert_eq!(
+            console::strip_ansi_codes(&prompt_as_drawn("> ", GooseMode::Auto)),
+            "> "
+        );
+    }
 
     #[test]
     fn long_input_wraps_inside_the_bar_at_spaces() {

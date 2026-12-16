@@ -72,10 +72,13 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   steps with `task_create` when it starts, sets each `in_progress` as it takes
   it up and `completed` as it finishes, and can say which steps a step waits
   for; a step with an open step it waits for cannot start. Every turn carries
-  the open steps, and the list is drawn in the terminal as it changes: the step
-  in progress filled in, the open ones empty and the finished ones struck
-  through, and the status line names the step in progress while Lyssa works
-  between tools. The list is Lyssa's own record of its work and changes
+  the open steps. While a step is open, the list is pinned above the input box,
+  between turns and during one, as Claude Code keeps it above the prompt: the
+  step in progress filled in, the open ones empty, then how many are done. The
+  transcript keeps one line for what each call did (a step added, started or
+  struck through as done), and the status line names the step in progress while
+  Lyssa works between tools. `/clear` empties the list with the conversation.
+  The list is Lyssa's own record of its work and changes
   nothing outside the session, so it is allowed in every mode, plan mode
   included. After ten turns of Lyssa's without the list, a turn is reminded of
   it.
