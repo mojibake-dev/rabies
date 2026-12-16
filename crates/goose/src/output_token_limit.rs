@@ -28,19 +28,34 @@ pub struct OutputTokenLimitTracker {
     saw_thinking: bool,
     saw_visible_output: bool,
     response_complete: bool,
+    /// rabies: the last reply the limit cut, while nothing has resumed it.
+    standing: Option<OutputTokenLimit>,
 }
 
 impl OutputTokenLimitTracker {
+    /// Forgets the call being followed; the warning that stands stays.
     pub fn reset(&mut self) {
+        self.saw_thinking = false;
+        self.saw_visible_output = false;
+        self.response_complete = false;
+    }
+
+    /// rabies: forgets the warning that stands too, for a history replaced
+    /// under the client.
+    pub fn forget(&mut self) {
         *self = Self::default();
     }
 
     /// Returns how the response ended when `message` carries the limit marker.
     pub fn observe(&mut self, message: &Message) -> Option<OutputTokenLimit> {
         if message.role != Role::Assistant {
+            if message.is_user_visible() && !message.is_turn_context() {
+                self.standing = None;
+            }
             self.reset();
             return None;
         }
+        self.standing = None;
         if self.response_complete {
             self.reset();
         }
@@ -48,7 +63,18 @@ impl OutputTokenLimitTracker {
         self.saw_visible_output |= message.has_visible_output();
         let reached_limit = message.metadata.output_token_limit_reached;
         self.response_complete = reached_limit || is_inline_notification(message);
+        if reached_limit {
+            self.standing = Some(self.classify());
+        }
         reached_limit.then(|| self.classify())
+    }
+
+    /// rabies: the warning to show once, when the turn or the transcript ends:
+    /// the last reply the limit cut, unless a later reply resumed it or a
+    /// prompt started a new turn. A reply the model resumes is not incomplete,
+    /// and the warning under every cut of one answer repeats itself.
+    pub fn standing(&self) -> Option<OutputTokenLimit> {
+        self.standing
     }
 
     fn classify(&self) -> OutputTokenLimit {
@@ -227,5 +253,38 @@ mod tests {
             tracker.observe(&marker()),
             Some(OutputTokenLimit::Reasoning)
         );
+    }
+
+    #[test]
+    fn the_warning_stands_until_a_later_reply_or_a_prompt() {
+        let mut tracker = OutputTokenLimitTracker::default();
+        tracker.observe(&Message::assistant().with_text("cut off half"));
+        assert_eq!(tracker.observe(&marker()), Some(OutputTokenLimit::Partial));
+        assert_eq!(tracker.standing(), Some(OutputTokenLimit::Partial));
+
+        tracker.reset();
+        tracker.observe(
+            &Message::user()
+                .with_text("resume where you stopped")
+                .agent_only(),
+        );
+        assert_eq!(
+            tracker.standing(),
+            Some(OutputTokenLimit::Partial),
+            "the request to resume is not a reply"
+        );
+        tracker.observe(&Message::assistant().with_text(" way through"));
+        assert_eq!(tracker.standing(), None, "the reply resumed the cut one");
+
+        tracker.reset();
+        assert_eq!(tracker.observe(&marker()), Some(OutputTokenLimit::Empty));
+        assert_eq!(tracker.standing(), Some(OutputTokenLimit::Empty));
+        tracker.observe(&Message::user().with_text("a new prompt"));
+        assert_eq!(tracker.standing(), None, "a prompt starts a new turn");
+
+        tracker.reset();
+        assert_eq!(tracker.observe(&marker()), Some(OutputTokenLimit::Empty));
+        tracker.forget();
+        assert_eq!(tracker.standing(), None);
     }
 }

@@ -177,10 +177,12 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   turns, so two edits made together to one file both land.
 - **An answer cut by the output limit resumes.** When the model stops at its output
   limit, mid-answer or after reasoning alone, the turn goes on: the model is asked to
-  resume exactly where it stopped, without apology or recap, up to three times, and the
-  warning says so. A reply that produced nothing at all cannot be resumed, so the turn
-  ends there with the warning. A thinking-only reply that stopped short of the limit is
-  asked to continue as before.
+  resume exactly where it stopped, without apology or recap, up to three times. The
+  warning that the answer may be incomplete is printed once, at the end of the turn,
+  and only when the answer stayed cut: one the model resumed is whole again. A reply
+  that produced nothing at all cannot be resumed, so the turn ends there with the
+  warning. A thinking-only reply that stopped short of the limit is asked to continue
+  as before.
 - **Web tools.** `web_search` queries a SearXNG instance, asking for the `general`
   and `it` categories and ranking by SearXNG's own score. `web_fetch` returns a page
   as markdown.
