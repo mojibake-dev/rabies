@@ -464,6 +464,11 @@ impl ToolInspector for PermissionInspector {
                     _ if tool_name == crate::agents::platform_extensions::plan::ASK_TOOL_NAME => {
                         InspectionAction::Allow
                     }
+                    // rabies: the task list is the model's own record of its work and changes
+                    // nothing else, so it is kept in every mode, plan mode too.
+                    _ if crate::agents::platform_extensions::tasks::is_task_tool(tool_name) => {
+                        InspectionAction::Allow
+                    }
                     _ if !command_asks.is_empty() => {
                         InspectionAction::RequireApproval(Some(command_asks.reason()))
                     }
@@ -697,6 +702,37 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(results[0].action, InspectionAction::Allow, "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_task_list_is_kept_in_any_mode() {
+        let inspector = PermissionInspector::new(
+            Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep())),
+            Default::default(),
+            Arc::new(crate::session::SessionManager::new(
+                tempfile::tempdir().unwrap().keep(),
+            )),
+        );
+        for mode in [
+            GooseMode::Auto,
+            GooseMode::Approve,
+            GooseMode::SmartApprove,
+            GooseMode::Plan,
+        ] {
+            for name in ["task_create", "task_update", "task_get"] {
+                let request = ToolRequest {
+                    id: "req".into(),
+                    tool_call: Ok(CallToolRequestParams::new(name).with_arguments(object!({}))),
+                    metadata: None,
+                    tool_meta: None,
+                };
+                let results = inspector
+                    .inspect(goose_test_support::TEST_SESSION_ID, &[request], &[], mode)
+                    .await
+                    .unwrap();
+                assert_eq!(results[0].action, InspectionAction::Allow, "{mode}: {name}");
+            }
         }
     }
 

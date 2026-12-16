@@ -376,12 +376,28 @@ pub fn doing_tool(call: &CallToolRequestParams) -> String {
         ("splice", _, _) => "Editing files".to_string(),
         ("subagent" | "delegate", _, _) => "Running a subagent".to_string(),
         ("present_plan", _, _) => "Presenting the plan".to_string(),
+        ("task_create", _, _) => "Adding tasks to the task list".to_string(),
+        ("task_get", _, _) => "Reading a task".to_string(),
+        ("task_update", _, _) => {
+            let id = call
+                .arguments
+                .as_ref()
+                .and_then(|args| args.get("task_id"))
+                .and_then(Value::as_u64);
+            let task = id.map_or_else(|| "a task".to_string(), |id| format!("task #{id}"));
+            match arg("status").as_deref() {
+                Some("in_progress") => format!("Starting {task}"),
+                Some("completed") => format!("Completing {task}"),
+                Some("deleted") => format!("Deleting {task}"),
+                _ => format!("Updating {task}"),
+            }
+        }
         (other, _, _) => format!("Running {other}"),
     }
 }
 
 /// `text`'s first line, cut to fit the line.
-fn subject(text: &str) -> String {
+pub(super) fn subject(text: &str) -> String {
     let first = text
         .lines()
         .find(|line| !line.trim().is_empty())
@@ -417,6 +433,12 @@ mod tests {
         assert_eq!(doing_tool(&show), "Reading fn plan (show)");
         let other = call("fetch", json!({}));
         assert_eq!(doing_tool(&other), "Running fetch");
+        let done = call("task_update", json!({"task_id": 2, "status": "completed"}));
+        assert_eq!(doing_tool(&done), "Completing task #2");
+        let edit = call("task_update", json!({"task_id": 2, "subject": "x"}));
+        assert_eq!(doing_tool(&edit), "Updating task #2");
+        let add = call("task_create", json!({"tasks": [{"subject": "x"}]}));
+        assert_eq!(doing_tool(&add), "Adding tasks to the task list");
     }
 
     #[test]

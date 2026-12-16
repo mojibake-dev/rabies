@@ -3,6 +3,7 @@ use crate::session::builder::ExtensionFailure;
 use anstream::{adapter::strip_str, eprintln, println};
 use bat::WrappingMode;
 use console::{measure_text_width, style, Color, StyledObject, Term};
+use goose::agents::platform_extensions::tasks;
 use goose::agents::platform_extensions::todo::TODO_WRITE_TOOL_NAME_COMPLETE;
 use goose::config::Config;
 use goose::conversation::message::{
@@ -20,7 +21,7 @@ use oi_kit_providers::conversation::token_usage::Usage;
 use rmcp::model::{CallToolRequestParams, JsonObject, PromptArgument};
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::io::{Error, IsTerminal, Write};
 use std::path::Path;
@@ -634,6 +635,9 @@ fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
             "delegate" => render_delegate_request(call, debug),
             "subagent" => render_delegate_request(call, debug),
             TODO_WRITE_TOOL_NAME_COMPLETE => render_todo_request(call, debug),
+            // rabies: a task tool's result draws the task list; a request header would
+            // only say again what it draws.
+            name if tasks::is_task_tool(name) => {}
             // rabies: the approval prompt shows the plan, as markdown.
             "load" | goose::agents::platform_extensions::plan::PRESENT_PLAN_TOOL_NAME => {}
             _ => render_default_request(call, debug),
@@ -681,7 +685,11 @@ fn render_tool_response(resp: &ToolResponse, debug: bool) {
                 if debug {
                     println!("{:#?}", content);
                 } else if let Some(text) = content.as_text() {
-                    print_tool_output(&text.text, &title, is_read_tool_name(&name));
+                    if tasks::is_task_tool(&name) {
+                        print_task_list(&text.text, &title);
+                    } else {
+                        print_tool_output(&text.text, &title, is_read_tool_name(&name));
+                    }
                 }
             }
         }
@@ -805,13 +813,7 @@ fn print_tool_output(text: &str, title: &str, read: bool) {
         print!("{}", text);
         return;
     }
-    OUTPUTS.with(|outputs| {
-        let mut outputs = outputs.borrow_mut();
-        if outputs.len() == KEPT_OUTPUTS {
-            outputs.pop_front();
-        }
-        outputs.push_back((title.to_string(), text.to_string()));
-    });
+    keep_output(title, text);
     let lines: Vec<&str> = text.lines().collect();
     let shown = if read { 0 } else { SHOWN_LINES };
     if get_show_full_tool_output() || lines.len() <= shown.max(1) {
@@ -832,6 +834,138 @@ fn print_tool_output(text: &str, title: &str, read: bool) {
         "    {}",
         style(format!("{rest} (ctrl+o to expand)")).dim().italic()
     );
+}
+
+/// Keeps a tool's output for Ctrl+O, oldest dropped first.
+fn keep_output(title: &str, text: &str) {
+    OUTPUTS.with(|outputs| {
+        let mut outputs = outputs.borrow_mut();
+        if outputs.len() == KEPT_OUTPUTS {
+            outputs.pop_front();
+        }
+        outputs.push_back((title.to_string(), text.to_string()));
+    });
+}
+
+thread_local! {
+    /// rabies: the task in progress, as the last task list drawn said; the status line
+    /// names it while the model works between tools.
+    static CURRENT_TASK: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// rabies: the task in progress, cut to fit the status line.
+pub(super) fn current_task() -> Option<String> {
+    CURRENT_TASK.with(|current| current.borrow().clone())
+}
+
+/// rabies: finds the task in progress from `messages`, as a session that was just opened
+/// or resumed has no task list drawn yet.
+pub(super) fn recall_task(messages: &[Message]) {
+    let mut requests: HashSet<&str> = Default::default();
+    let mut current = None;
+    for content in messages.iter().flat_map(|message| &message.content) {
+        match content {
+            MessageContent::ToolRequest(request) => {
+                if let Ok(call) = &request.tool_call {
+                    let name = ToolNameParts::from(call.name.as_ref()).tool_name;
+                    if tasks::is_task_tool(name) {
+                        requests.insert(request.id.as_str());
+                    }
+                }
+            }
+            MessageContent::ToolResponse(response) if requests.contains(response.id.as_str()) => {
+                if let Some(text) = response
+                    .tool_result
+                    .as_ref()
+                    .ok()
+                    .and_then(|result| result.content.iter().find_map(|block| block.as_text()))
+                {
+                    current = task_in_progress(&text.text);
+                }
+            }
+            _ => {}
+        }
+    }
+    CURRENT_TASK.with(|cell| *cell.borrow_mut() = current);
+}
+
+/// rabies: a line of the task list, as the task tools write it
+/// (<https://code.claude.com/docs/en/agent-sdk/todo-tracking#display-progress-in-real-time>):
+/// `#id [status] subject`, with the task's active form in place of its subject while it
+/// is in progress, and the open tasks it waits for after it.
+#[derive(Debug, PartialEq)]
+enum TaskLine {
+    InProgress(String),
+    Pending(String),
+    Completed(String),
+}
+
+fn task_line(line: &str) -> Option<(TaskLine, Option<&str>)> {
+    let rest = line.strip_prefix('#')?;
+    let (id, rest) = rest.split_once(' ')?;
+    id.parse::<u32>().ok()?;
+    let rest = rest.strip_prefix('[')?;
+    let (status, rest) = rest.split_once("] ")?;
+    let (label, blockers) = match rest.split_once(" [blocked by ") {
+        Some((label, rest)) => (label, Some(rest)),
+        None => (rest, None),
+    };
+    let line = match status {
+        "in_progress" => TaskLine::InProgress(label.to_string()),
+        "pending" => TaskLine::Pending(label.to_string()),
+        "completed" => TaskLine::Completed(label.to_string()),
+        _ => return None,
+    };
+    Some((line, blockers))
+}
+
+/// rabies: the task in progress in a task tool's result, as the status line shows it.
+fn task_in_progress(text: &str) -> Option<String> {
+    text.lines().find_map(|line| match task_line(line) {
+        Some((TaskLine::InProgress(label), _)) => Some(label),
+        _ => None,
+    })
+}
+
+/// rabies: a task tool's result as the task list, marked as Claude Code's task list is
+/// (<https://code.claude.com/docs/en/agent-sdk/todo-tracking#display-progress-in-real-time>):
+/// the task in progress filled, the open ones empty, and completed ones struck through.
+fn print_task_list(text: &str, title: &str) {
+    CURRENT_TASK.with(|current| *current.borrow_mut() = task_in_progress(text));
+    if !std::io::stdout().is_terminal() {
+        print!("{text}");
+        return;
+    }
+    keep_output(title, text);
+    println!();
+    for line in text.lines() {
+        let done = line
+            .strip_suffix(" completed")
+            .and_then(|count| count.parse::<usize>().ok())
+            .filter(|count| *count > 0);
+        if let Some(count) = done {
+            println!("    {}", style(format!("{count} completed")).dim());
+        } else {
+            print_task_line(line);
+        }
+    }
+}
+
+fn print_task_line(line: &str) {
+    let Some((task, blockers)) = task_line(line) else {
+        println!("    {}", style(sanitize_terminal_line(line)).dim());
+        return;
+    };
+    let (icon, label) = match task {
+        TaskLine::InProgress(label) => ("\u{25A0}", accent(label).bold()),
+        TaskLine::Pending(label) => ("\u{25A1}", style(label)),
+        TaskLine::Completed(label) => ("\u{2714}", style(label).dim().strikethrough()),
+    };
+    let blockers = match blockers {
+        Some(blockers) => format!(" [blocked by {blockers}]"),
+        None => String::new(),
+    };
+    println!("    {icon} {label}{}", style(blockers).dim());
 }
 
 /// Opens every kept tool output in `$PAGER` (`less -R` by default), newest first, so any
@@ -1917,6 +2051,74 @@ mod tests {
 
     /// rabies: Lyssa's tables put paragraphs in cells, inline code and bold among them.
     const WIDE_TABLE: &str = "| Commit | What it does |\n|---|---|\n| `547a3abbe` | **File writes take turns.** `write`, `edit` and `splice` hold one lock for the call, so two edits made together to one file both land. |\n| a \\| b | [the docs](https://example.com/x) and <https://example.com/y> |";
+
+    #[test]
+    fn a_task_list_line_is_read_by_its_status_and_the_task_in_progress_is_found() {
+        let (line, blockers) =
+            task_line("#2 [in_progress] Adding the setting [blocked by #1, #3]").unwrap();
+        assert!(matches!(line, TaskLine::InProgress(label) if label == "Adding the setting"));
+        assert_eq!(blockers, Some("#1, #3]"));
+        assert!(matches!(
+            task_line("#1 [pending] Read the loader").unwrap().0,
+            TaskLine::Pending(label) if label == "Read the loader"
+        ));
+        assert!(matches!(
+            task_line("#3 [completed] Test it").unwrap().0,
+            TaskLine::Completed(label) if label == "Test it"
+        ));
+        assert_eq!(task_line("The task list is empty."), None);
+        assert_eq!(task_line("2 completed"), None);
+
+        let list = "Task #2 updated: Add the setting\n\n\
+                    #1 [pending] Read the loader\n\
+                    #2 [in_progress] Adding the setting [blocked by #1]\n\
+                    1 completed";
+        assert_eq!(
+            task_in_progress(list).as_deref(),
+            Some("Adding the setting")
+        );
+        assert_eq!(
+            task_in_progress("#1 [completed] Read the loader\n\n1 completed"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_task_in_progress_is_recalled_from_the_conversation_and_follows_the_latest_list() {
+        let updated = |id: &str| {
+            Message::assistant().with_tool_request(
+                id,
+                Ok(CallToolRequestParams::new("task_update".to_string())),
+            )
+        };
+        let drawn = |id: &str, list: &str| {
+            Message::user().with_tool_response(
+                id,
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text(list.to_string()),
+                ])),
+            )
+        };
+        let ran = Message::assistant()
+            .with_tool_request("c", Ok(CallToolRequestParams::new("shell".to_string())));
+        recall_task(&[
+            Message::user().with_text("go"),
+            updated("a"),
+            drawn("a", "#2 [in_progress] Adding the setting"),
+            ran,
+            drawn("c", "#9 [in_progress] not a task"),
+        ]);
+        assert_eq!(current_task().as_deref(), Some("Adding the setting"));
+        recall_task(&[
+            updated("b"),
+            drawn("b", "#2 [completed] Adding the setting\n\n1 completed"),
+        ]);
+        assert_eq!(
+            current_task(),
+            None,
+            "a completed task is no longer in progress"
+        );
+    }
 
     #[test]
     fn a_wide_table_is_wrapped_to_the_terminal_with_its_markdown_read() {

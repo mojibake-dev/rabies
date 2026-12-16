@@ -371,6 +371,7 @@ impl CliSession {
             .await
             .map(|session| session.conversation.unwrap_or_default())
             .unwrap();
+        output::recall_task(messages.messages());
         let completion_cache = Arc::new(std::sync::RwLock::new(CompletionCache::new()));
         let extension_loading = extension_loading.map(|handle| {
             let services = services.clone();
@@ -3614,7 +3615,8 @@ async fn next_key(
 /// rabies: what the turn is doing once `message` has arrived, for the status line. The
 /// tools that have been called and not yet answered come first, latest first; then what
 /// the message itself was: writing, thinking, or a step the agent announced, such as
-/// compacting the conversation; otherwise the turn waits for the model.
+/// compacting the conversation; otherwise the task in progress, from the task list, and
+/// otherwise the turn waits for the model.
 fn doing_now(message: &Message, running: &mut Vec<(String, String)>) -> String {
     for content in &message.content {
         match content {
@@ -3631,9 +3633,12 @@ fn doing_now(message: &Message, running: &mut Vec<(String, String)>) -> String {
     if let Some((_, doing)) = running.last() {
         return doing.clone();
     }
+    let task = output::current_task().map(|task| status::subject(&task));
     match message.content.last() {
         Some(MessageContent::Text(text)) if !text.text.trim().is_empty() => "Writing".to_string(),
-        Some(MessageContent::Thinking(_) | MessageContent::RedactedThinking(_)) => {
+        Some(MessageContent::Thinking(_) | MessageContent::RedactedThinking(_))
+            if task.is_none() =>
+        {
             "Thinking".to_string()
         }
         Some(MessageContent::SystemNotification(notification))
@@ -3644,7 +3649,7 @@ fn doing_now(message: &Message, running: &mut Vec<(String, String)>) -> String {
         {
             notification.msg.trim_end_matches(['.', '…']).to_string()
         }
-        _ => output::WAITING.to_string(),
+        _ => task.unwrap_or_else(|| output::WAITING.to_string()),
     }
 }
 
@@ -4241,6 +4246,35 @@ mod tests {
         let said = Message::assistant()
             .with_system_notification(SystemNotificationType::InlineMessage, "Compacted");
         assert_eq!(doing_now(&said, &mut Vec::new()), output::WAITING);
+
+        // rabies: with a task in progress, the line names it while the model thinks or
+        // waits, until the list says otherwise.
+        let updated = Message::assistant().with_tool_request(
+            "t",
+            Ok(rmcp::model::CallToolRequestParams::new(
+                "task_update".to_string(),
+            )),
+        );
+        let drawn = |list: &str| {
+            Message::user().with_tool_response(
+                "t",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text(list.to_string()),
+                ])),
+            )
+        };
+        output::recall_task(&[
+            updated.clone(),
+            drawn("#2 [in_progress] Adding the setting"),
+        ]);
+        assert_eq!(doing_now(&said, &mut Vec::new()), "Adding the setting");
+        let thinking = Message::assistant().with_thinking("which file first", "");
+        assert_eq!(doing_now(&thinking, &mut Vec::new()), "Adding the setting");
+        output::recall_task(&[
+            updated,
+            drawn("#2 [completed] Adding the setting\n\n1 completed"),
+        ]);
+        assert_eq!(doing_now(&thinking, &mut Vec::new()), "Thinking");
     }
 
     #[test]

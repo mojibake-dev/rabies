@@ -19,6 +19,7 @@ pub mod plan;
 pub mod scheduler;
 pub mod summarize;
 pub mod summon;
+pub mod tasks;
 pub mod todo;
 pub mod tom;
 pub mod web;
@@ -204,6 +205,19 @@ pub static PLATFORM_EXTENSIONS: Lazy<HashMap<&'static str, PlatformExtensionDef>
                 unprefixed_tools: true,
                 hidden: true,
                 client_factory: |ctx| Some(Box::new(plan::PlanClient::new(ctx).unwrap())),
+            },
+        );
+
+        map.insert(
+            tasks::EXTENSION_NAME,
+            PlatformExtensionDef {
+                name: tasks::EXTENSION_NAME,
+                display_name: "Tasks",
+                description: "The task list: the steps of a task, tracked as they are done",
+                default_enabled: true,
+                unprefixed_tools: true,
+                hidden: true,
+                client_factory: |ctx| Some(Box::new(tasks::TaskClient::new(ctx).unwrap())),
             },
         );
 

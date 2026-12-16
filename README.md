@@ -66,6 +66,19 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     request after you approve the plan goes back to the session's. A conversation
     already past where the plan model would compact stays on the session's model.
     The status line names the model planning.
+- **The task list.** A task with several steps is kept as a list of them, as
+  Claude Code's task tracker keeps it
+  (<https://code.claude.com/docs/en/agent-sdk/todo-tracking>): Lyssa adds the
+  steps with `task_create` when it starts, sets each `in_progress` as it takes
+  it up and `completed` as it finishes, and can say which steps a step waits
+  for; a step with an open step it waits for cannot start. Every turn carries
+  the open steps, and the list is drawn in the terminal as it changes: the step
+  in progress filled in, the open ones empty and the finished ones struck
+  through, and the status line names the step in progress while Lyssa works
+  between tools. The list is Lyssa's own record of its work and changes
+  nothing outside the session, so it is allowed in every mode, plan mode
+  included. After ten turns of Lyssa's without the list, a turn is reminded of
+  it.
 - **A sandboxed shell (macOS).** Shell commands run under Seatbelt
   (`sandbox-exec`).
   - Writes are limited to the working directory, the temp directories, tool caches

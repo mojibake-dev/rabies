@@ -253,6 +253,79 @@ impl PlanState {
     }
 }
 
+/// rabies: one task on the session's task list, which the `tasks` platform extension
+/// keeps (<https://code.claude.com/docs/en/agent-sdk/todo-tracking>): a step of the
+/// model's work in a task with several, and where it has got to.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Task {
+    pub id: u32,
+    pub subject: String,
+    pub description: String,
+    /// The subject as what is being done while the task is in progress, shown in place
+    /// of the subject then.
+    pub active_form: Option<String>,
+    pub status: TaskStatus,
+    /// The tasks waiting for this one, and the ones it waits for.
+    pub blocks: Vec<u32>,
+    pub blocked_by: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+}
+
+impl TaskStatus {
+    pub fn is_open(self) -> bool {
+        self != Self::Completed
+    }
+}
+
+impl std::fmt::Display for TaskStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+        })
+    }
+}
+
+/// The session's task list. Ids only grow, so a deleted task's id is never given to
+/// another.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TaskState {
+    pub tasks: Vec<Task>,
+    /// The id the next task added takes.
+    pub next_id: u32,
+}
+
+impl Default for TaskState {
+    fn default() -> Self {
+        Self {
+            tasks: Vec::new(),
+            next_id: 1,
+        }
+    }
+}
+
+impl ExtensionState for TaskState {
+    const EXTENSION_NAME: &'static str = "tasks";
+    const VERSION: &'static str = "v0";
+}
+
+impl TaskState {
+    pub fn of(session: &Session) -> Self {
+        Self::from_extension_data(&session.extension_data).unwrap_or_default()
+    }
+}
+
 /// rabies: ultra mode, which `/effort` turns on for a session, as Claude Code's
 /// ultracode toggle does. While it is on, each turn reminds Lyssa to split work too broad
 /// for one context across subagents with `orchestrate`.
