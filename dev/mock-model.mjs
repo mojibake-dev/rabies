@@ -276,7 +276,7 @@ function decide(body) {
   }
   // The scenarios below run several to a session, so they go by the latest prompt that
   // names one, and count only what followed it.
-  const at = msgs.findLastIndex((m) => m.role === 'user' && /\brun (cut|stale|table|notion|sshcheck|present|ask)\b/.test(flat(m.content)));
+  const at = msgs.findLastIndex((m) => m.role === 'user' && /\brun (cut|stale|table|notion|sshcheck|present|ask|sleep)\b/.test(flat(m.content)));
   // A prompt after an empty reply arrives merged with the one before it: take the last.
   const merged = at < 0 ? '' : flat(msgs[at].content);
   const latest = merged.slice(merged.lastIndexOf('run ')).trim();
@@ -347,6 +347,15 @@ function decide(body) {
         { question: 'Which host should I read first?' },
       ],
     });
+  }
+  // `run sleep`: a shell command that prints, then sleeps half a minute, for sending a
+  // message now while it runs. Logs what came back and what was steered in after it.
+  if (latest.startsWith('run sleep')) {
+    const done = since.filter((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')).length;
+    if (done === 0) return call(tool('shell'), { command: 'echo started; sleep 30; echo finished' });
+    const after = since.slice(since.findIndex((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')) + 1);
+    log(`SLEEP after the call: ${JSON.stringify(after.map((m) => flat(m.content).slice(0, 160)))}`);
+    return say(`answered: ${flat(msgs.at(-1).content).slice(0, 80)}`);
   }
   if (latest.startsWith('run notion')) {
     const done = since.filter((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')).length;
@@ -470,6 +479,10 @@ http.createServer((req, res) => {
       await sleep(400);
     }
     if (flat(body.messages[0]?.content).includes('show ui')) await sleep(1500);
+    // `slow reply`: the model takes five seconds before it writes, with no tool running.
+    const asked = flat(body.messages.at(-1)?.content);
+    if (asked.includes('slow reply')) await sleep(5000);
+    if (!flat(body.system).includes('title')) log(`REQUEST last=${JSON.stringify(asked.slice(-60))}`);
     let content;
     try {
       content = decide(body);
