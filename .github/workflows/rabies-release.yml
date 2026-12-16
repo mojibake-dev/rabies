@@ -46,6 +46,13 @@ jobs:
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Name the release
+        if: steps.changed.outputs.build
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "RABIES_TAG=v${version}-rabies.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          echo "RABIES_VERSION=${version}-rabies.${GITHUB_RUN_NUMBER} ($(git rev-parse --short=9 HEAD))" >> "$GITHUB_ENV"
+
       - name: Cache Rust dependencies
         if: steps.changed.outputs.build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
@@ -86,7 +93,7 @@ jobs:
           LAST: ${{ steps.changed.outputs.last }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          tag="v${version}-rabies.${GITHUB_RUN_NUMBER}"
+          tag="$RABIES_TAG"
           if [ -n "$LAST" ]; then
             notes=$(printf 'Changes since %s:\n\n%s\n' "$LAST" "$(git log --first-parent --format='- %s' "$LAST..HEAD" | head -200)")
           else

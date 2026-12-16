@@ -77,7 +77,7 @@ impl StatusInfo {
             },
             "workspace": {"current_dir": self.cwd, "project_dir": self.cwd},
             "cost": {"total_cost_usd": self.cost_usd},
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": crate::cli::VERSION,
             "mode": mode_label(self.mode),
             "goal": self.goal,
             "effort": {"level": self.effort.map(|level| level.to_string())},

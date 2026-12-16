@@ -75,8 +75,16 @@ impl From<ServePlatform> for GoosePlatform {
     }
 }
 
+/// rabies: the version this binary reports. A release build names its release and commit,
+/// as the release workflow passes them in (`1.63.0-rabies.29 (f99395f6a)`); any other
+/// build gives the package version.
+pub const VERSION: &str = match option_env!("RABIES_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Parser)]
-#[command(name = "rabies", author, version, display_name = "", about, long_about = None)]
+#[command(name = "rabies", author, version = VERSION, display_name = "", about, long_about = None)]
 pub struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
