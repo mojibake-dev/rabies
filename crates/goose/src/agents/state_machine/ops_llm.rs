@@ -20,11 +20,48 @@ pub(super) use oi_kit_agent::inference::chat_span;
 
 pub struct GooseInferenceProvider {
     inner: Arc<dyn Provider>,
+    services: Option<Arc<crate::agents::StateMachineServices>>,
 }
 
 impl GooseInferenceProvider {
     pub fn new(inner: Arc<dyn Provider>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            services: None,
+        }
+    }
+
+    /// rabies: with the session at hand, a run built on the plan model can leave it.
+    pub fn with_services(mut self, services: Arc<crate::agents::StateMachineServices>) -> Self {
+        self.services = Some(services);
+        self
+    }
+
+    /// rabies: a run built on `RABIES_PLAN_MODEL` sends the session's model once plan mode
+    /// has ended, which approving the plan does between two requests of one run; the
+    /// first request after approval is execution's (`model_config_for_turn`).
+    async fn after_planning(
+        &self,
+        session_id: &str,
+        model_config: &ModelConfig,
+    ) -> Option<ModelConfig> {
+        let services = self.services.as_ref()?;
+        if crate::model_config::plan_model().as_deref() != Some(model_config.model_name.as_str()) {
+            return None;
+        }
+        let session = services
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .ok()?;
+        if session.goose_mode == crate::config::GooseMode::Plan {
+            return None;
+        }
+        services
+            .effective_model_config_for_session(session_id)
+            .await
+            .ok()
+            .filter(|session_model| session_model.model_name != model_config.model_name)
     }
 }
 
@@ -129,6 +166,8 @@ impl Provider for GooseInferenceProvider {
             .cloned()
             .collect::<Vec<_>>();
         let session_id = crate::session_context::current_session_id().unwrap_or_default();
+        let after_planning = self.after_planning(&session_id, model_config).await;
+        let model_config = after_planning.as_ref().unwrap_or(model_config);
         let stream = crate::agents::reply_parts::stream_response_from_provider(
             self.inner.clone(),
             model_config.clone(),

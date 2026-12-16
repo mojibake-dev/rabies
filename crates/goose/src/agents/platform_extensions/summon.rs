@@ -1830,6 +1830,13 @@ impl SummonClient {
                     .filter(|_| matches_provider(configured_provider))
                     .map(str::to_string)
             })
+            // rabies: started while planning, a subagent plans on the plan model too.
+            .or_else(|| {
+                crate::model_config::plan_model().filter(|_| {
+                    session.goose_mode == GooseMode::Plan
+                        && matches_provider(session.provider_name.as_deref())
+                })
+            })
             .or_else(|| {
                 session
                     .model_config
@@ -3338,6 +3345,36 @@ You review code."#;
 
     fn parent_config() -> oi_kit_providers::model::ModelConfig {
         oi_kit_providers::model::ModelConfig::new(PARENT_MODEL).with_canonical_limits(PROVIDER)
+    }
+
+    /// rabies: a subagent started while planning plans on `RABIES_PLAN_MODEL`, unless it
+    /// names its own model; outside plan mode it inherits the session's.
+    #[tokio::test]
+    #[serial]
+    async fn a_subagent_started_while_planning_runs_on_the_plan_model() {
+        let _env = env_lock::lock_env([
+            ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+            ("GOOSE_SUBAGENT_MODEL", None::<&str>),
+            ("GOOSE_PLAN_MODEL", Some(OVERRIDE_MODEL)),
+            ("RABIES_PLAN_MODEL", None::<&str>),
+        ]);
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let resolve = |mode, model: Option<&str>| {
+            let mut session = session_with(parent_config());
+            session.goose_mode = mode;
+            let params = DelegateParams {
+                model: model.map(String::from),
+                ..Default::default()
+            };
+            client
+                .resolve_model_config(&params, &empty_recipe(), &session, PROVIDER, None)
+                .expect("resolve_model_config")
+                .model_name
+        };
+        assert_eq!(resolve(GooseMode::Plan, None), OVERRIDE_MODEL);
+        assert_eq!(resolve(GooseMode::Auto, None), PARENT_MODEL);
+        assert_eq!(resolve(GooseMode::Plan, Some(PARENT_MODEL)), PARENT_MODEL);
     }
 
     #[tokio::test]

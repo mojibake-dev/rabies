@@ -60,20 +60,90 @@ const PLAN_MODE_REMINDER: &str = indoc! {"
     something elsewhere (no POST, push, upload, comment or message). Read web pages with
     web_fetch, and search with web_search when you have it. Subagents you start are
     read-only too.
+"};
+/// The steps of planning, for the session the user plans in.
+const PLAN_MODE_STEPS: &str = indoc! {"
 
     If the task changes nothing (a question, research, a review), do it and answer.
     If it would change something, plan it before presenting anything:
     1. Explore until you understand it: the code the change touches and what calls it,
        and the specs, issues and pages it rests on. Check what you assume by reading or
-       running read-only commands rather than guessing.
+       running read-only commands rather than guessing. Research that splits into
+       independent parts can go to subagents with delegate, a part each.
     2. Where what the user wants is unclear, or a decision is theirs to make (a
        preference, a tradeoff, which approach), ask with ask_user and wait for the
        answer. Don't decide for them, and don't leave the question inside a plan.
-    3. Call present_plan with a complete plan: what will change, in which files, in
-       what order, and how you will verify it.
+"};
+/// rabies: a fresh reader finds what the planner can't see in its own plan; Claude Code's
+/// plan mode has its Plan subagents play that part, and its read-only reviewer subagent
+/// returns findings "organized by priority"
+/// (<https://code.claude.com/docs/en/sub-agents#code-reviewer>). Given to the session the
+/// user plans in, not to its subagents, so a reviewer doesn't ask for a review of its own.
+const REVIEW_STEP: &str = indoc! {"
+    3. Before presenting, have the plan reviewed: delegate it, with what it rests on, to
+       a subagent whose task is to find what is wrong with it, not to approve it. It
+       checks by reading or with read-only commands, never by assuming: a claim about
+       the code or the system that may be false, a step that can't be undone or has no
+       way back, a rollback that wouldn't restore what its step changed, a step that
+       depends on something the plan never established. It reports each finding with
+       its evidence, worst first. Revise the plan with what holds up. Review once, and
+       again only after a large revision.
+"};
+const PLAN_MODE_END: &str = indoc! {"
     In plan mode, end every turn with a question for the user, an answer that changes
     nothing, or present_plan.
 "};
+
+/// What a subagent of a planning session hears instead of the steps: it has no plan to
+/// present, so it does its part and reports.
+const SUBAGENT_IN_PLAN_MODE: &str = indoc! {"
+
+    The session that started you is planning. Do your task without changing anything,
+    and report what you find.
+"};
+
+/// The reminder for a plan-mode turn: the steps of planning only where the user plans,
+/// with the review step naming the reviewer's model when `RABIES_PLAN_REVIEW_MODEL` sets
+/// one.
+fn plan_mode_reminder(planner: bool) -> String {
+    let mut reminder = PLAN_MODE_REMINDER.to_string();
+    if !planner {
+        reminder.push_str(SUBAGENT_IN_PLAN_MODE);
+        return reminder;
+    }
+    reminder.push_str(PLAN_MODE_STEPS);
+    reminder.push_str(REVIEW_STEP);
+    if let Some(reviewer) = reviewer() {
+        reminder.push_str(&format!(
+            "   Start it with {reviewer}, so a second model reads the plan.\n"
+        ));
+    }
+    reminder.push_str(indoc! {"
+        4. Call present_plan with a complete plan: what will change, in which files, in
+           what order, and how you will verify it.
+    "});
+    reminder.push_str(PLAN_MODE_END);
+    reminder
+}
+
+/// The delegate arguments for the plan's reviewer, from `RABIES_PLAN_REVIEW_MODEL` and
+/// `RABIES_PLAN_REVIEW_PROVIDER`; `None` when no model is set, and the reviewer runs on
+/// the session's.
+fn reviewer() -> Option<String> {
+    let config = crate::config::Config::global();
+    let setting = |key: &str| {
+        config
+            .get_param::<String>(key)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let model = setting("GOOSE_PLAN_REVIEW_MODEL")?;
+    Some(match setting("GOOSE_PLAN_REVIEW_PROVIDER") {
+        Some(provider) => format!("provider \"{provider}\" and model \"{model}\""),
+        None => format!("model \"{model}\""),
+    })
+}
 /// Added while the user's last word on a plan was no: what they say next is about the plan.
 const REVISING: &str = indoc! {"
     The user declined your last plan, and their latest message says what should change.
@@ -515,7 +585,7 @@ impl PlatformExtension for PlanClient {
         if session.goose_mode != GooseMode::Plan {
             return None;
         }
-        let mut reminder = PLAN_MODE_REMINDER.to_string();
+        let mut reminder = plan_mode_reminder(session.session_type != SessionType::SubAgent);
         let conversation = self
             .context
             .session_manager
@@ -558,6 +628,38 @@ mod tests {
             scheduler: None,
         })?;
         Ok((dir, sessions, client, session.id))
+    }
+
+    #[test]
+    fn the_planner_is_told_to_have_its_plan_reviewed_and_a_subagent_to_report() {
+        let _guard = env_lock::lock_env([
+            ("GOOSE_PLAN_REVIEW_MODEL", None::<&str>),
+            ("RABIES_PLAN_REVIEW_MODEL", None::<&str>),
+            ("GOOSE_PLAN_REVIEW_PROVIDER", None::<&str>),
+            ("RABIES_PLAN_REVIEW_PROVIDER", None::<&str>),
+        ]);
+        let planner = plan_mode_reminder(true);
+        assert!(planner.contains("3. Before presenting, have the plan reviewed"));
+        assert!(planner.contains("4. Call present_plan"));
+        assert!(!planner.contains("second model"));
+        let subagent = plan_mode_reminder(false);
+        assert!(subagent.contains("report what you find"));
+        assert!(!subagent.contains("present_plan"));
+        assert!(!subagent.contains("reviewed"));
+    }
+
+    #[test]
+    fn a_reviewer_model_is_named_in_the_review_step() {
+        let _guard = env_lock::lock_env([
+            ("GOOSE_PLAN_REVIEW_MODEL", Some("reviewer-model")),
+            ("RABIES_PLAN_REVIEW_MODEL", None::<&str>),
+            ("GOOSE_PLAN_REVIEW_PROVIDER", Some("openrouter")),
+            ("RABIES_PLAN_REVIEW_PROVIDER", None::<&str>),
+        ]);
+        assert!(plan_mode_reminder(true).contains(
+            "   Start it with provider \"openrouter\" and model \"reviewer-model\", so a second \
+             model reads the plan.\n4. Call present_plan"
+        ));
     }
 
     fn plan_args() -> Option<JsonObject> {

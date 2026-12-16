@@ -705,3 +705,91 @@ async fn requested_model_is_recorded_without_resolved_model() -> Result<()> {
     assert_eq!(inference.resolved_model, None);
     Ok(())
 }
+
+async fn turn(pipeline: &super::pipeline::TestPipeline) -> oi_kit_providers::model::ModelConfig {
+    pipeline
+        .services()
+        .await
+        .model_config_for_turn(&pipeline.session_id)
+        .await
+        .unwrap()
+}
+
+/// rabies: plan mode runs on `RABIES_PLAN_MODEL` with the session's effort, while the
+/// plan model can hold the conversation; nothing stored changes, so out of plan mode, or
+/// with no plan model, the session's model runs.
+#[tokio::test]
+async fn plan_mode_runs_on_the_plan_model_while_it_holds_the_conversation() -> Result<()> {
+    use crate::config::GooseMode;
+    use oi_kit_providers::model::ModelConfig;
+    use oi_kit_providers::thinking::ThinkingEffort;
+
+    let _guard = env_lock::lock_env([
+        ("GOOSE_PLAN_MODEL", Some("gpt-4.1")),
+        ("RABIES_PLAN_MODEL", None::<&str>),
+    ]);
+    let (pipeline, _api) = test_pipeline().await?;
+    let pipeline = pipeline
+        .with_model_config(
+            ModelConfig::new("gpt-4o")
+                .with_canonical_limits("openai")
+                .with_thinking_effort(ThinkingEffort::Low),
+        )
+        .await
+        .with_goose_mode(GooseMode::Plan)
+        .await;
+    let planning = turn(&pipeline).await;
+    assert_eq!(planning.model_name, "gpt-4.1");
+    assert_eq!(planning.thinking_effort(), Some(ThinkingEffort::Low));
+    let stored = pipeline.session().await?.model_config.unwrap();
+    assert_eq!(stored.model_name, "gpt-4o");
+
+    // Past where the plan model would compact, the session's model holds the conversation.
+    pipeline.set_total_tokens(5_000_000).await;
+    assert_eq!(turn(&pipeline).await.model_name, "gpt-4o");
+    pipeline.set_total_tokens(0).await;
+
+    let pipeline = pipeline.with_goose_mode(GooseMode::Auto).await;
+    assert_eq!(turn(&pipeline).await.model_name, "gpt-4o");
+
+    let pipeline = pipeline.with_goose_mode(GooseMode::Plan).await;
+    drop(_guard);
+    let _unset = env_lock::lock_env([
+        ("GOOSE_PLAN_MODEL", None::<&str>),
+        ("RABIES_PLAN_MODEL", None::<&str>),
+    ]);
+    assert_eq!(turn(&pipeline).await.model_name, "gpt-4o");
+    Ok(())
+}
+
+/// rabies: a run built on the plan model sends the session's model once plan mode has
+/// ended mid-run, as approving a plan ends it; while planning it keeps the plan model.
+#[tokio::test]
+async fn a_run_on_the_plan_model_goes_back_to_the_session_model_when_planning_ends() -> Result<()> {
+    use crate::config::GooseMode;
+    use oi_kit_providers::model::ModelConfig;
+
+    let _guard = env_lock::lock_env([
+        ("GOOSE_PLAN_MODEL", Some("gpt-4.1")),
+        ("RABIES_PLAN_MODEL", None::<&str>),
+    ]);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline
+        .with_model("gpt-4o")
+        .await
+        .with_machine_model(ModelConfig::new("gpt-4.1").with_canonical_limits("openai"))
+        .record_model_configs()
+        .with_goose_mode(GooseMode::Plan)
+        .await;
+    api.on("while planning").reply("planned");
+    api.on("after approval").reply("done");
+
+    // As the services run a turn: inside its session's context.
+    let id = Some(pipeline.session_id.clone());
+    crate::session_context::with_session_id(id.clone(), pipeline.run(["while planning"])).await?;
+    let pipeline = pipeline.with_goose_mode(GooseMode::Approve).await;
+    crate::session_context::with_session_id(id, pipeline.run(["after approval"])).await?;
+
+    assert_eq!(pipeline.recorded_models(), ["gpt-4.1", "gpt-4o"]);
+    Ok(())
+}

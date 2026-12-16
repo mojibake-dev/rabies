@@ -256,6 +256,24 @@ impl TestPipeline {
         self
     }
 
+    /// The model the machine is built on, leaving the session's stored one as it is, as a
+    /// turn that plans on `RABIES_PLAN_MODEL` is.
+    pub(super) fn with_machine_model(mut self, model_config: ModelConfig) -> Self {
+        self.model_config = model_config;
+        self
+    }
+
+    pub(super) fn recorded_models(&self) -> Vec<String> {
+        self.recorded_model_configs
+            .as_ref()
+            .expect("model config recording was not enabled")
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|config| config.model_name.clone())
+            .collect()
+    }
+
     pub(super) async fn with_model_config(mut self, model_config: ModelConfig) -> Self {
         self.model_config = model_config;
         self.session_manager

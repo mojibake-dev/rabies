@@ -251,13 +251,14 @@ pub(crate) fn build_state_machine(
         Arc::new(StatusOperation::new(provider.clone(), model_config.clone())),
     ]);
     operations.extend(extra_operations);
+    let inference_provider =
+        Arc::new(GooseInferenceProvider::new(provider).with_services(Arc::clone(&services)));
     let request_preparer = GooseInferenceRequestPreparer {
         services,
         tool_snapshot,
         tool_inspection_manager,
         context_limit,
     };
-    let inference_provider = Arc::new(GooseInferenceProvider::new(provider));
     let inference = Arc::new(
         InferenceRunner::new(inference_provider, model_config)
             .with_request_preparer(Arc::new(request_preparer)),

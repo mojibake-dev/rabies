@@ -824,6 +824,65 @@ impl StateMachineServices {
         }
     }
 
+    /// rabies: the model a turn of this session runs on. While the user plans in plan mode
+    /// and `RABIES_PLAN_MODEL` names another model, that one, with the session's settings
+    /// (effort and the rest) carried over; otherwise the session's own. Nothing is stored:
+    /// a turn starts over after every confirmation, approving a plan among them, so the
+    /// first request after approval is the session's model again. A plan model the
+    /// conversation has outgrown, past where it would compact, isn't used, and the
+    /// session's model goes on holding the conversation.
+    pub async fn model_config_for_turn(
+        &self,
+        session_id: &str,
+    ) -> Result<oi_kit_providers::model::ModelConfig> {
+        let model_config = self.effective_model_config_for_session(session_id).await?;
+        let session = self.session_manager.get_session(session_id, false).await?;
+        if session.goose_mode != GooseMode::Plan
+            || session.session_type == crate::session::SessionType::SubAgent
+        {
+            return Ok(model_config);
+        }
+        let Some(plan_model) =
+            crate::model_config::plan_model().filter(|model| *model != model_config.model_name)
+        else {
+            return Ok(model_config);
+        };
+        let provider = self.provider(session_id).await?;
+        let provider_name = provider.get_name().to_string();
+        let plan = crate::model_config::model_config_from_user_config_with_session_settings(
+            &provider_name,
+            &plan_model,
+            Some(&model_config),
+            None,
+            None,
+        )?;
+        let plan = match crate::providers::get_from_registry(&provider_name).await {
+            Ok(entry) => entry.normalize_model_config(plan.clone()).unwrap_or(plan),
+            Err(_) => plan,
+        };
+        let limit =
+            crate::context_limit::get_context_limit(provider.as_ref(), &plan.model_name).await?;
+        let settings = self
+            .turn_settings
+            .clone()
+            .unwrap_or_else(|| TurnSettings::from_config(provider.as_ref(), &plan));
+        let threshold = crate::context_mgmt::capped_compaction_threshold(
+            settings.compaction_threshold,
+            settings.compaction_token_limit,
+            limit,
+        );
+        let tokens = session.usage.total_tokens.unwrap_or(0).max(0) as f64;
+        if tokens >= threshold * limit as f64 {
+            tracing::info!(
+                plan_model = %plan.model_name,
+                tokens,
+                "the conversation is past where the plan model would compact; planning on the session's model"
+            );
+            return Ok(model_config);
+        }
+        Ok(plan)
+    }
+
     pub async fn list_tools(
         &self,
         session_id: &str,
@@ -1284,7 +1343,7 @@ impl StateMachineServices {
         let session_manager = self.session_manager.clone();
         let session_id = session_config.id.clone();
         let provider = self.provider(&session_id).await?;
-        let model_config = self.effective_model_config_for_session(&session_id).await?;
+        let model_config = self.model_config_for_turn(&session_id).await?;
 
         let session = session_manager.get_session(&session_id, true).await?;
         let saved_provider_session_id = session

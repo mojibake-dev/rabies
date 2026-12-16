@@ -59,6 +59,18 @@ pub async fn resolve_provider_and_model_config(
     Ok((provider, model_config))
 }
 
+/// rabies: `RABIES_PLAN_MODEL`, the model a session plans on, as Claude Code's `opusplan`
+/// plans on Opus and carries the plan out on Sonnet
+/// (<https://code.claude.com/docs/en/model-config#opusplan-model-setting>). Unset, plan
+/// mode runs on the session's model.
+pub fn plan_model() -> Option<String> {
+    Config::global()
+        .get_param::<String>("GOOSE_PLAN_MODEL")
+        .ok()
+        .map(|model| model.trim().to_string())
+        .filter(|model| !model.is_empty())
+}
+
 pub fn model_config_from_user_config_with_session_settings(
     provider_name: &str,
     model_name: impl AsRef<str>,

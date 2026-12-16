@@ -1174,7 +1174,7 @@ impl CliSession {
         let provider = self.services.provider(&self.session_id).await?;
         let model_config = self
             .services
-            .model_config_for_session(&self.session_id)
+            .model_config_for_turn(&self.session_id)
             .await?;
         let context_limit =
             goose::context_limit::get_context_limit(provider.as_ref(), &model_config.model_name)

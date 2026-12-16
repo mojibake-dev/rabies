@@ -52,6 +52,20 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   the input box never approves a plan. With the
   Claude Code and Codex providers, plan mode maps to their own plan mode and
   read-only sandbox.
+  - Before presenting, the reminder has the agent hand its plan to a subagent whose
+    task is to find what's wrong with it: claims to check, steps that can't be
+    undone, rollbacks that wouldn't work. Subagents of a planning session are only
+    told to report what they find. `RABIES_PLAN_REVIEW_MODEL` (and
+    `RABIES_PLAN_REVIEW_PROVIDER`) names the reviewer's model, so a second model
+    reads the plan.
+  - `RABIES_PLAN_MODEL` plans on another model, as
+    [Claude Code's `opusplan`](https://code.claude.com/docs/en/model-config#opusplan-model-setting)
+    plans on Opus and carries the plan out on Sonnet. Nothing stored changes: plan
+    mode's requests, and those of subagents started while planning that name no
+    model of their own, go to the plan model with your effort setting, and the first
+    request after you approve the plan goes back to the session's. A conversation
+    already past where the plan model would compact stays on the session's model.
+    The status line names the model planning.
 - **A sandboxed shell (macOS).** Shell commands run under Seatbelt
   (`sandbox-exec`).
   - Writes are limited to the working directory, the temp directories, tool caches

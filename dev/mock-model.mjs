@@ -494,7 +494,7 @@ http.createServer((req, res) => {
     // `slow reply`: the model takes five seconds before it writes, with no tool running.
     const asked = flat(body.messages.at(-1)?.content);
     if (asked.includes('slow reply')) await sleep(5000);
-    if (!flat(body.system).includes('title')) log(`REQUEST last=${JSON.stringify(asked.slice(-60))}`);
+    if (!flat(body.system).includes('title')) log(`REQUEST model=${body.model} review=${JSON.stringify(body).includes('have the plan reviewed')} last=${JSON.stringify(asked.slice(-60))}`);
     let content;
     try {
       content = decide(body);
