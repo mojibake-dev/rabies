@@ -1211,6 +1211,7 @@ impl CliSession {
             ultra: session
                 .as_ref()
                 .is_some_and(|s| goose::session::UltraState::of(s).on),
+            name: session.as_ref().map(|s| s.name.clone()),
         };
         Ok(info)
     }
@@ -1221,6 +1222,7 @@ impl CliSession {
     pub async fn display_status_line(&self) -> Result<()> {
         let info = self.status_info().await?;
         let status = rabies_ui::status_line(&info).await;
+        rabies_ui::name_the_box(info.name.as_deref());
 
         let off = matches!(status, rabies_ui::Status::Off);
         {
@@ -1447,6 +1449,7 @@ impl CliSession {
     async fn footer_now(&self) -> Result<(rabies_ui::Status, GooseMode)> {
         let info = self.status_info().await?;
         let status = rabies_ui::status_line(&info).await;
+        rabies_ui::name_the_box(info.name.as_deref());
         let mut cache = self.completion_cache.write().unwrap();
         cache.mode = info.mode;
         cache.mode_changed = false;

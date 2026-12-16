@@ -54,6 +54,9 @@ pub struct StatusInfo {
     pub effort: Option<oi_kit_providers::thinking::ThinkingEffort>,
     /// rabies: whether ultra mode is on.
     pub ultra: bool,
+    /// rabies: the session's name, once it has one of its own: from `/rename`, or the
+    /// title goose gives it after the first messages.
+    pub name: Option<String>,
 }
 
 impl StatusInfo {
@@ -187,6 +190,39 @@ fn rule(cols: usize) -> String {
     style("\u{2500}".repeat(cols)).dim().to_string()
 }
 
+/// The name a session has until it is named: the CLI creates every session with it.
+const UNNAMED: &str = "CLI Session";
+
+/// The session's name as the input box shows it, if it has one ([`name_the_box`]).
+static BOX_NAME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// rabies: the name the input box's top rule shows, from the session: its own name, or
+/// none while it has only the one it was created with.
+pub fn name_the_box(name: Option<&str>) {
+    let name = name
+        .map(|name| super::output::sanitize_terminal_line(name.trim()))
+        .filter(|name| !name.is_empty() && name != UNNAMED);
+    if let Ok(mut shown) = BOX_NAME.lock() {
+        *shown = name;
+    }
+}
+
+/// rabies: the input box's top rule, with the session's name near its right end, as
+/// Claude Code shows it: `──── name ──`. The name gives way to the rule on a narrow
+/// terminal.
+fn top_rule(cols: usize) -> String {
+    let name = BOX_NAME.lock().ok().and_then(|name| name.clone());
+    let Some(name) = name else {
+        return rule(cols);
+    };
+    let name = console::truncate_str(&name, cols / 3, "\u{2026}");
+    let width = console::measure_text_width(&name);
+    if width == 0 || cols < width + 8 {
+        return rule(cols);
+    }
+    format!("{} {name} {}", rule(cols - width - 4), rule(2))
+}
+
 fn terminal_cols() -> usize {
     usize::from(console::Term::stdout().size().1).max(20)
 }
@@ -218,25 +254,24 @@ pub fn prompt() -> String {
         prompt.push_str(&tasks.join("\n"));
         prompt.push_str("\n\n");
     }
-    prompt.push_str(&rule(terminal_cols()));
+    prompt.push_str(&top_rule(terminal_cols()));
     prompt.push_str("\n> ");
     prompt
 }
 
 /// rabies: the prompt as rustyline draws it: `> ` in the mode's color, so the mode shows
 /// while typing. Once the input is sent ([`SENDING`]), rustyline draws it once more
-/// without the footer, and then without the list too: what was sent stays in the
-/// transcript under the rule, and the list only where it is pinned. Only that last draw
-/// drops rows, since rustyline clears what it drew before by the rows it counted.
+/// without the footer, and then without the list or the session's name too: what was
+/// sent stays in the transcript under a plain rule, and the list and the name only where
+/// the box is. Only that last draw drops rows, since rustyline clears what it drew before
+/// by the rows it counted.
 pub fn prompt_as_drawn(prompt: &str, mode: GooseMode) -> String {
     let Some((above, last)) = prompt.rsplit_once('\n') else {
         return paint_mode(prompt, mode);
     };
-    let above = if SENDING.load(std::sync::atomic::Ordering::SeqCst) {
-        above.rsplit('\n').next().unwrap_or(above)
-    } else {
-        above
-    };
+    if SENDING.load(std::sync::atomic::Ordering::SeqCst) {
+        return format!("{}\n{}", rule(terminal_cols()), paint_mode(last, mode));
+    }
     format!("{above}\n{}", paint_mode(last, mode))
 }
 
@@ -362,7 +397,7 @@ pub fn typing_box<'a>(
         .collect();
     let waiting = !lines.is_empty();
     lines.push(String::new());
-    lines.push(rule(cols));
+    lines.push(top_rule(cols));
     let (left, at, right) = typed.split();
     let plain = format!("{left}{at}{right}");
     let cursor = Some(left.chars().count());
@@ -786,6 +821,29 @@ mod tests {
     }
 
     #[test]
+    fn the_top_rule_names_the_session_once_it_has_a_name() {
+        let plain = "\u{2500}".repeat(40);
+        name_the_box(Some(UNNAMED));
+        assert_eq!(console::strip_ansi_codes(&top_rule(40)), plain);
+        name_the_box(Some("tracker fixes"));
+        let named = console::strip_ansi_codes(&top_rule(40)).to_string();
+        assert_eq!(
+            named,
+            format!("{} tracker fixes \u{2500}\u{2500}", "\u{2500}".repeat(23))
+        );
+        assert_eq!(console::measure_text_width(&named), 40);
+        // A long name is cut to a third of the row; a row too narrow shows only the rule.
+        name_the_box(Some(&"n".repeat(50)));
+        assert_eq!(console::measure_text_width(&top_rule(40)), 40);
+        assert_eq!(
+            console::strip_ansi_codes(&top_rule(10)),
+            "\u{2500}".repeat(10)
+        );
+        name_the_box(None);
+        assert_eq!(console::strip_ansi_codes(&top_rule(40)), plain);
+    }
+
+    #[test]
     fn the_prompt_keeps_the_pinned_list_until_the_input_is_sent() {
         let prompt = "    \u{25A0} #1 Reading the loader\n\n\u{2500}\u{2500}\n> ";
         SENDING.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -794,7 +852,7 @@ mod tests {
         assert_eq!(typing, prompt);
         SENDING.store(true, std::sync::atomic::Ordering::SeqCst);
         let sent = console::strip_ansi_codes(&prompt_as_drawn(prompt, GooseMode::Auto)).to_string();
-        assert_eq!(sent, "\u{2500}\u{2500}\n> ");
+        assert_eq!(sent, format!("{}\n> ", "\u{2500}".repeat(terminal_cols())));
         SENDING.store(false, std::sync::atomic::Ordering::SeqCst);
         // A prompt of one line, such as rustyline's search, takes the mode's color whole.
         assert_eq!(
@@ -950,6 +1008,7 @@ mod tests {
             goal: Some("tests pass".into()),
             effort: Some(oi_kit_providers::thinking::ThinkingEffort::High),
             ultra: true,
+            name: None,
         };
         let value = info.to_json();
         assert_eq!(value["goal"], "tests pass");
