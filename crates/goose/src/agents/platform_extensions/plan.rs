@@ -83,14 +83,150 @@ const PLAN_MODE_STEPS: &str = indoc! {"
 /// user plans in, not to its subagents, so a reviewer doesn't ask for a review of its own.
 const REVIEW_STEP: &str = indoc! {"
     3. Before presenting, have the plan reviewed: delegate it, with what it rests on, to
-       a subagent whose task is to find what is wrong with it, not to approve it. It
-       checks by reading or with read-only commands, never by assuming: a claim about
-       the code or the system that may be false, a step that can't be undone or has no
-       way back, a rollback that wouldn't restore what its step changed, a step that
-       depends on something the plan never established. It reports each finding with
-       its evidence, worst first. Revise the plan with what holds up. Review once, and
-       again only after a large revision.
+       a subagent whose task is to find what is wrong with it, not to approve it. Begin
+       its instructions with \"Review this plan\". It checks by reading or with
+       read-only commands, never by assuming: a claim about the code or the system that
+       may be false, a step that can't be undone or has no way back, a rollback that
+       wouldn't restore what its step changed, a step that depends on something the plan
+       never established. It reports each finding with its evidence, worst first, and
+       ends with a line \"Findings: N\", N the number of findings. Revise the plan with
+       what holds up. Review once, and again only after a large revision.
 "};
+
+/// rabies: what the instructions of a plan's review begin with, so the review can be told
+/// from the other subagents a plan has ([`review_of_latest_plan`]).
+pub const REVIEW_OPENING: &str = "Review this plan";
+
+/// rabies: the review a plan had before the user was asked to approve it, as the
+/// conversation shows it: the user is told whether one ran, since the reminder to review
+/// is the model's to follow.
+#[derive(Debug, PartialEq)]
+pub enum PlanReview {
+    /// No review came back since the plan presented before this one.
+    None,
+    /// A review came back: on the model its call named, if it named one, with the number
+    /// of findings its report ended with, if it gave one.
+    By {
+        model: Option<String>,
+        findings: Option<usize>,
+    },
+}
+
+/// rabies: the review behind the plan now presented: the latest review delegated since the
+/// plan presented before it was answered ([`REVIEW_OPENING`]), counted only once its report
+/// came back: in the delegate's result, or, from a subagent run in the background, in the
+/// message that delivers its output ("Subagent ID completed: ...").
+pub fn review_of_latest_plan(conversation: &Conversation) -> PlanReview {
+    let mut asked: std::collections::HashMap<&str, Option<String>> = Default::default();
+    let mut running: std::collections::HashMap<String, Option<String>> = Default::default();
+    let mut plans: std::collections::HashSet<&str> = Default::default();
+    let mut review = PlanReview::None;
+    for content in conversation.messages().iter().flat_map(|m| &m.content) {
+        match content {
+            MessageContent::ToolRequest(request) => {
+                let Ok(call) = &request.tool_call else {
+                    continue;
+                };
+                if call.name == PRESENT_PLAN_TOOL_NAME {
+                    plans.insert(request.id.as_str());
+                    continue;
+                }
+                let arguments = call.arguments.as_ref();
+                let text = |key: &str| {
+                    arguments
+                        .and_then(|args| args.get(key))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                };
+                let reviews = call.name == "delegate"
+                    && text("instructions").is_some_and(|instructions| {
+                        instructions
+                            .get(..REVIEW_OPENING.len())
+                            .is_some_and(|opening| opening.eq_ignore_ascii_case(REVIEW_OPENING))
+                    });
+                if reviews {
+                    let model = text("model").filter(|model| !model.is_empty());
+                    asked.insert(request.id.as_str(), model.map(str::to_string));
+                }
+            }
+            MessageContent::ToolResponse(response) => {
+                // A plan answered: the next plan needs a review of its own.
+                if plans.contains(response.id.as_str()) {
+                    review = PlanReview::None;
+                    running.clear();
+                    continue;
+                }
+                let Some(model) = asked.get(response.id.as_str()) else {
+                    continue;
+                };
+                let Ok(result) = &response.tool_result else {
+                    continue;
+                };
+                if result.is_error == Some(true) {
+                    continue;
+                }
+                // A subagent in the background reports in a message of its own.
+                let subagent = result
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.0.get("subagent_session_id"))
+                    .and_then(Value::as_str);
+                if let Some(subagent) = subagent {
+                    running.insert(subagent.to_string(), model.clone());
+                    continue;
+                }
+                let report: String = result
+                    .content
+                    .iter()
+                    .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                review = PlanReview::By {
+                    model: model.clone(),
+                    findings: findings(&report),
+                };
+            }
+            MessageContent::Text(text) => {
+                for (subagent, model) in &running {
+                    let opening = format!("Subagent {subagent} completed: ");
+                    if let Some(output) = text.text.strip_prefix(&opening) {
+                        review = PlanReview::By {
+                            model: model.clone(),
+                            findings: findings(&report_text(output)),
+                        };
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    review
+}
+
+/// A subagent's output as text: its final output's fields, which it hands over as JSON,
+/// or the output as it is.
+fn report_text(output: &str) -> String {
+    match serde_json::from_str::<Value>(output) {
+        Ok(Value::Object(fields)) => fields
+            .values()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Ok(Value::String(text)) => text,
+        _ => output.to_string(),
+    }
+}
+
+/// The number a review's report ends with, on its line "Findings: N".
+fn findings(report: &str) -> Option<usize> {
+    report.lines().rev().find_map(|line| {
+        let line = line.trim().trim_matches(['*', '_', '`']);
+        let (name, count) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("findings")
+            .then(|| count.trim().trim_matches(['*', '_', '`', '.']).parse().ok())?
+    })
+}
 const PLAN_MODE_END: &str = indoc! {"
     In plan mode, end every turn with a question for the user, an answer that changes
     nothing, or present_plan.
@@ -608,6 +744,147 @@ mod tests {
     use super::*;
     use crate::session::SessionManager;
     use std::sync::Arc;
+
+    fn delegated(
+        id: &str,
+        instructions: &str,
+        model: Option<&str>,
+    ) -> crate::conversation::message::Message {
+        let mut arguments = serde_json::json!({"instructions": instructions});
+        if let Some(model) = model {
+            arguments["model"] = serde_json::json!(model);
+        }
+        crate::conversation::message::Message::assistant().with_tool_request(
+            id,
+            Ok(rmcp::model::CallToolRequestParams::new("delegate")
+                .with_arguments(arguments.as_object().unwrap().clone())),
+        )
+    }
+
+    fn reported(id: &str, text: &str, error: bool) -> crate::conversation::message::Message {
+        let content = vec![rmcp::model::ContentBlock::text(text.to_string())];
+        crate::conversation::message::Message::user().with_tool_response(
+            id,
+            Ok(if error {
+                rmcp::model::CallToolResult::error(content)
+            } else {
+                rmcp::model::CallToolResult::success(content)
+            }),
+        )
+    }
+
+    fn presented(id: &str) -> crate::conversation::message::Message {
+        crate::conversation::message::Message::assistant().with_tool_request(
+            id,
+            Ok(
+                rmcp::model::CallToolRequestParams::new(PRESENT_PLAN_TOOL_NAME).with_arguments(
+                    serde_json::json!({"plan": "1. x"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            ),
+        )
+    }
+
+    #[test]
+    fn the_approval_knows_whether_the_plan_was_reviewed_and_what_was_found() {
+        let conversation = |messages: Vec<crate::conversation::message::Message>| {
+            Conversation::new_unvalidated(messages)
+        };
+        // Research by a subagent is not a review.
+        let researched = conversation(vec![
+            delegated("r", "Find where the loader reads its config", None),
+            reported("r", "config.rs", false),
+            presented("p1"),
+        ]);
+        assert_eq!(review_of_latest_plan(&researched), PlanReview::None);
+
+        let reviewed = conversation(vec![
+            delegated("v", "Review this plan: 1. x", Some("reviewer-model")),
+            reported(
+                "v",
+                "1. The rollback misses the cache.\n2. x is unverified.\n\n**Findings: 2**",
+                false,
+            ),
+            presented("p1"),
+        ]);
+        assert_eq!(
+            review_of_latest_plan(&reviewed),
+            PlanReview::By {
+                model: Some("reviewer-model".to_string()),
+                findings: Some(2)
+            }
+        );
+
+        // A review that failed did not run; one without a count ran all the same.
+        let failed = conversation(vec![
+            delegated("v", "review this plan", None),
+            reported("v", "Error: the subagent could not start", true),
+            presented("p1"),
+        ]);
+        assert_eq!(review_of_latest_plan(&failed), PlanReview::None);
+        let uncounted = conversation(vec![
+            delegated("v", "Review this plan", None),
+            reported("v", "Looks sound.", false),
+            presented("p1"),
+        ]);
+        assert_eq!(
+            review_of_latest_plan(&uncounted),
+            PlanReview::By {
+                model: None,
+                findings: None
+            }
+        );
+
+        // A review run in the background reports in the message that delivers its output.
+        let mut meta = rmcp::model::MetaObject::new();
+        meta.0.insert(
+            "subagent_session_id".to_string(),
+            serde_json::json!("sub-1"),
+        );
+        let started = crate::conversation::message::Message::user().with_tool_response(
+            "v",
+            Ok(
+                rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+                    "Delegated to subagent sub-1".to_string(),
+                )])
+                .with_meta(Some(meta)),
+            ),
+        );
+        let waiting = conversation(vec![
+            delegated("v", "Review this plan:\n1. x", None),
+            started.clone(),
+            presented("p1"),
+        ]);
+        assert_eq!(review_of_latest_plan(&waiting), PlanReview::None);
+        let delivered = crate::conversation::message::Message::user().with_text(
+            r#"Subagent sub-1 completed: {"summary":"1. x is unverified.\n\nFindings: 1"}"#,
+        );
+        let background = conversation(vec![
+            delegated("v", "Review this plan:\n1. x", None),
+            started,
+            delivered,
+            presented("p1"),
+        ]);
+        assert_eq!(
+            review_of_latest_plan(&background),
+            PlanReview::By {
+                model: None,
+                findings: Some(1)
+            }
+        );
+
+        // Once a plan is answered, the next one needs its own review.
+        let revised = conversation(vec![
+            delegated("v", "Review this plan", None),
+            reported("v", "Findings: 0", false),
+            presented("p1"),
+            reported("p1", PLAN_DECLINED, true),
+            presented("p2"),
+        ]);
+        assert_eq!(review_of_latest_plan(&revised), PlanReview::None);
+    }
     use tempfile::TempDir;
 
     async fn fixture(

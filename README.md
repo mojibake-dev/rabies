@@ -57,7 +57,9 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     undone, rollbacks that wouldn't work. Subagents of a planning session are only
     told to report what they find. `RABIES_PLAN_REVIEW_MODEL` (and
     `RABIES_PLAN_REVIEW_PROVIDER`) names the reviewer's model, so a second model
-    reads the plan.
+    reads the plan. Reviewing is the agent's step to take, so the approval says
+    whether it did: "Reviewed by <model>: N findings", from the review's report in
+    the conversation, or "No review ran before this plan".
   - `RABIES_PLAN_MODEL` plans on another model, as
     [Claude Code's `opusplan`](https://code.claude.com/docs/en/model-config#opusplan-model-setting)
     plans on Opus and carries the plan out on Sonnet. Nothing stored changes: plan

@@ -2156,7 +2156,23 @@ impl CliSession {
                                             .provider(&self.session_id)
                                             .await?
                                             .manages_own_context();
-                                        match prompt_plan_approval(&confirmation_request, return_mode, can_clear)? {
+                                        // The session's own record, which holds what only the
+                                        // model saw, such as a subagent's delivered report.
+                                        let recorded = sessions
+                                            .get_session(&self.session_id, true)
+                                            .await
+                                            .ok()
+                                            .and_then(|session| session.conversation)
+                                            .unwrap_or_else(|| self.messages.clone());
+                                        let review = plan_review_line(
+                                            goose::agents::platform_extensions::plan::review_of_latest_plan(&recorded),
+                                            self.services
+                                                .model_config_for_session(&self.session_id)
+                                                .await
+                                                .ok()
+                                                .map(|config| config.model_name),
+                                        );
+                                        match prompt_plan_approval(&confirmation_request, return_mode, can_clear, &review)? {
                                             PlanAnswer::Yes { mode, clear, plan } => {
                                                 if clear {
                                                     // Declined, so the turn stops at the call's answer;
@@ -3565,16 +3581,44 @@ fn plan_choices(
 /// rabies: shows a presented plan as markdown and asks whether to carry it out, the way
 /// approving any tool call would, but saying what approving means. The plan may be edited
 /// in the editor first, as in Claude Code; what comes back is the plan as approved.
+/// rabies: what the approval says of the plan's review: who reviewed it and what they
+/// found, or that no review ran, since reviewing is the model's step to take. A review
+/// whose call named no model ran on the plan model while planning, or the session's.
+fn plan_review_line(
+    review: goose::agents::platform_extensions::plan::PlanReview,
+    session_model: Option<String>,
+) -> console::StyledObject<String> {
+    use goose::agents::platform_extensions::plan::PlanReview;
+    match review {
+        PlanReview::None => console::style("No review ran before this plan".to_string()).yellow(),
+        PlanReview::By { model, findings } => {
+            let model = model
+                .or_else(goose::model_config::plan_model)
+                .or(session_model)
+                .unwrap_or_else(|| "a subagent".to_string());
+            let found = match findings {
+                Some(0) => ": no findings".to_string(),
+                Some(1) => ": 1 finding".to_string(),
+                Some(n) => format!(": {n} findings"),
+                None => String::new(),
+            };
+            console::style(format!("Reviewed by {model}{found}")).dim()
+        }
+    }
+}
+
 fn prompt_plan_approval(
     request: &ToolConfirmationRequest,
     return_mode: GooseMode,
     can_clear: bool,
+    review: &console::StyledObject<String>,
 ) -> Result<PlanAnswer> {
     let mut plan = presented_plan(request).to_string();
     loop {
         output::hide_thinking();
         output::emit_attention_bell();
         output::render_plan(&plan);
+        println!("  {review}");
         settle_keys();
         let mut select = cliclack::select("Carry out this plan?");
         for (choice, label, hint) in plan_choices(return_mode, can_clear) {
@@ -4242,6 +4286,46 @@ fn build_switched_model_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plan_approval_says_who_reviewed_the_plan_and_what_they_found() {
+        use goose::agents::platform_extensions::plan::PlanReview;
+        let line = |review| {
+            console::strip_ansi_codes(
+                &plan_review_line(review, Some("session-model".into())).to_string(),
+            )
+            .to_string()
+        };
+        assert_eq!(line(PlanReview::None), "No review ran before this plan");
+        assert_eq!(
+            line(PlanReview::By {
+                model: Some("reviewer".into()),
+                findings: Some(2)
+            }),
+            "Reviewed by reviewer: 2 findings"
+        );
+        assert_eq!(
+            line(PlanReview::By {
+                model: Some("reviewer".into()),
+                findings: Some(1)
+            }),
+            "Reviewed by reviewer: 1 finding"
+        );
+        assert_eq!(
+            line(PlanReview::By {
+                model: Some("reviewer".into()),
+                findings: Some(0)
+            }),
+            "Reviewed by reviewer: no findings"
+        );
+        assert_eq!(
+            line(PlanReview::By {
+                model: Some("reviewer".into()),
+                findings: None
+            }),
+            "Reviewed by reviewer"
+        );
+    }
     use goose::agents::extension::Envs;
     use goose::config::ExtensionConfig;
     use goose::conversation::message::MessageErrorKind;

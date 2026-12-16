@@ -79,6 +79,10 @@ function decide(body) {
     if (called('final_output')) return say('done');
     log(`subagent ${id} task="${task.split('\n')[0]}" input=${input ? JSON.stringify(input.replace(/\n+/g, ' | ')) : 'none'} delegate=${!!tool('delegate')} orchestrate=${!!tool('orchestrate')}`);
     if (task.includes('give up')) return say('I give up.');
+    // A plan's reviewer reports what it found, ending with the count.
+    if (task.startsWith('Review this plan')) {
+      return call(tool('final_output'), { summary: '1. The plan never names which NOTES.md.\n2. Nothing checks the line was written.\n\nFindings: 2' });
+    }
     if (task.startsWith('WT')) {
       if (task.includes('change nothing')) return call(tool('final_output'), { summary: 'changed nothing' });
       const file = task.split(' ')[2];
@@ -437,6 +441,18 @@ function decide(body) {
     ]);
   }
 
+  // `run review`: the plan is reviewed by a subagent, then presented; `run unreviewed`
+  // presents it without a review. The approval says which happened.
+  if (first.includes('run review') || first.includes('run unreviewed')) {
+    const plan = '1. Add a line to NOTES.md.\n2. Say it is done.';
+    const steps = first.includes('run review')
+      ? [
+          () => call(tool('delegate'), { instructions: `Review this plan:\n${plan}` }),
+          () => call(tool('present_plan'), { plan }),
+        ]
+      : [() => call(tool('present_plan'), { plan })];
+    return script('REVIEW', steps);
+  }
   if (first.includes('run plan')) {
     // Each step logs what rabies answered to the step before it.
     const steps = [
