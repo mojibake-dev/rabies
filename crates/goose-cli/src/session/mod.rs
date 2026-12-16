@@ -2336,7 +2336,7 @@ impl CliSession {
                             );
                         }
                         Some(Ok(AgentEvent::HistoryReplaced(updated_conversation))) => {
-                            output_limit.reset();
+                            output_limit.forget();
                             self.messages = updated_conversation;
                         }
                         Some(Err(e)) => {
@@ -2461,6 +2461,7 @@ impl CliSession {
 
         if !is_json_mode && !is_stream_json_mode {
             output::flush_markdown_buffer_current_theme(&mut markdown_buffer);
+            output::print_standing_warning(&output_limit);
         }
 
         if is_json_mode {
@@ -2844,6 +2845,7 @@ impl CliSession {
             }
         }
 
+        output::print_standing_warning(&output_limit);
         println!();
     }
 

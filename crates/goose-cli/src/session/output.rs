@@ -285,7 +285,18 @@ fn is_final_output_request(req: &ToolRequest) -> bool {
 }
 
 pub fn render_message(message: &Message, debug: bool) {
-    render_message_with_state(message, debug, &mut OutputTokenLimitTracker::default());
+    let mut output_limit = OutputTokenLimitTracker::default();
+    render_message_with_state(message, debug, &mut output_limit);
+    print_standing_warning(&output_limit);
+}
+
+/// rabies: the output-limit warning of a turn or a transcript, printed once at
+/// its end: the last reply the limit cut, when no later reply resumed it.
+pub fn print_standing_warning(output_limit: &OutputTokenLimitTracker) {
+    if let Some(limit) = output_limit.standing() {
+        println!("\n{}", warning(output_token_limit_warning(limit)));
+    }
+    let _ = std::io::stdout().flush();
 }
 
 pub fn render_message_with_state(
@@ -293,7 +304,7 @@ pub fn render_message_with_state(
     debug: bool,
     output_limit: &mut OutputTokenLimitTracker,
 ) {
-    let limit = output_limit.observe(message);
+    output_limit.observe(message);
     if !message.is_user_visible() {
         return;
     }
@@ -351,9 +362,6 @@ pub fn render_message_with_state(
         }
     }
 
-    if let Some(limit) = limit {
-        println!("\n{}", warning(output_token_limit_warning(limit)));
-    }
     let _ = std::io::stdout().flush();
 }
 
@@ -366,7 +374,7 @@ pub fn render_message_streaming(
     output_limit: &mut OutputTokenLimitTracker,
     debug: bool,
 ) {
-    let limit = output_limit.observe(message);
+    output_limit.observe(message);
     if !message.is_user_visible() {
         return;
     }
@@ -453,10 +461,6 @@ pub fn render_message_streaming(
         }
     }
 
-    if let Some(limit) = limit {
-        flush_markdown_buffer(buffer, theme);
-        println!("\n{}", warning(output_token_limit_warning(limit)));
-    }
     let _ = std::io::stdout().flush();
 }
 
