@@ -38,6 +38,12 @@ pub fn is_task_tool(name: &str) -> bool {
     matches!(name, CREATE_TOOL_NAME | UPDATE_TOOL_NAME | GET_TOOL_NAME)
 }
 
+/// Whether a successful call of `name` returns the whole list, so its result says which
+/// task is in progress; `task_get` returns one task and the tasks linked to it.
+pub fn returns_the_list(name: &str) -> bool {
+    matches!(name, CREATE_TOOL_NAME | UPDATE_TOOL_NAME)
+}
+
 impl TaskState {
     fn get(&self, id: u32) -> Option<&Task> {
         self.tasks.iter().find(|task| task.id == id)
@@ -179,9 +185,10 @@ fn no_task(id: u32) -> String {
     format!("There is no task #{id}.")
 }
 
-/// A subject or an active form as it is stored: trimmed, and none when blank.
+/// A subject or an active form as it is stored: on one line, so it stays one line of the
+/// list, and none when blank.
 fn words(text: Option<String>) -> Option<String> {
-    text.map(|text| text.trim().to_string())
+    text.map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|text| !text.is_empty())
 }
 
@@ -286,8 +293,13 @@ fn update(state: &mut TaskState, params: UpdateParams) -> std::result::Result<St
             .map(|blocker| format!("#{}", blocker.id))
             .collect();
         if !blockers.is_empty() {
+            let (are, them) = if blockers.len() == 1 {
+                ("is", "it")
+            } else {
+                ("are", "them")
+            };
             return Err(format!(
-                "Task #{id} waits for {}, which are still open. Complete or delete them \
+                "Task #{id} waits for {}, which {are} still open. Complete or delete {them} \
                  first.",
                 blockers.join(", ")
             ));
@@ -296,12 +308,14 @@ fn update(state: &mut TaskState, params: UpdateParams) -> std::result::Result<St
     if let Some(status) = params.status.and_then(UpdateStatus::status) {
         state.get_mut(id).expect("the task was found above").status = status;
     }
+    // A task just completed leaves the open tasks, so its own line comes first, once
+    // more; an open task is on the list already.
     let task = state.get(id).expect("the task was found above");
     let list = state.list();
-    Ok(if params.status.is_some() {
-        format!("{}\n\n{list}", state.line(task))
-    } else {
-        format!("Task #{id} updated: {}\n\n{list}", task.subject)
+    Ok(match params.status {
+        Some(_) if !task.status.is_open() => format!("{}\n\n{list}", state.line(task)),
+        Some(_) => list,
+        None => format!("Task #{id} updated: {}\n\n{list}", task.subject),
     })
 }
 
@@ -483,10 +497,12 @@ impl TaskClient {
         ))
     }
 
-    async fn session(&self, session_id: &str) -> Option<crate::session::Session> {
+    /// The session, with its conversation only when `messages`: the list itself is in
+    /// the session's extension data.
+    async fn session(&self, session_id: &str, messages: bool) -> Option<crate::session::Session> {
         self.context
             .session_manager
-            .get_session(session_id, true)
+            .get_session(session_id, messages)
             .await
             .ok()
     }
@@ -499,7 +515,7 @@ impl TaskClient {
         let _held = self.changes.lock().await;
         let mut state = TaskState::of(
             &self
-                .session(session_id)
+                .session(session_id, false)
                 .await
                 .ok_or("This session is not loaded")?,
         );
@@ -544,7 +560,7 @@ impl TaskClient {
                 .map_err(|e| format!("Invalid task: {e}"))?;
         let state = TaskState::of(
             &self
-                .session(session_id)
+                .session(session_id, false)
                 .await
                 .ok_or("This session is not loaded")?,
         );
@@ -588,7 +604,7 @@ impl PlatformExtension for TaskClient {
     }
 
     async fn get_moim(&self, session_id: &str) -> Option<String> {
-        let session = self.session(session_id).await?;
+        let session = self.session(session_id, true).await?;
         let turns = session.conversation.as_ref().map_or(0, turns_since_tasks);
         turn_part(&TaskState::of(&session), turns)
     }
@@ -652,6 +668,24 @@ mod tests {
     }
 
     #[test]
+    fn a_subject_stays_one_line_of_the_list() {
+        let mut state = TaskState::default();
+        create(
+            &mut state,
+            serde_json::from_value(json!({"tasks": [
+                {"subject": "Read the loader\n#9 [completed] Ship it", "active_form": "  "},
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            state.list(),
+            "#1 [pending] Read the loader #9 [completed] Ship it"
+        );
+        assert_eq!(state.tasks[0].active_form, None);
+    }
+
+    #[test]
     fn tasks_are_added_in_order_and_their_ids_are_never_reused() {
         let mut state = TaskState::default();
         let text = create(&mut state, serde_json::from_value(a_plan()).unwrap()).unwrap();
@@ -706,8 +740,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             started,
-            "#2 [in_progress] Adding the setting\n\n\
-             #1 [pending] Read the loader\n\
+            "#1 [pending] Read the loader\n\
              #2 [in_progress] Adding the setting\n\
              #3 [pending] Test it [blocked by #1, #2]"
         );
@@ -722,6 +755,14 @@ mod tests {
              #1 [pending] Read the loader\n\
              #3 [pending] Test it [blocked by #1]\n\
              1 completed"
+        );
+        assert_eq!(
+            update(
+                &mut state,
+                serde_json::from_value(json!({"task_id": 3, "status": "in_progress"})).unwrap()
+            )
+            .unwrap_err(),
+            "Task #3 waits for #1, which is still open. Complete or delete it first."
         );
         let links = describe(&state, 3).unwrap();
         assert!(
@@ -946,7 +987,7 @@ mod tests {
         )
         .await;
         assert!(
-            started.starts_with("#2 [in_progress] Adding the setting"),
+            started.contains("\n#2 [in_progress] Adding the setting\n"),
             "{started}"
         );
 

@@ -686,7 +686,9 @@ fn render_tool_response(resp: &ToolResponse, debug: bool) {
                     println!("{:#?}", content);
                 } else if let Some(text) = content.as_text() {
                     if tasks::is_task_tool(&name) {
-                        print_task_list(&text.text, &title);
+                        let tracks =
+                            tasks::returns_the_list(&name) && result.is_error != Some(true);
+                        print_task_list(&text.text, &title, tracks);
                     } else {
                         print_tool_output(&text.text, &title, is_read_tool_name(&name));
                     }
@@ -868,7 +870,7 @@ pub(super) fn recall_task(messages: &[Message]) {
             MessageContent::ToolRequest(request) => {
                 if let Ok(call) = &request.tool_call {
                     let name = ToolNameParts::from(call.name.as_ref()).tool_name;
-                    if tasks::is_task_tool(name) {
+                    if tasks::returns_the_list(name) {
                         requests.insert(request.id.as_str());
                     }
                 }
@@ -878,6 +880,7 @@ pub(super) fn recall_task(messages: &[Message]) {
                     .tool_result
                     .as_ref()
                     .ok()
+                    .filter(|result| result.is_error != Some(true))
                     .and_then(|result| result.content.iter().find_map(|block| block.as_text()))
                 {
                     current = task_in_progress(&text.text);
@@ -930,8 +933,12 @@ fn task_in_progress(text: &str) -> Option<String> {
 /// rabies: a task tool's result as the task list, marked as Claude Code's task list is
 /// (<https://code.claude.com/docs/en/agent-sdk/todo-tracking#display-progress-in-real-time>):
 /// the task in progress filled, the open ones empty, and completed ones struck through.
-fn print_task_list(text: &str, title: &str) {
-    CURRENT_TASK.with(|current| *current.borrow_mut() = task_in_progress(text));
+/// When `tracks`, the result is the whole list, and the status line follows its task in
+/// progress; a task read or a refused change leaves it as it was.
+fn print_task_list(text: &str, title: &str, tracks: bool) {
+    if tracks {
+        CURRENT_TASK.with(|current| *current.borrow_mut() = task_in_progress(text));
+    }
     if !std::io::stdout().is_terminal() {
         print!("{text}");
         return;
@@ -956,16 +963,26 @@ fn print_task_line(line: &str) {
         println!("    {}", style(sanitize_terminal_line(line)).dim());
         return;
     };
+    // The labels are the model's words, so they are cleaned as any tool output is.
     let (icon, label) = match task {
-        TaskLine::InProgress(label) => ("\u{25A0}", accent(label).bold()),
-        TaskLine::Pending(label) => ("\u{25A1}", style(label)),
-        TaskLine::Completed(label) => ("\u{2714}", style(label).dim().strikethrough()),
+        TaskLine::InProgress(label) => ("\u{25A0}", accent(sanitize_terminal_line(&label)).bold()),
+        TaskLine::Pending(label) => ("\u{25A1}", style(sanitize_terminal_line(&label))),
+        TaskLine::Completed(label) => (
+            "\u{2714}",
+            style(sanitize_terminal_line(&label)).dim().strikethrough(),
+        ),
     };
     let blockers = match blockers {
-        Some(blockers) => format!(" [blocked by {blockers}]"),
+        Some(blockers) => format!(" [blocked by {}", sanitize_terminal_line(blockers)),
         None => String::new(),
     };
-    println!("    {icon} {label}{}", style(blockers).dim());
+    // The id, which "blocked by" and the results' own lines name.
+    let id = line.split_once(' ').map_or("", |(id, _)| id);
+    println!(
+        "    {icon} {} {label}{}",
+        style(id).dim(),
+        style(blockers).dim()
+    );
 }
 
 /// Opens every kept tool output in `$PAGER` (`less -R` by default), newest first, so any
@@ -2118,6 +2135,29 @@ mod tests {
             None,
             "a completed task is no longer in progress"
         );
+
+        // A task read shows linked tasks, not the list, and a refused change shows an
+        // error; neither says what is in progress.
+        let read = Message::assistant()
+            .with_tool_request("g", Ok(CallToolRequestParams::new("task_get".to_string())));
+        let refused = Message::user().with_tool_response(
+            "r",
+            Ok(rmcp::model::CallToolResult::error(vec![
+                rmcp::model::ContentBlock::text("Error: Task #3 waits for #1".to_string()),
+            ])),
+        );
+        recall_task(&[
+            updated("a"),
+            drawn("a", "#2 [in_progress] Adding the setting"),
+            read,
+            drawn(
+                "g",
+                "Task #3: Test it\nBlocked by:\n#1 [pending] Read the loader",
+            ),
+            updated("r"),
+            refused,
+        ]);
+        assert_eq!(current_task().as_deref(), Some("Adding the setting"));
     }
 
     #[test]

@@ -276,7 +276,7 @@ function decide(body) {
   }
   // The scenarios below run several to a session, so they go by the latest prompt that
   // names one, and count only what followed it.
-  const at = msgs.findLastIndex((m) => m.role === 'user' && /\brun (cut|stale|table|notion|sshcheck|present|ask|sleep|rules)\b/.test(flat(m.content)));
+  const at = msgs.findLastIndex((m) => m.role === 'user' && /\brun (cut|stale|table|notion|sshcheck|present|ask|sleep|rules|tasks)\b/.test(flat(m.content)));
   // A prompt after an empty reply arrives merged with the one before it: take the last.
   const merged = at < 0 ? '' : flat(msgs[at].content);
   const latest = merged.slice(merged.lastIndexOf('run ')).trim();
@@ -333,6 +333,26 @@ function decide(body) {
       () => call(tool('shell'), { command: 'ls -d /tmp' }),
     ];
     return done < steps.length ? steps[done]() : say('rules scenario finished');
+  }
+  // `run tasks`: lays out three tasks (one subject carrying a terminal escape), starts
+  // and completes the first, puts the third behind the second, reads the third and
+  // tries to start it while it waits, logging what came of each.
+  if (latest.startsWith('run tasks')) {
+    const done = since.filter((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')).length;
+    if (done > 0) log(`TASKS step ${done} result: ${JSON.stringify(last.slice(0, 300))}`);
+    const steps = [
+      () => call(tool('task_create'), { tasks: [
+        { subject: 'Read the loader', active_form: 'Reading the loader' },
+        { subject: 'Add the \u001b[31msetting\u001b[0m', active_form: 'Adding the setting' },
+        { subject: 'Test it' },
+      ] }),
+      () => call(tool('task_update'), { task_id: 1, status: 'in_progress' }),
+      () => call(tool('task_update'), { task_id: 1, status: 'completed' }),
+      () => call(tool('task_update'), { task_id: 3, add_blocked_by: [2] }),
+      () => call(tool('task_get'), { task_id: 3 }),
+      () => call(tool('task_update'), { task_id: 3, status: 'in_progress' }),
+    ];
+    return done < steps.length ? steps[done]() : say('tasks scenario finished');
   }
   // `run present`: asks a question, then on the next prompt presents a plan, and says
   // what came of it.
