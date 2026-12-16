@@ -27,6 +27,9 @@ pub struct ElicitationInput {
 enum SelectChoice {
     Value(String),
     Skip,
+    /// rabies: the answer in the user's own words, typed into the list
+    /// ([`goose::agents::platform_extensions::plan::OWN_ANSWER`]).
+    WriteIn,
 }
 
 struct SingleSelect<'a> {
@@ -34,6 +37,8 @@ struct SingleSelect<'a> {
     description: Option<&'a str>,
     options: Vec<(SelectChoice, String)>,
     initial_value: Option<SelectChoice>,
+    /// rabies: a field of free text, drawn as the one row that takes it.
+    text_only: bool,
 }
 
 pub async fn collect_pending_input(
@@ -140,7 +145,15 @@ fn collect_elicitation_input_inner(
     cancel_token: &CancellationToken,
     require_fresh_input: bool,
 ) -> io::Result<ElicitationInput> {
-    term.write_line(&format!("\nRequested by: {}", display_field(requester)))?;
+    // rabies: Lyssa's own questions (the plan tool's) are drawn as Claude Code draws its
+    // questions: no introduction, no field name, and typed into the list. An extension's
+    // form says who asks and names its fields, as goose draws it.
+    let ours = requester == goose::agents::platform_extensions::plan::EXTENSION_NAME;
+    if ours {
+        term.write_line("")?;
+    } else {
+        term.write_line(&format!("\nRequested by: {}", display_field(requester)))?;
+    }
     if !message.is_empty() {
         let message = sanitize_prompt_line(message).replace('\t', " ");
         let message = terminal::form_text(&message, term.size().1);
@@ -155,8 +168,8 @@ fn collect_elicitation_input_inner(
     let properties = schema.get("properties").and_then(|p| p.as_object());
 
     if io::stdin().is_terminal() && io::stderr().is_terminal() {
-        if let Some(select) = single_select(schema) {
-            return prompt_single_select(select, cancel_token);
+        if let Some(select) = single_select(schema, ours) {
+            return prompt_single_select(select, ours && !message.is_empty(), cancel_token);
         }
     }
 
@@ -282,7 +295,9 @@ fn collect_elicitation_input_inner(
     })
 }
 
-fn single_select(schema: &Value) -> Option<SingleSelect<'_>> {
+/// `ours`: a question of Lyssa's own, whose answer in the user's own words, or a field of
+/// free text, is typed into the list.
+fn single_select(schema: &Value, ours: bool) -> Option<SingleSelect<'_>> {
     let properties = schema.get("properties")?.as_object()?;
     if properties.len() != 1 {
         return None;
@@ -297,12 +312,17 @@ fn single_select(schema: &Value) -> Option<SingleSelect<'_>> {
                 .map(|option| {
                     let value = option.get("const")?.as_str()?;
                     let label = option.get("title").and_then(Value::as_str).unwrap_or(value);
-                    Some((SelectChoice::Value(value.to_string()), label.to_string()))
+                    let choice =
+                        if ours && value == goose::agents::platform_extensions::plan::OWN_ANSWER {
+                            SelectChoice::WriteIn
+                        } else {
+                            SelectChoice::Value(value.to_string())
+                        };
+                    Some((choice, label.to_string()))
                 })
                 .collect::<Option<_>>()?
-        } else {
-            field_schema
-                .get("enum")?
+        } else if let Some(values) = field_schema.get("enum") {
+            values
                 .as_array()?
                 .iter()
                 .map(|value| {
@@ -310,7 +330,24 @@ fn single_select(schema: &Value) -> Option<SingleSelect<'_>> {
                     Some((SelectChoice::Value(value.to_string()), value.to_string()))
                 })
                 .collect::<Option<_>>()?
+        } else if ours
+            && field_schema
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("string")
+                == "string"
+            && field_schema.get("format").is_none()
+        {
+            // rabies: a field of free text is typed into the row, as an answer in the
+            // user's own words is.
+            let placeholder = description.unwrap_or("Type your answer");
+            vec![(SelectChoice::WriteIn, placeholder.to_string())]
+        } else {
+            return None;
         };
+    let text_only = options
+        .iter()
+        .all(|(choice, _)| *choice == SelectChoice::WriteIn);
 
     if options.is_empty() {
         return None;
@@ -332,7 +369,12 @@ fn single_select(schema: &Value) -> Option<SingleSelect<'_>> {
 
     let initial_value = if !is_required && default_value.is_none() {
         options.push((SelectChoice::Skip, "Skip".to_string()));
-        Some(SelectChoice::Skip)
+        // A field of free text opens on its row, ready to type into.
+        Some(if text_only {
+            SelectChoice::WriteIn
+        } else {
+            SelectChoice::Skip
+        })
     } else {
         default_value
     };
@@ -342,11 +384,15 @@ fn single_select(schema: &Value) -> Option<SingleSelect<'_>> {
         description,
         options,
         initial_value,
+        text_only,
     })
 }
 
+/// `asked`: the request's message, shown above, says what is asked, so the field's bare
+/// name adds nothing and is left out.
 fn prompt_single_select(
     select: SingleSelect<'_>,
+    asked: bool,
     cancel_token: &CancellationToken,
 ) -> io::Result<ElicitationInput> {
     let labels: Vec<_> = select
@@ -356,11 +402,14 @@ fn prompt_single_select(
         .collect();
     let labels: Vec<_> = labels.iter().map(String::as_str).collect();
     let label = match select.description {
+        // A text field's description is its row's placeholder.
+        Some(_) if asked && select.text_only => String::new(),
         Some(desc) => format!(
             "{} ({})",
             display_field(select.field_name),
             display_field(desc)
         ),
+        None if asked => String::new(),
         None => display_field(select.field_name),
     };
     let initial_index = select
@@ -373,20 +422,33 @@ fn prompt_single_select(
         })
         .unwrap_or(0);
 
-    match terminal::choose(&label, &labels, initial_index, &[], cancel_token)?
-        .map(|index| &select.options[index].0)
-    {
-        Some(SelectChoice::Value(value)) => Ok(ElicitationInput {
-            action: ElicitationAction::Accept,
-            user_data: HashMap::from([(
-                select.field_name.to_string(),
-                Value::String(value.clone()),
-            )]),
-        }),
-        Some(SelectChoice::Skip) => Ok(ElicitationInput {
-            action: ElicitationAction::Accept,
-            user_data: HashMap::new(),
-        }),
+    let write_in = select
+        .options
+        .iter()
+        .position(|(value, _)| *value == SelectChoice::WriteIn);
+    let answer = |value: String| ElicitationInput {
+        action: ElicitationAction::Accept,
+        user_data: HashMap::from([(select.field_name.to_string(), Value::String(value))]),
+    };
+    match terminal::pick(&label, &labels, initial_index, &[], write_in, cancel_token)? {
+        Some(terminal::Picked::Wrote(text)) => Ok(answer(text)),
+        Some(terminal::Picked::Row(index)) => match &select.options[index].0 {
+            SelectChoice::Value(value) => Ok(answer(value.clone())),
+            // Nothing typed into a field of free text leaves it unanswered.
+            SelectChoice::WriteIn if select.text_only => Ok(ElicitationInput {
+                action: ElicitationAction::Accept,
+                user_data: HashMap::new(),
+            }),
+            // A terminal that can't type into the list sends the choice, and the
+            // question comes back for text.
+            SelectChoice::WriteIn => Ok(answer(
+                goose::agents::platform_extensions::plan::OWN_ANSWER.to_string(),
+            )),
+            SelectChoice::Skip => Ok(ElicitationInput {
+                action: ElicitationAction::Accept,
+                user_data: HashMap::new(),
+            }),
+        },
         None => Ok(cancelled_input()),
     }
 }
@@ -736,6 +798,39 @@ mod tests {
     }
 
     #[test]
+    fn our_questions_take_answers_typed_into_the_list_and_extension_forms_do_not() {
+        let own = goose::agents::platform_extensions::plan::OWN_ANSWER;
+        let asked = serde_json::json!({
+            "type": "object",
+            "properties": {"answer": {"type": "string", "oneOf": [
+                {"const": "Keep", "title": "Keep"},
+                {"const": own, "title": "Something else (in my own words)"},
+            ]}},
+            "required": ["answer"],
+        });
+        let ours = single_select(&asked, true).unwrap();
+        assert_eq!(ours.options[1].0, SelectChoice::WriteIn);
+        let theirs = single_select(&asked, false).unwrap();
+        assert_eq!(theirs.options[1].0, SelectChoice::Value(own.to_string()));
+
+        let open = serde_json::json!({
+            "type": "object",
+            "properties": {"answer": {"type": "string", "description": "Type your answer"}},
+        });
+        let ours = single_select(&open, true).unwrap();
+        assert!(ours.text_only);
+        assert_eq!(
+            ours.options,
+            [
+                (SelectChoice::WriteIn, "Type your answer".to_string()),
+                (SelectChoice::Skip, "Skip".to_string()),
+            ]
+        );
+        assert_eq!(ours.initial_value, Some(SelectChoice::WriteIn));
+        assert!(single_select(&open, false).is_none());
+    }
+
+    #[test]
     fn builds_required_enum_select_with_default() {
         let schema = json!({
             "type": "object",
@@ -749,7 +844,7 @@ mod tests {
             "required": ["color"]
         });
 
-        let select = single_select(&schema).unwrap();
+        let select = single_select(&schema, false).unwrap();
 
         assert_eq!(select.field_name, "color");
         assert_eq!(
@@ -777,7 +872,7 @@ mod tests {
             }
         });
 
-        let select = single_select(&schema).unwrap();
+        let select = single_select(&schema, false).unwrap();
 
         assert_eq!(select.initial_value, Some(SelectChoice::Skip));
         assert_eq!(select.options.last().unwrap().0, SelectChoice::Skip);
@@ -802,7 +897,7 @@ mod tests {
             "required": ["size"]
         });
 
-        let select = single_select(&schema).unwrap();
+        let select = single_select(&schema, false).unwrap();
 
         assert_eq!(select.options[0].0, SelectChoice::Value("s".to_string()));
         assert_eq!(select.options[0].1, "Small");
@@ -827,6 +922,6 @@ mod tests {
         }
     }); "oneOf branch without const")]
     fn unsupported_schema_does_not_build_select(schema: Value) {
-        assert!(single_select(&schema).is_none());
+        assert!(single_select(&schema, false).is_none());
     }
 }

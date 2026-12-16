@@ -638,8 +638,11 @@ fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
             // rabies: a task tool's result draws the task list; a request header would
             // only say again what it draws.
             name if tasks::is_task_tool(name) => {}
-            // rabies: the approval prompt shows the plan, as markdown.
-            "load" | goose::agents::platform_extensions::plan::PRESENT_PLAN_TOOL_NAME => {}
+            // rabies: the approval prompt shows the plan, as markdown, and the question
+            // picker shows the questions.
+            "load"
+            | goose::agents::platform_extensions::plan::PRESENT_PLAN_TOOL_NAME
+            | goose::agents::platform_extensions::plan::ASK_TOOL_NAME => {}
             _ => render_default_request(call, debug),
         },
         Err(e) => print_markdown(&e.to_string(), theme),
@@ -685,7 +688,12 @@ fn render_tool_response(resp: &ToolResponse, debug: bool) {
                 if debug {
                     println!("{:#?}", content);
                 } else if let Some(text) = content.as_text() {
-                    if tasks::is_task_tool(&name) {
+                    if name == goose::agents::platform_extensions::plan::ASK_TOOL_NAME
+                        && std::io::stdout().is_terminal()
+                    {
+                        // rabies: the answers show under their questions already.
+                        keep_output(&title, &text.text);
+                    } else if tasks::is_task_tool(&name) {
                         let tracks =
                             tasks::returns_the_list(&name) && result.is_error != Some(true);
                         print_task_result(&text.text, &title, tracks);

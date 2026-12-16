@@ -368,7 +368,9 @@ impl KeyReader {
         Some((reader, keys))
     }
 
-    /// Stops taking keys while a prompt reads them, once the thread is between reads.
+    /// Stops taking keys while a prompt reads them, once the thread is between reads, and
+    /// gives the prompt the terminal as it was: a prompt that reads a line needs it to echo
+    /// what is typed, and a prompt that reads keys sets its own mode.
     pub fn pause(&self) {
         self.flags.paused.store(true, SeqCst);
         bracketed_paste(false);
@@ -376,9 +378,11 @@ impl KeyReader {
         while !self.flags.idle.load(SeqCst) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
+        set_termios(&self.cooked);
     }
 
     pub fn resume(&self) {
+        set_termios(&key_at_a_time(&self.cooked));
         bracketed_paste(true);
         self.flags.paused.store(false, SeqCst);
     }

@@ -38,8 +38,10 @@ pub const ENTER_PLAN_TOOL_NAME: &str = "enter_plan_mode";
 pub const ASK_TOOL_NAME: &str = "ask_user";
 /// How long a question waits for its answer: the user may have stepped away.
 const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
-/// The choice that asks for the answer in the user's own words.
-const OWN_ANSWER: &str = "__own_answer__";
+/// The choice that asks for the answer in the user's own words. A client that can type
+/// into the list makes it a text field and sends what is typed as the answer; one that
+/// can't sends this choice, and the question is asked again for text.
+pub const OWN_ANSWER: &str = "__own_answer__";
 /// What the model hears when the user declines a plan: revise it, don't stop.
 pub const PLAN_DECLINED: &str = "The user did not approve this plan. Plan mode is still on, \
     so nothing may change yet. Revise the plan using what the user says next, then present it \
@@ -229,7 +231,7 @@ fn ask_schema(question: &AskQuestion) -> Value {
     if question.options.is_empty() {
         return serde_json::json!({
             "type": "object",
-            "properties": {"answer": {"type": "string", "description": "your answer"}},
+            "properties": {"answer": {"type": "string", "description": "Type your answer"}},
         });
     }
     let mut choices: Vec<Value> = question
