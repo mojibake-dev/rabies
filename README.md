@@ -93,6 +93,21 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     processes outside the sandbox, no typing into the terminal (`TIOCSTI`), and no
     connecting to programs that run what they're sent: tmux (`TMUX` isn't passed on),
     Docker and its desktop runtimes, and the Emacs, Neovim and kitty servers.
+- **Commands that ask first, in every mode.** The sandbox keeps a command to the
+  working tree, but it can't see into another machine, so some commands ask in auto
+  mode too, and plan mode refuses the ones that can't be undone:
+  - A built-in list of steps that can't be undone: formatting, partitioning or
+    writing over a disk, destroying a pool, volume or dataset, changing an encrypted
+    volume's keys, firmware boot entries and keys, and discarding work git can't
+    bring back. Their listing and dry-run forms don't ask.
+  - Your own list, `RABIES_ASK_COMMANDS` in the config file: command names, such as
+    `ssh`, or `ssh:db1` to ask only when an argument holds `db1`.
+  - A rule holds for each command in a line (`a && b`, `$(…)`) and looks through
+    `sudo`, `env`, `nice`, `xargs`, `sh -c '…'` and `ssh host '…'`, as
+    [Claude Code's ask rules do](https://code.claude.com/docs/en/permissions#compound-commands).
+    Commands are parsed with the bash grammar
+    [Codex CLI uses for the same check](https://github.com/openai/codex/blob/main/codex-rs/shell-command/src/command_safety/is_dangerous_command.rs).
+    The question names the command and offers no "always allow".
 - **`/goal`.** `/goal <condition>` keeps the agent working across turns. After each
   turn, a separate evaluator judges the condition met, not met or impossible. The
   evaluator is a model call with no tools that sees only the transcript.

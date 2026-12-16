@@ -1,3 +1,4 @@
+pub mod command_rules;
 pub mod permission_inspector;
 pub mod permission_judge;
 pub mod permission_store;

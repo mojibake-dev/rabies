@@ -3,6 +3,7 @@ use crate::agents::provider_manager::ProviderManager;
 use crate::config::permission::PermissionLevel;
 use crate::config::{GooseMode, PermissionManager};
 use crate::conversation::message::{Message, ToolRequest};
+use crate::permission::command_rules;
 use crate::permission::permission_judge::{detect_read_only_requests, PermissionCheckResult};
 use crate::tool_inspection::{InspectionAction, InspectionResult, ToolInspector};
 use anyhow::Result;
@@ -437,8 +438,22 @@ impl ToolInspector for PermissionInspector {
                 } else {
                     None
                 };
+                // rabies: a step that can't be undone, or a command on the user's list,
+                // asks in every mode, auto too; plan mode refuses the first, since nothing
+                // changes before a plan is approved. See `command_rules`.
+                let command_asks = if tool_name == "shell" {
+                    command_rules::asks(
+                        tool_call.arguments.as_ref(),
+                        &command_rules::ask_commands(),
+                    )
+                } else {
+                    command_rules::Asks::default()
+                };
                 let action = match goose_mode {
                     _ if !writes.is_empty() && goose_mode == GooseMode::Plan => {
+                        InspectionAction::Deny
+                    }
+                    _ if !command_asks.irreversible.is_empty() && goose_mode == GooseMode::Plan => {
                         InspectionAction::Deny
                     }
                     _ if !writes.is_empty() => InspectionAction::RequireApproval(Some(format!(
@@ -448,6 +463,9 @@ impl ToolInspector for PermissionInspector {
                     // rabies: asking the user a question needs no permission in any mode.
                     _ if tool_name == crate::agents::platform_extensions::plan::ASK_TOOL_NAME => {
                         InspectionAction::Allow
+                    }
+                    _ if !command_asks.is_empty() => {
+                        InspectionAction::RequireApproval(Some(command_asks.reason()))
                     }
                     GooseMode::Plan => plan_mode_action(tool_name, self.trust(tool_name)),
                     // These two ask in every mode, so they come before auto's allow.
@@ -498,6 +516,10 @@ impl ToolInspector for PermissionInspector {
                 };
 
                 let reason = match &action {
+                    _ if !command_asks.is_empty() => {
+                        "A step that can't be undone, or one the user listed, asks in every mode"
+                            .to_string()
+                    }
                     _ if unasked_write.is_some() => {
                         "A change to what configures the shell, git, ssh or an agent asks in \
                          every mode"
@@ -747,6 +769,77 @@ mod tests {
         );
         assert_eq!(
             action(shell(serde_json::json!([])), GooseMode::Auto).await,
+            InspectionAction::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn listed_commands_ask_in_every_mode_and_plan_mode_refuses_irreversible_ones() {
+        let _guard = env_lock::lock_env([
+            ("GOOSE_ASK_COMMANDS", Some(r#"["ssh"]"#)),
+            ("RABIES_ASK_COMMANDS", None::<&str>),
+        ]);
+        let pm = Arc::new(PermissionManager::new(tempfile::tempdir().unwrap().keep()));
+        // The user's "always allow" on the shell is no way around either list.
+        pm.update_user_permission("shell", PermissionLevel::AlwaysAllow);
+        let inspector = PermissionInspector::new(
+            pm,
+            Default::default(),
+            Arc::new(crate::session::SessionManager::new(
+                tempfile::tempdir().unwrap().keep(),
+            )),
+        );
+        let action = |command: &'static str, mode| {
+            let inspector = &inspector;
+            async move {
+                let request = ToolRequest {
+                    id: "req".into(),
+                    tool_call: Ok(CallToolRequestParams::new("shell")
+                        .with_arguments(object!({ "command": command }))),
+                    metadata: None,
+                    tool_meta: None,
+                };
+                inspector
+                    .inspect(goose_test_support::TEST_SESSION_ID, &[request], &[], mode)
+                    .await
+                    .unwrap()
+                    .remove(0)
+                    .action
+            }
+        };
+        let ssh = InspectionAction::RequireApproval(Some(
+            "This command runs `ssh`, which you asked to confirm first".to_string(),
+        ));
+        let format = InspectionAction::RequireApproval(Some(
+            "Over ssh, this runs `mkfs.ext4 /dev/sdb1`, which can't be undone".to_string(),
+        ));
+        for mode in [
+            GooseMode::Auto,
+            GooseMode::Approve,
+            GooseMode::SmartApprove,
+            GooseMode::Plan,
+        ] {
+            assert_eq!(action("ssh build-host uptime", mode).await, ssh, "{mode:?}");
+        }
+        for mode in [GooseMode::Auto, GooseMode::Approve, GooseMode::SmartApprove] {
+            assert_eq!(
+                action("ssh host 'mkfs.ext4 /dev/sdb1'", mode).await,
+                InspectionAction::RequireApproval(Some(format!(
+                    "{}. This command runs `ssh`, which you asked to confirm first",
+                    match &format {
+                        InspectionAction::RequireApproval(Some(reason)) => reason,
+                        _ => unreachable!(),
+                    }
+                ))),
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            action("ssh host 'mkfs.ext4 /dev/sdb1'", GooseMode::Plan).await,
+            InspectionAction::Deny
+        );
+        assert_eq!(
+            action("ls -la", GooseMode::Auto).await,
             InspectionAction::Allow
         );
     }

@@ -276,7 +276,7 @@ function decide(body) {
   }
   // The scenarios below run several to a session, so they go by the latest prompt that
   // names one, and count only what followed it.
-  const at = msgs.findLastIndex((m) => m.role === 'user' && /\brun (cut|stale|table|notion|sshcheck|present|ask|sleep)\b/.test(flat(m.content)));
+  const at = msgs.findLastIndex((m) => m.role === 'user' && /\brun (cut|stale|table|notion|sshcheck|present|ask|sleep|rules)\b/.test(flat(m.content)));
   // A prompt after an empty reply arrives merged with the one before it: take the last.
   const merged = at < 0 ? '' : flat(msgs[at].content);
   const latest = merged.slice(merged.lastIndexOf('run ')).trim();
@@ -321,6 +321,18 @@ function decide(body) {
       () => call(tool('shell'), { command: "curl -sS -o /dev/null -w 'docs.freebsd.org %{http_code}' https://docs.freebsd.org/en/books/handbook/" }),
     ];
     return done < steps.length ? steps[done]() : say('sshcheck scenario finished');
+  }
+  // `run rules`: a command on the user's list, one on the built-in list over ssh, and one
+  // on neither, logging what came of each (the first two ask in every mode).
+  if (latest.startsWith('run rules')) {
+    const done = since.filter((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')).length;
+    if (done > 0) log(`RULES step ${done} result: ${JSON.stringify(last.slice(0, 200))}`);
+    const steps = [
+      () => call(tool('shell'), { command: 'ssh build-host uptime' }),
+      () => call(tool('shell'), { command: "echo ok && ssh build-host 'sudo mkfs.ext4 /dev/sdb1'" }),
+      () => call(tool('shell'), { command: 'ls -d /tmp' }),
+    ];
+    return done < steps.length ? steps[done]() : say('rules scenario finished');
   }
   // `run present`: asks a question, then on the next prompt presents a plan, and says
   // what came of it.

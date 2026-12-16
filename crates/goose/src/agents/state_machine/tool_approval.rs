@@ -18,7 +18,7 @@ use crate::conversation::Conversation;
 use crate::permission::Permission;
 use crate::session::Session;
 use crate::tool_inspection::{
-    get_security_finding_id_from_results, InspectionAction, ToolInspectionManager,
+    get_security_finding_id_from_results, InspectionAction, InspectionResult, ToolInspectionManager,
 };
 
 pub struct GooseToolApproval<'a> {
@@ -99,13 +99,7 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
                 if !needs_approval.contains(request.id.as_str()) {
                     return ApprovalDecision::Allow;
                 }
-                let prompt = inspection_results
-                    .iter()
-                    .find(|result| result.tool_request_id == request.id)
-                    .and_then(|result| match &result.action {
-                        InspectionAction::RequireApproval(Some(message)) => Some(message.clone()),
-                        _ => None,
-                    });
+                let prompt = approval_prompt(&request.id, &inspection_results);
                 if let Some(finding_id) =
                     get_security_finding_id_from_results(&request.id, &inspection_results)
                 {
@@ -151,5 +145,49 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
             .update_permission_manager(&tool_call.name, level)
             .await;
         Ok(())
+    }
+}
+
+/// rabies: the question for a call, from whichever inspector gave one, not only the first
+/// to look at it: another inspector (egress, for one) can look at the same call first and
+/// give none.
+fn approval_prompt(request_id: &str, results: &[InspectionResult]) -> Option<String> {
+    results
+        .iter()
+        .filter(|result| result.tool_request_id == request_id)
+        .find_map(|result| match &result.action {
+            InspectionAction::RequireApproval(Some(message)) => Some(message.clone()),
+            _ => None,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(request: &str, action: InspectionAction) -> InspectionResult {
+        InspectionResult {
+            tool_request_id: request.to_string(),
+            action,
+            reason: String::new(),
+            confidence: 1.0,
+            inspector_name: "test".to_string(),
+            finding_id: None,
+        }
+    }
+
+    #[test]
+    fn the_question_comes_from_whichever_inspector_asked() {
+        let results = [
+            result(
+                "other",
+                InspectionAction::RequireApproval(Some("not this".into())),
+            ),
+            result("req", InspectionAction::Allow),
+            result("req", InspectionAction::RequireApproval(None)),
+            result("req", InspectionAction::RequireApproval(Some("why".into()))),
+        ];
+        assert_eq!(approval_prompt("req", &results).as_deref(), Some("why"));
+        assert_eq!(approval_prompt("none", &results), None);
     }
 }
