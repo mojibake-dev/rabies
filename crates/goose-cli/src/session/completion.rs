@@ -499,6 +499,10 @@ impl Helper for GooseCompleter {}
 /// rabies: the prompt's own commands and what they do. goose adds its agent commands,
 /// recipes and skills ([`slash_commands`]).
 const PROMPT_COMMANDS: &[(&str, &str)] = &[
+    (
+        "/autocompact",
+        "The window compaction works in: a size, or auto",
+    ),
     ("/builtin", "Add builtin extensions by name"),
     ("/edit", "Write the message in your editor"),
     (

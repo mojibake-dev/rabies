@@ -46,6 +46,8 @@ pub enum InputResult {
     Export(Option<String>),
     /// rabies: `/effort`, with what follows it (empty opens the list).
     Effort(String),
+    /// rabies: `/autocompact`, with what follows it (empty shows the window).
+    AutoCompact(String),
 }
 
 #[derive(Debug)]
@@ -516,6 +518,14 @@ pub(super) fn handle_slash_command(input: &str) -> Option<InputResult> {
         )),
         // rabies: `/mode` alone opens the list of modes.
         "/mode" => Some(InputResult::GooseMode(String::new())),
+        s if s == "/autocompact" || s.starts_with("/autocompact ") => {
+            Some(InputResult::AutoCompact(
+                s.strip_prefix("/autocompact")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+            ))
+        }
         s if s == "/effort" || s.starts_with("/effort ") => Some(InputResult::Effort(
             s.strip_prefix("/effort")
                 .unwrap_or_default()
@@ -692,6 +702,7 @@ fn help_text() -> String {
 /prompt <n> [--info] [key=value...] - Get prompt info or execute a prompt
 /mode [name] - Pick the mode from a list, or name it ({modes}); saved for the next sessions, except plan
 /effort [level] - Pick how hard the model thinks, or name it (off, low, medium, high, max; max is the default); /effort ultra turns ultra mode on or off
+/autocompact [tokens] - Show the window compaction works in, set it (500k, 1M) or go back to the model's default (auto)
 /plan [task] - Plan mode for this session, optionally starting on a task
 /rename <name> - Rename this session
 /resume [name or id] - Continue an earlier session, picked from a list if not named

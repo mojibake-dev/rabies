@@ -70,13 +70,18 @@ async fn effective_trigger_and_agent_execution_follow_the_current_model() -> Res
         ("GOOSE_DISABLE_KEYRING", Some("1")),
         ("GOOSE_AUTO_COMPACT_THRESHOLD", None),
         ("GOOSE_AUTO_COMPACT_TOKEN_LIMIT", None),
+        ("GOOSE_AUTO_COMPACT_WINDOW", None),
+        ("RABIES_AUTO_COMPACT_WINDOW", None),
         ("GOOSE_CONTEXT_LIMIT", None),
         ("GOOSE_TOOL_PAIR_SUMMARIZATION", Some("false")),
         ("GOOSE_DISABLE_SESSION_NAMING", Some("true")),
     ]);
     let config = Config::global();
-    assert_eq!(auto_compact_threshold(1_000_000), 0.225);
+    // A 1M window compacts at 80% of a 400K window, as Claude Code's auto window; a
+    // smaller one at 80% of itself, by the token limit.
+    assert_eq!(auto_compact_threshold(1_000_000), 0.32);
     assert_eq!(auto_compact_threshold(200_000), 0.8);
+    assert_eq!(auto_compact_threshold(400_000), 225_000.0 / 400_000.0);
     assert_eq!(auto_compact_threshold(0), 0.8);
 
     let services = StateMachineServices::with_config(StateMachineServicesConfig::cli());
@@ -90,18 +95,28 @@ async fn effective_trigger_and_agent_execution_follow_the_current_model() -> Res
         )
         .await?;
 
-    for (percentage, cap, context, trigger) in [
-        (0.8_f64, 225_000, 1_000_000, 225_000),
-        (0.8, 225_000, 200_000, 160_000),
-        (0.8, 225_000, 1_000_000, 225_000),
-        (0.2, 225_000, 1_000_000, 200_000),
-        (0.8, 900_000, 1_000_000, 800_000),
+    // (threshold, token limit, saved window, context, where compaction starts)
+    for (percentage, cap, window, context, trigger) in [
+        (0.8_f64, 225_000, None, 1_000_000, 320_000),
+        (0.8, 225_000, None, 200_000, 160_000),
+        (0.8, 225_000, None, 400_000, 225_000),
+        (0.5, 225_000, None, 1_000_000, 200_000),
+        (0.8, 900_000, None, 1_000_000, 320_000),
+        (0.8, 225_000, Some(600_000), 1_000_000, 480_000),
+        (0.8, 225_000, Some(600_000), 400_000, 320_000),
+        (0.8, 225_000, Some(1_000_000), 1_000_000, 800_000),
     ] {
         config.set_param("GOOSE_AUTO_COMPACT_THRESHOLD", percentage)?;
         config.set_param("GOOSE_AUTO_COMPACT_TOKEN_LIMIT", cap)?;
-        assert_eq!(
-            auto_compact_threshold(context),
-            percentage.min(cap as f64 / context as f64)
+        match window {
+            Some(window) => config.set_param("GOOSE_AUTO_COMPACT_WINDOW", window)?,
+            None => {
+                let _ = config.delete("GOOSE_AUTO_COMPACT_WINDOW");
+            }
+        }
+        assert!(
+            (auto_compact_threshold(context) - trigger as f64 / context as f64).abs() < 1e-12,
+            "{percentage} {cap} {window:?} {context}"
         );
         for (tokens, expected) in [(trigger - 1, false), (trigger, false), (trigger + 1, true)] {
             verify_reply(&services, &session.id, context, tokens, expected).await?;

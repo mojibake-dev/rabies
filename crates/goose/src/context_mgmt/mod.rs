@@ -25,35 +25,73 @@ use tracing::Instrument;
 pub use oi_kit_context_management::DEFAULT_COMPACTION_THRESHOLD;
 
 /// Starts compaction with headroom below OpenAI's long-context price tier
-/// (above 272k input tokens). This is not a maximum request size.
+/// (above 272k input tokens). This is not a maximum request size. It caps a model with
+/// no auto-compact window ([`auto_compact_window`]).
 pub const DEFAULT_AUTO_COMPACT_TOKEN_LIMIT: usize = 225_000;
+
+/// rabies: the auto-compact window of a model with a native 1M-token context, as Claude
+/// Code's `auto` window is 400K there "to lower the cost of long sessions"
+/// (<https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model>).
+pub const LONG_CONTEXT_AUTO_COMPACT_WINDOW: usize = 400_000;
+/// The context a model needs for [`LONG_CONTEXT_AUTO_COMPACT_WINDOW`] to be its default.
+const LONG_CONTEXT: usize = 1_000_000;
+/// The smallest window `/autocompact` takes, as Claude Code's
+/// (<https://code.claude.com/docs/en/model-config#set-the-auto-compact-window>).
+pub const MIN_AUTO_COMPACT_WINDOW: usize = 100_000;
+/// rabies: the window `/autocompact` saves, written `RABIES_AUTO_COMPACT_WINDOW`.
+pub const AUTO_COMPACT_WINDOW_KEY: &str = "GOOSE_AUTO_COMPACT_WINDOW";
+
+/// rabies: the window compaction treats as the context: the one `/autocompact` saved,
+/// else 400K on a model with a 1M window; never more than the model's window. `None`: the
+/// model has no window, and the token limit caps compaction instead.
+pub fn auto_compact_window(configured: Option<usize>, context_limit: usize) -> Option<usize> {
+    let window = configured
+        .or((context_limit >= LONG_CONTEXT).then_some(LONG_CONTEXT_AUTO_COMPACT_WINDOW))?;
+    Some(window.min(context_limit))
+}
+
+/// The saved window, if any.
+pub fn configured_auto_compact_window() -> Option<usize> {
+    Config::global()
+        .get_param::<usize>(AUTO_COMPACT_WINDOW_KEY)
+        .ok()
+        .filter(|window| *window > 0)
+}
 
 pub(crate) const TOOLCALL_SUMMARIZATION_BATCH_SIZE: usize = 10;
 
-/// The configured threshold, lowered so compaction starts by the token limit.
+/// The configured threshold, of the auto-compact window where the model has one, else
+/// lowered so compaction starts by the token limit.
 pub fn auto_compact_threshold(context_limit: usize) -> f64 {
     let config = Config::global();
-    capped_compaction_threshold(
+    compaction_threshold(
         config
             .get_param::<f64>("GOOSE_AUTO_COMPACT_THRESHOLD")
             .unwrap_or(DEFAULT_COMPACTION_THRESHOLD),
         config
             .get_param::<usize>("GOOSE_AUTO_COMPACT_TOKEN_LIMIT")
             .unwrap_or(DEFAULT_AUTO_COMPACT_TOKEN_LIMIT),
+        configured_auto_compact_window(),
         context_limit,
     )
 }
 
-/// `threshold` of the context, but never more than `token_limit` tokens.
-pub fn capped_compaction_threshold(
+/// The share of the context where compaction starts: `threshold` of the auto-compact
+/// window ([`auto_compact_window`]), or, with none, of the context but never more than
+/// `token_limit` tokens.
+pub fn compaction_threshold(
     threshold: f64,
     token_limit: usize,
+    configured_window: Option<usize>,
     context_limit: usize,
 ) -> f64 {
     if threshold <= 0.0 || threshold >= 1.0 || context_limit == 0 {
         return threshold;
     }
-    threshold.min(token_limit as f64 / context_limit as f64)
+    match auto_compact_window(configured_window, context_limit) {
+        Some(window) => threshold * window as f64 / context_limit as f64,
+        None => threshold.min(token_limit as f64 / context_limit as f64),
+    }
 }
 
 pub(crate) fn tool_pair_summarization_enabled() -> bool {

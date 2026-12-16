@@ -726,6 +726,90 @@ async fn a_small_model_compacts_a_large_tool_result_out_of_the_conversation() ->
     Ok(())
 }
 
+/// rabies: past the threshold, old large tool results give way to a placeholder in the
+/// model's copy when that makes room, and no summary is made; the last three stay, and
+/// the user's history keeps every result as it was.
+#[tokio::test]
+async fn old_large_tool_results_are_cleared_before_a_summary_is_needed() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    // 128K: two results of about 20K tokens each clear the quarter clearing has to free.
+    let pipeline = pipeline.with_model("gpt-4o").await;
+    assert_eq!(pipeline.context_limit(), 128_000);
+    // The two oldest are large; the three kept are short, so the request without the
+    // first two fits the dummy API, which counts a character as a token.
+    let result = |index: usize| -> String {
+        let words = if index < 2 { 6_000 } else { 300 };
+        let filler: String = (0..words).map(|word| format!("r{index}w{word} ")).collect();
+        format!("result-{index}-marker {filler}")
+    };
+    let mut seeded = vec![Message::user().with_text("old work")];
+    for index in 0..5 {
+        let id = format!("call-{index}");
+        seeded.push(Message::assistant().with_tool_request(
+            id.clone(),
+            Ok(CallToolRequestParams::new(ADD).with_arguments(serde_json::Map::new())),
+        ));
+        let mut response = Message::user();
+        response.add_tool_response_with_metadata(
+            id,
+            Ok(CallToolResult::success(vec![ContentBlock::text(result(
+                index,
+            ))])),
+            None,
+        );
+        seeded.push(response);
+    }
+    seeded.push(Message::assistant().with_text("done with the old work"));
+    let seeded: [Message; 12] = seeded.try_into().unwrap();
+    pipeline.seed(seeded).await?;
+    pipeline
+        .set_total_tokens((pipeline.context_limit() as f64 * 0.85) as i64)
+        .await;
+    api.on("continue").reply("continued");
+
+    let run = pipeline.run(["continue"]).await?;
+    run.assert_message(-1, Agent, "continued");
+    run.assert_emitted("Cleared 2 old tool results");
+    run.assert_not_emitted("Performing auto-compaction");
+    assert!(!api
+        .calls()
+        .iter()
+        .any(|call| call.input_contains(WRITE_SUMMARY)));
+    let sent = api.calls().into_iter().last().unwrap();
+    for index in 0..2 {
+        assert!(
+            !sent.input_contains(&format!("result-{index}-marker")),
+            "{index}"
+        );
+    }
+    for index in 2..5 {
+        assert!(
+            sent.input_contains(&format!("result-{index}-marker")),
+            "{index}"
+        );
+    }
+    assert!(sent.input_contains(oi_kit_agent::compaction::CLEARED_RESULT_TEXT));
+
+    let shown: Vec<String> = run
+        .conversation()
+        .messages()
+        .iter()
+        .filter(|message| message.is_user_visible())
+        .map(Message::as_concat_text)
+        .collect();
+    assert!(!shown
+        .iter()
+        .any(|text| text.contains(oi_kit_agent::compaction::CLEARED_RESULT_TEXT)));
+    let history = run
+        .conversation()
+        .messages()
+        .iter()
+        .map(|message| serde_json::to_string(message).unwrap())
+        .collect::<String>();
+    assert!(history.contains("result-0-marker"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_files_a_session_read_go_back_after_a_compaction() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;

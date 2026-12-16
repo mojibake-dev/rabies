@@ -156,10 +156,70 @@ pub fn parse_effort(arg: &str, ultra: bool) -> Result<EffortPick, String> {
     }
 }
 
+/// `/autocompact <arg>`, as Claude Code's takes it
+/// (<https://code.claude.com/docs/en/model-config#set-the-auto-compact-window>): `auto`
+/// for the model's default (`None`), else a token count, `500k` or `1M`, or a bare number
+/// from 100 to 1000 meaning thousands; at least 100K.
+pub fn parse_window(arg: &str) -> Result<Option<usize>, String> {
+    let arg = arg.trim().to_lowercase();
+    if matches!(arg.as_str(), "auto" | "default") {
+        return Ok(None);
+    }
+    let unknown = || {
+        format!("Unknown window '{arg}'. Use auto, a token count, 500k or 1M, or 100 to 1000 for thousands.")
+    };
+    let (number, scale) = match arg.strip_suffix('k') {
+        Some(number) => (number, 1_000.0),
+        None => match arg.strip_suffix('m') {
+            Some(number) => (number, 1_000_000.0),
+            None => (arg.as_str(), 1.0),
+        },
+    };
+    let number: f64 = number.trim().parse().map_err(|_| unknown())?;
+    if !number.is_finite() || number <= 0.0 {
+        return Err(unknown());
+    }
+    let tokens = if scale == 1.0 && (100.0..=1000.0).contains(&number) {
+        number * 1_000.0
+    } else {
+        number * scale
+    } as usize;
+    if tokens < goose::context_mgmt::MIN_AUTO_COMPACT_WINDOW {
+        return Err("The auto-compact window is at least 100K tokens.".to_string());
+    }
+    Ok(Some(tokens))
+}
+
+/// Tokens as `/autocompact` shows them: `400K`, `1M`, `1.5M`.
+pub fn tokens_shown(tokens: usize) -> String {
+    if tokens >= 1_000_000 {
+        let millions = tokens as f64 / 1_000_000.0;
+        format!("{}M", (millions * 10.0).round() / 10.0)
+    } else {
+        format!("{}K", (tokens as f64 / 1_000.0).round())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ThinkingEffort::*;
+
+    #[test]
+    fn windows_parse_as_claude_code_takes_them() {
+        assert_eq!(parse_window("auto"), Ok(None));
+        assert_eq!(parse_window("200000"), Ok(Some(200_000)));
+        assert_eq!(parse_window("500k"), Ok(Some(500_000)));
+        assert_eq!(parse_window(" 1M "), Ok(Some(1_000_000)));
+        assert_eq!(parse_window("200"), Ok(Some(200_000)));
+        assert_eq!(parse_window("1.5m"), Ok(Some(1_500_000)));
+        assert!(parse_window("50k").is_err());
+        assert!(parse_window("99").is_err());
+        assert!(parse_window("lots").is_err());
+        assert_eq!(tokens_shown(400_000), "400K");
+        assert_eq!(tokens_shown(1_000_000), "1M");
+        assert_eq!(tokens_shown(320_000), "320K");
+    }
 
     #[test]
     fn efforts_parse_as_claude_code_names_them() {

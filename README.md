@@ -210,6 +210,22 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   goes on editing without reading them again.
   The tool calls of a turn run at the same time; `write`, `edit` and `splice` take
   turns, so two edits made together to one file both land.
+- **Compaction works in a window, as Claude Code's does.**
+  - A model with a 1M-token context compacts at 80% of a 400K window, as
+    [Claude Code's `auto` window is 400K there](https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model)
+    to keep long sessions cheaper. A smaller model compacts at 80% of its own
+    window, by 225K at most, below OpenAI's long-context price tier.
+  - `/autocompact` shows the window and where the current model compacts;
+    `/autocompact 500k`, `1M` or `200` (thousands) sets it, at least 100K and never
+    more than a model's own window, saved as `RABIES_AUTO_COMPACT_WINDOW`;
+    `/autocompact auto` goes back to the default.
+  - Before summarizing, old large tool results give way to a placeholder in the
+    model's copy, oldest first, as
+    [Anthropic's context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing)
+    clears them. The three most recent stay, and so do short results and the ones
+    a skill was loaded from. It's used only when it frees room for a while, since
+    each clearing breaks the prompt cache; otherwise the summary runs. Your history
+    keeps every result as it was.
 - **An answer cut by the output limit resumes.** When the model stops at its output
   limit, mid-answer or after reasoning alone, the turn goes on: the model is asked to
   resume exactly where it stopped, without apology or recap, up to three times. The

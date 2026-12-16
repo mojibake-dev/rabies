@@ -49,6 +49,21 @@ const COMPACTION_COMPLETE_TEXT: &str = "Compaction complete";
 
 pub const MAX_CONTEXT_ERROR_COMPACTIONS: usize = 2;
 
+/// rabies: what stands in, for the model, for a tool result cleared to make room.
+pub const CLEARED_RESULT_TEXT: &str = "[Old tool result cleared to make room in the context. \
+    Run the call again if you need its output.]";
+/// Marks when results were last cleared, so the next check waits for a reply.
+const CLEARED_NOTE: &str = "cleared";
+/// The most recent tool results stay, as Anthropic's context editing keeps 3 by default
+/// (<https://platform.claude.com/docs/en/build-with-claude/context-editing>).
+const KEEP_RESULTS: usize = 3;
+/// A result shorter than this stays: clearing it would save next to nothing.
+const MIN_CLEARED_CHARS: usize = 2_000;
+/// Clearing stands in for a summary only when it leaves the context at no more than this
+/// share of the threshold. Each clearing breaks the cached prefix, so it clears enough to
+/// last, as context editing's `clear_at_least` is for.
+const CLEARED_TARGET: f64 = 0.75;
+
 pub trait CompactionEffect: InferenceEffect + From<ConversationEffect> {
     /// Hosts that store messages individually can override this to update them in place.
     fn compact(conversation: Conversation) -> Self {
@@ -144,6 +159,50 @@ fn replied_since_last_summary(conversation: &Conversation) -> bool {
     messages[summary + 1..]
         .iter()
         .any(|message| message.role == Role::Assistant && message.metadata.inference.is_some())
+}
+
+/// Results were cleared after the model's last reply: the usage it reported is from
+/// before, so wait for the next.
+fn cleared_since_last_reply(messages: &[Message]) -> bool {
+    let Some(cleared) = messages.iter().rposition(|message| {
+        message
+            .metadata
+            .operation_note(NAME, CLEARED_NOTE)
+            .is_some()
+    }) else {
+        return false;
+    };
+    !messages[cleared + 1..]
+        .iter()
+        .any(|message| message.role == Role::Assistant && message.metadata.inference.is_some())
+}
+
+fn result_chars(content: &MessageContent) -> usize {
+    match content {
+        MessageContent::ToolResponse(response) => match &response.tool_result {
+            Ok(result) => result
+                .content
+                .iter()
+                .filter_map(|block| block.as_text())
+                .map(|text| text.text.len())
+                .sum(),
+            Err(_) => 0,
+        },
+        _ => 0,
+    }
+}
+
+fn cleared_result(content: &MessageContent) -> MessageContent {
+    match content {
+        MessageContent::ToolResponse(response) => {
+            let mut response = response.clone();
+            response.tool_result = Ok(rmcp::model::CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text(CLEARED_RESULT_TEXT),
+            ]));
+            MessageContent::ToolResponse(response)
+        }
+        other => other.clone(),
+    }
 }
 
 /// Operations ahead of tool execution may answer part of a tool batch; archiving
@@ -306,6 +365,96 @@ impl CompactionOperation {
             )?));
         }
         Ok(effects)
+    }
+
+    /// rabies: before summarizing, the model's copy of old large tool results gives way to
+    /// a placeholder, as Anthropic's context editing clears them oldest first
+    /// (<https://platform.claude.com/docs/en/build-with-claude/context-editing>). The last
+    /// [`KEEP_RESULTS`] results stay, and so do small ones and the results a skill was
+    /// loaded from. Each message changed stays in the user's history as it was, hidden from
+    /// the model, with the model's copy after it, as a summary archives what it replaces.
+    /// `None` when clearing would not bring `tokens` to [`CLEARED_TARGET`] of the
+    /// threshold, and a summary is needed anyway.
+    async fn cleared(
+        &self,
+        messages: &[Message],
+        tokens: i64,
+    ) -> Result<Option<(Conversation, usize)>> {
+        let results: Vec<(usize, usize)> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message.is_agent_visible())
+            .flat_map(|(index, message)| {
+                message
+                    .content
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, content)| matches!(content, MessageContent::ToolResponse(_)))
+                    .map(move |(position, _)| (index, position))
+            })
+            .collect();
+        let older = results.len().saturating_sub(KEEP_RESULTS);
+        let mut clearing: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+        for &(index, position) in &results[..older] {
+            let message = &messages[index];
+            let skill = message
+                .metadata
+                .operations
+                .as_ref()
+                .is_some_and(|notes| notes.contains_key(crate::skills::SKILL_NOTE));
+            if !skill && result_chars(&message.content[position]) >= MIN_CLEARED_CHARS {
+                clearing.entry(index).or_default().push(position);
+            }
+        }
+        if clearing.is_empty() {
+            return Ok(None);
+        }
+        let copies: Vec<Message> = clearing
+            .iter()
+            .map(|(&index, positions)| {
+                let mut copy = messages[index].clone();
+                for &position in positions {
+                    copy.content[position] = cleared_result(&copy.content[position]);
+                }
+                copy.id = None;
+                copy.metadata.user_visible = false;
+                copy
+            })
+            .collect();
+        let originals: Vec<Message> = clearing
+            .keys()
+            .map(|&index| messages[index].clone())
+            .collect();
+        let saved = agent_visible_tokens(self.estimator.as_ref(), &originals).await
+            - agent_visible_tokens(self.estimator.as_ref(), &copies).await;
+        let trigger = self.threshold * self.context_limit as f64;
+        if (tokens - saved) as f64 > trigger * CLEARED_TARGET {
+            return Ok(None);
+        }
+        let count = clearing.values().map(Vec::len).sum();
+        let mut copies = copies.into_iter();
+        let mut out = Vec::with_capacity(messages.len() + clearing.len());
+        for (index, message) in messages.iter().enumerate() {
+            if clearing.contains_key(&index) {
+                let mut original = message.clone();
+                original.metadata.agent_visible = false;
+                out.push(original);
+                out.extend(copies.next());
+            } else {
+                out.push(message.clone());
+            }
+        }
+        // The turn context is made again each turn; the mark goes on the last message that
+        // stays.
+        if let Some(last) = out
+            .iter_mut()
+            .rev()
+            .find(|message| !message.is_turn_context())
+        {
+            last.metadata
+                .set_operation_note(NAME, CLEARED_NOTE, serde_json::Value::Bool(true));
+        }
+        Ok(Some((Conversation::new_unvalidated(out), count)))
     }
 
     fn announce(&self, emit: &Emitter) {
@@ -643,7 +792,7 @@ impl<S: MachineSession, E: CompactionEffect> Operation<S, E> for CompactionOpera
                 .await;
         }
 
-        if proactive_compaction_tokens(
+        let Some(tokens) = proactive_compaction_tokens(
             session,
             conversation,
             self.estimator.as_ref(),
@@ -651,12 +800,26 @@ impl<S: MachineSession, E: CompactionEffect> Operation<S, E> for CompactionOpera
             self.threshold,
         )
         .await?
-        .is_none()
-            || !replied_since_last_summary(conversation)
+        else {
+            return not_applicable();
+        };
+        if !replied_since_last_summary(conversation)
             || !has_history_beyond_prompt(messages)
             || has_outstanding_tool_calls(messages_since_kickoff(conversation)?)
+            || cleared_since_last_reply(messages)
         {
             return not_applicable();
+        }
+        if let Some((cleared, count)) = self.cleared(messages, tokens).await? {
+            emit.message(Message::assistant().with_system_notification(
+                SystemNotificationType::InlineMessage,
+                format!(
+                    "Cleared {count} old tool result{} from the model's context to make room; \
+                     your history keeps them",
+                    if count == 1 { "" } else { "s" }
+                ),
+            ));
+            return applied([E::from(ConversationEffect::ReplaceConversation(cleared))]);
         }
         self.announce(emit);
         match self.mode {

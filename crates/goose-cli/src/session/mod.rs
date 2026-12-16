@@ -967,6 +967,10 @@ impl CliSession {
                 history.save(editor);
                 self.handle_effort(&args).await?;
             }
+            InputResult::AutoCompact(args) => {
+                history.save(editor);
+                say(self.autocompact(&args).await?);
+            }
             InputResult::Plan(task) => {
                 history.save(editor);
                 self.handle_goose_mode("plan", false).await?;
@@ -1330,6 +1334,59 @@ impl CliSession {
                 }
             }
         }
+    }
+
+    /// rabies: `/autocompact`, as Claude Code's: the window compaction works in, saved
+    /// for later sessions and capped at each model's own window; `auto` goes back to the
+    /// model's default (400K on a 1M model, else none, where the token limit caps it).
+    /// Says where the current model now compacts.
+    async fn autocompact(&self, args: &str) -> Result<Said> {
+        use goose::context_mgmt::{
+            auto_compact_threshold, auto_compact_window, configured_auto_compact_window,
+            AUTO_COMPACT_WINDOW_KEY,
+        };
+        let config = Config::global();
+        if !args.trim().is_empty() {
+            match pickers::parse_window(args) {
+                Ok(None) => {
+                    let _ = config.delete(AUTO_COMPACT_WINDOW_KEY);
+                }
+                Ok(Some(window)) => config.set_param(AUTO_COMPACT_WINDOW_KEY, window)?,
+                Err(why) => return Ok(Err(why)),
+            }
+        }
+        let provider = self.services.provider(&self.session_id).await?;
+        let model = self
+            .services
+            .model_config_for_turn(&self.session_id)
+            .await?
+            .model_name;
+        let context_limit =
+            goose::context_limit::get_context_limit(provider.as_ref(), &model).await?;
+        let threshold = auto_compact_threshold(context_limit);
+        if threshold <= 0.0 || threshold >= 1.0 {
+            return Ok(Ok(
+                "Auto-compaction is off (RABIES_AUTO_COMPACT_THRESHOLD)".to_string()
+            ));
+        }
+        let configured = configured_auto_compact_window();
+        let starts = pickers::tokens_shown((threshold * context_limit as f64) as usize);
+        let limit = pickers::tokens_shown(context_limit);
+        Ok(Ok(match auto_compact_window(configured, context_limit) {
+            Some(window) => format!(
+                "Auto-compact window: {}{}; {model} ({limit}) compacts near {starts} tokens",
+                pickers::tokens_shown(window),
+                if configured.is_some() {
+                    ", saved"
+                } else {
+                    ", the default for a 1M model"
+                }
+            ),
+            None => format!(
+                "Auto-compact window: the model's default; {model} ({limit}) compacts near \
+                 {starts} tokens"
+            ),
+        }))
     }
 
     async fn handle_goose_mode(&self, mode: &str, save: bool) -> Result<()> {

@@ -988,6 +988,7 @@ async fn build_test_pipeline(
             always_load_tools: Vec::new(),
             compaction_threshold: COMPACTION_THRESHOLD,
             compaction_token_limit: usize::MAX,
+            compaction_window: None,
             standalone_compaction: false,
             tool_call_cutoff: None,
             auto_effort: None,

@@ -129,6 +129,8 @@ pub struct TurnSettings {
     pub always_load_tools: Vec<String>,
     pub compaction_threshold: f64,
     pub compaction_token_limit: usize,
+    /// rabies: the window `/autocompact` saved; `None` for the model's default.
+    pub compaction_window: Option<usize>,
     pub standalone_compaction: bool,
     /// `None` derives it from the context limit.
     pub tool_call_cutoff: Option<usize>,
@@ -175,6 +177,7 @@ impl TurnSettings {
             compaction_token_limit: config
                 .get_param::<usize>("GOOSE_AUTO_COMPACT_TOKEN_LIMIT")
                 .unwrap_or(crate::context_mgmt::DEFAULT_AUTO_COMPACT_TOKEN_LIMIT),
+            compaction_window: crate::context_mgmt::configured_auto_compact_window(),
             standalone_compaction: config
                 .get_param::<bool>("GOOSE_STANDALONE_COMPACTION")
                 .unwrap_or(false),
@@ -866,9 +869,10 @@ impl StateMachineServices {
             .turn_settings
             .clone()
             .unwrap_or_else(|| TurnSettings::from_config(provider.as_ref(), &plan));
-        let threshold = crate::context_mgmt::capped_compaction_threshold(
+        let threshold = crate::context_mgmt::compaction_threshold(
             settings.compaction_threshold,
             settings.compaction_token_limit,
+            settings.compaction_window,
             limit,
         );
         let tokens = session.usage.total_tokens.unwrap_or(0).max(0) as f64;
@@ -1026,9 +1030,10 @@ impl StateMachineServices {
             None => TurnSettings::from_config(provider.as_ref(), &model_config),
         };
         let max_turns = session_config.max_turns.unwrap_or(settings.max_turns);
-        let compaction_threshold = crate::context_mgmt::capped_compaction_threshold(
+        let compaction_threshold = crate::context_mgmt::compaction_threshold(
             settings.compaction_threshold,
             settings.compaction_token_limit,
+            settings.compaction_window,
             context_limit,
         );
         let tool_call_cutoff = settings.tool_call_cutoff.unwrap_or_else(|| {
