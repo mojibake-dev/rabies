@@ -66,10 +66,9 @@ const PLAN_MODE_REMINDER: &str = indoc! {"
     1. Explore until you understand it: the code the change touches and what calls it,
        and the specs, issues and pages it rests on. Check what you assume by reading or
        running read-only commands rather than guessing.
-    2. Where what the user wants is unclear, or a decision is theirs to make (which
-       disk, erase or keep, which design, what may go down and when), ask with ask_user
-       and wait for the answer. Don't decide for them, and don't leave the question
-       inside a plan.
+    2. Where what the user wants is unclear, or a decision is theirs to make (a
+       preference, a tradeoff, which approach), ask with ask_user and wait for the
+       answer. Don't decide for them, and don't leave the question inside a plan.
     3. Call present_plan with a complete plan: what will change, in which files, in
        what order, and how you will verify it.
     In plan mode, end every turn with a question for the user, an answer that changes
@@ -254,8 +253,8 @@ impl PlanClient {
             ASK_TOOL_NAME.to_string(),
             indoc! {"
                 Ask the user and wait for their answers. Use it for a decision only they can
-                make (which disk, erase or keep, which of two designs, what may go down and
-                when) and for a fact only they have, before you plan or act on a guess. Ask
+                make (a preference, a tradeoff, which approach) and for a fact only they
+                have, before you plan or act on a guess. Ask
                 one to four questions at once. Where the answer is a choice, give two to four
                 options, each saying what it means; they can always answer in their own
                 words. Don't ask what you can find out by reading, searching or running a
