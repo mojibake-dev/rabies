@@ -114,7 +114,7 @@ impl Operation<Session, GooseEffect> for PlatformExtensionOperation {
                 &tools,
                 pending.into_iter().map(|(request, _)| request).collect(),
                 session,
-                emit.cancel_token().clone(),
+                emit.tool_cancel_token(),
                 &self.services,
             )
             .await;

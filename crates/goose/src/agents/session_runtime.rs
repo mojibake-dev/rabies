@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
-use oi_kit_agent::steer::SteerQueue;
+use oi_kit_agent::steer::{InterruptGate, SteerQueue};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::active_run::ActiveRunRegistry;
 use super::extension_manager::ClientContext;
@@ -26,6 +27,8 @@ pub struct SessionRuntime {
     /// Per session, in attach order; the last one is who the session currently talks to.
     attachments: Mutex<HashMap<String, IndexMap<u64, Attachment>>>,
     steer_queues: Mutex<HashMap<String, SteerQueue>>,
+    /// rabies: per session, the gate a message sent now fires to stop the tool calls in flight.
+    interrupt_gates: Mutex<HashMap<String, InterruptGate>>,
     lifetimes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(super) confirmations: ToolConfirmationCoordinator,
     pub runs: Arc<ActiveRunRegistry>,
@@ -38,6 +41,7 @@ impl SessionRuntime {
             resident: Mutex::new(lru::LruCache::unbounded()),
             attachments: Mutex::new(HashMap::new()),
             steer_queues: Mutex::new(HashMap::new()),
+            interrupt_gates: Mutex::new(HashMap::new()),
             lifetimes: Mutex::new(HashMap::new()),
             confirmations: ToolConfirmationCoordinator::new(),
             runs: Arc::new(ActiveRunRegistry::default()),
@@ -178,6 +182,29 @@ impl SessionRuntime {
         self.steer_queue(session_id).lock().await.clear();
     }
 
+    /// rabies: the gate the session's running turn gives its tool calls. Each run arms a
+    /// fresh one, and a message sent now fires it.
+    pub(super) fn arm_interrupt(&self, session_id: &str, run: CancellationToken) -> InterruptGate {
+        let gate = InterruptGate::new(run);
+        self.interrupt_gates
+            .lock()
+            .expect("session runtime poisoned")
+            .insert(session_id.to_string(), gate.clone());
+        gate
+    }
+
+    /// rabies: stops the tool calls of the session's running turn, keeping what they produced.
+    pub(super) fn interrupt_tools(&self, session_id: &str) {
+        if let Some(gate) = self
+            .interrupt_gates
+            .lock()
+            .expect("session runtime poisoned")
+            .get(session_id)
+        {
+            gate.fire();
+        }
+    }
+
     /// Whether an eviction candidate must stay: touched again since it was chosen, or busy
     /// (then it goes back to the resident set).
     pub(super) fn keep_resident(&self, session_id: &str) -> bool {
@@ -210,6 +237,10 @@ impl SessionRuntime {
             .expect("session runtime poisoned")
             .remove(session_id);
         self.discard_pending_steers(session_id);
+        self.interrupt_gates
+            .lock()
+            .expect("session runtime poisoned")
+            .remove(session_id);
         self.confirmations.release(session_id);
         self.runs.cancel_agent_run(session_id);
     }

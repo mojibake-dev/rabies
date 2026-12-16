@@ -192,7 +192,7 @@ where
                 .call(
                     call,
                     CallRequest::new(request.id.clone()),
-                    emit.cancel_token().clone(),
+                    emit.tool_cancel_token(),
                 )
                 .await
                 .unwrap_or_else(|error| ToolCallResult::from(Err(error)));

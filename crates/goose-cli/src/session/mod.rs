@@ -2401,10 +2401,27 @@ impl CliSession {
                         self.services.clear_steers(&self.session_id).await;
                         show_draft(&draft, &footer);
                     }
-                    typing::Action::Interrupt | typing::Action::SendNow => {
+                    typing::Action::Interrupt => {
                         stopped_by_user.store(true, std::sync::atomic::Ordering::SeqCst);
                         show_draft(&draft, &footer);
                         cancel_token_clone.cancel();
+                    }
+                    typing::Action::SendNow => {
+                        // rabies: a tool in flight is stopped, keeping what it printed, and
+                        // the turn goes on to what was sent now, in the same turn. With no
+                        // tool to stop, the turn stops instead and what was sent goes next.
+                        if running_tools.is_empty() {
+                            stopped_by_user.store(true, std::sync::atomic::Ordering::SeqCst);
+                            cancel_token_clone.cancel();
+                        } else {
+                            for text in draft.unsent() {
+                                let message =
+                                    rabies_ui::message_with_mentions(&draft.expand(&text), &cwd);
+                                self.services.steer(&self.session_id, message).await?;
+                            }
+                            self.services.interrupt_tools(&self.session_id);
+                        }
+                        show_draft(&draft, &footer);
                     }
                 },
                 _ = cancel_token_clone.cancelled() => {
@@ -2635,7 +2652,11 @@ impl CliSession {
                             );
                         }
                         Some(_) => {
-                            self.messages.pop();
+                            // rabies: a message typed during the turn already reached the model
+                            // and is stored; only a prompt it never saw gives way.
+                            if !last_msg.metadata.steer {
+                                self.messages.pop();
+                            }
                             let assistant_msg = Message::assistant().with_text(interrupt_prompt);
                             self.push_message(assistant_msg.clone());
                             output::render_message(&assistant_msg, self.debug);
@@ -4855,6 +4876,35 @@ mod tests {
             extension_loading,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_keeps_what_the_model_was_steered_with() {
+        let mut session = session_with_loader(None, false).await;
+        session.push_message(Message::user().with_text("paint it"));
+        session.push_message(Message::user().with_text("use blue").with_steer());
+        session.handle_interrupted_messages(true).await.unwrap();
+        let texts: Vec<String> = session
+            .messages
+            .iter()
+            .map(|message| message.as_concat_text())
+            .collect();
+        assert_eq!(&texts[..2], ["paint it", "use blue"]);
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert!(session
+            .messages
+            .last()
+            .is_some_and(|message| message.role == rmcp::model::Role::Assistant));
+
+        session.push_message(Message::user().with_text("and matte"));
+        session.handle_interrupted_messages(true).await.unwrap();
+        assert!(
+            !session
+                .messages
+                .iter()
+                .any(|message| message.as_concat_text() == "and matte"),
+            "a prompt the model never saw gives way to the interrupt prompt"
+        );
     }
 
     #[tokio::test]

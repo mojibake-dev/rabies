@@ -220,6 +220,11 @@ pub struct ShellOutput {
     #[serde(default)]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub timed_out: bool,
+    /// rabies: True if the command was stopped because the user sent a new message while
+    /// it ran; `stdout` is what it printed before that.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     /// True if output collection was cut short after the shell exited.
     #[serde(default)]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -399,6 +404,7 @@ impl ShellTool {
             stderr,
             exit_code: execution.exit_code,
             timed_out: execution.timed_out,
+            interrupted: execution.interrupted,
             output_truncated: execution.output_truncated,
             output_collection_error: execution.output_collection_error.clone(),
             capture_dropped_bytes,
@@ -421,9 +427,18 @@ impl ShellTool {
                 resolve_shell_timeout(params.timeout_secs)
             ));
             true
+        } else if execution.interrupted {
+            false
         } else {
             execution.exit_code.unwrap_or(1) != 0
         };
+
+        if execution.interrupted {
+            rendered.push_str(
+                "\n\nStopped when the user sent a new message; this is what it printed before \
+                 that, if anything.",
+            );
+        }
 
         if capture_dropped_bytes > 0 {
             rendered.push_str(&format!(
@@ -476,6 +491,7 @@ impl ShellTool {
             stderr: message.to_string(),
             exit_code,
             timed_out: false,
+            interrupted: false,
             output_truncated: false,
             output_collection_error: None,
             capture_dropped_bytes: 0,
@@ -509,6 +525,7 @@ struct ExecutionOutput {
     dropped_stderr_bytes: usize,
     exit_code: Option<i32>,
     timed_out: bool,
+    interrupted: bool,
     output_truncated: bool,
     output_collection_error: Option<String>,
 }
@@ -599,21 +616,22 @@ async fn run_command(
     let deadline = Some(resolve_shell_timeout(timeout_secs))
         .filter(|secs| *secs > 0)
         .map(|secs| tokio::time::Instant::now() + Duration::from_secs(secs));
-    let not_started = |timed_out| ExecutionOutput {
+    let not_started = |timed_out, interrupted| ExecutionOutput {
         records: Vec::new(),
         head_record_count: 0,
         dropped_stdout_bytes: 0,
         dropped_stderr_bytes: 0,
         exit_code: None,
         timed_out,
+        interrupted,
         output_truncated: false,
         output_collection_error: None,
     };
 
     let mut command = tokio::select! {
         biased;
-        _ = cancellation_token.cancelled() => return Ok(not_started(false)),
-        _ = sleep_until_deadline(deadline) => return Ok(not_started(true)),
+        _ = cancellation_token.cancelled() => return Ok(not_started(false, true)),
+        _ = sleep_until_deadline(deadline) => return Ok(not_started(true, false)),
         command = build_shell_command(command_line, working_dir, session_id, confine) => command,
     };
 
@@ -646,6 +664,7 @@ async fn run_command(
     let abort_handle = output_task.abort_handle();
 
     let mut timed_out = false;
+    let mut interrupted = false;
     let exit_code = tokio::select! {
         result = process.wait() => result
             .map_err(|error| format!("Failed waiting on shell command: {}", error))?
@@ -659,6 +678,7 @@ async fn run_command(
         _ = cancellation_token.cancelled() => {
             process.kill().await
                 .map_err(|error| format!("Failed to stop shell command: {}", error))?;
+            interrupted = true;
             None
         }
     };
@@ -701,6 +721,7 @@ async fn run_command(
         dropped_stderr_bytes: captured.dropped_stderr_bytes,
         exit_code,
         timed_out,
+        interrupted,
         output_truncated,
         output_collection_error,
     })
@@ -1349,6 +1370,55 @@ mod tests {
         assert!(
             shell_output.exit_code.is_none(),
             "cancelled process should have no exit code"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_cancelled_command_comes_back_with_what_it_printed() {
+        let tool = ShellTool::new();
+        let token = CancellationToken::new();
+        let token_clone = token.clone();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            token_clone.cancel();
+        });
+
+        let result = tool
+            .shell_with_cwd(
+                ShellParams {
+                    command: "echo started; sleep 30".to_string(),
+                    timeout_secs: None,
+                    writable: Vec::new(),
+                },
+                None,
+                None,
+                token,
+            )
+            .await;
+
+        let shell_output = extract_shell_output(&result);
+        assert!(shell_output.interrupted);
+        assert_eq!(shell_output.exit_code, None);
+        assert!(
+            shell_output.stdout.contains("started"),
+            "what it printed before it was stopped comes back: {:?}",
+            shell_output.stdout
+        );
+        assert!(
+            !result.is_error.unwrap_or(true),
+            "a command stopped for the user's message did not fail"
+        );
+        let rendered: String = result
+            .content
+            .iter()
+            .filter_map(|content| content.as_text().map(|text| text.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("Stopped when the user sent a new message"),
+            "{rendered}"
         );
     }
 

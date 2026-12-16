@@ -4,7 +4,9 @@
 //! works. Enter queues a message, and goose's steer queue puts it in before the model's
 //! next call; a slash command queues to run once the turn ends. Esc interrupts, as Ctrl+C
 //! does, and what is queued goes next. Ctrl+X Ctrl+S, or Ctrl+Enter where the terminal
-//! tells it from Enter, sends what is queued and typed now, interrupting the turn.
+//! tells it from Enter, sends what is queued and typed now: a tool in flight is stopped,
+//! keeping what it printed, and the turn goes on to the message; with no tool to stop,
+//! the turn is interrupted and the message goes next.
 //! Up from the first line of the box takes back what is queued into the box, one entry
 //! per line, to edit or drop.
 
@@ -90,6 +92,19 @@ impl Draft {
     pub fn delivered(&mut self) -> Option<String> {
         let at = self.queued.iter().position(|queued| queued.steered)?;
         self.queued.remove(at).map(|queued| queued.text)
+    }
+
+    /// The messages queued and not yet steered, which send now hands to the turn while a
+    /// tool runs: they are steered now. Commands wait for the turn as before.
+    pub fn unsent(&mut self) -> Vec<String> {
+        let mut unsent = Vec::new();
+        for queued in &mut self.queued {
+            if !queued.steered && !is_command(&queued.text) {
+                queued.steered = true;
+                unsent.push(queued.text.clone());
+            }
+        }
+        unsent
     }
 
     /// What never reached the model, in the order it was queued, and what was typed and
@@ -537,6 +552,28 @@ mod tests {
             Action::Interrupt
         );
         assert_eq!(draft.into_leftovers().1, "half typed");
+    }
+
+    #[test]
+    fn what_send_now_hands_a_running_turn_is_steered_and_commands_wait() {
+        let ctrl = |c| key(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let mut draft = Draft::new("/rename notes");
+        assert_eq!(
+            draft.on(key(KeyCode::Enter, KeyModifiers::NONE)),
+            Action::Redraw
+        );
+        draft.queue("first".to_string());
+        typed(&mut draft, "second");
+        assert_eq!(draft.on(ctrl('x')), Action::Nothing);
+        assert_eq!(draft.on(ctrl('s')), Action::SendNow);
+        assert_eq!(draft.unsent(), ["second".to_string()]);
+        assert!(draft.unsent().is_empty(), "nothing is steered twice");
+        assert_eq!(draft.delivered().as_deref(), Some("first"));
+        assert_eq!(draft.delivered().as_deref(), Some("second"));
+        assert_eq!(
+            draft.into_leftovers(),
+            (vec!["/rename notes".to_string()], String::new())
+        );
     }
 
     #[test]

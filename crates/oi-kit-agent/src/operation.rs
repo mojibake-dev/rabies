@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::command::Command;
 use crate::events::AgentEvent;
+use crate::steer::InterruptGate;
 use oi_kit_provider_types::conversation::message::{Message, MessageContent, MessageErrorKind};
 use oi_kit_provider_types::conversation::{effective_role, Conversation, EffectiveRole};
 use oi_kit_provider_types::maybe_send::{MaybeSend, MaybeSync};
@@ -303,11 +304,23 @@ impl From<Conversation> for ConversationEffect {
 pub struct Emitter {
     tx: mpsc::UnboundedSender<AgentEvent>,
     cancel: CancellationToken,
+    /// rabies: the run's tool calls take their cancellation from here when it has one.
+    interrupt: Option<InterruptGate>,
 }
 
 impl Emitter {
     pub fn new(tx: mpsc::UnboundedSender<AgentEvent>, cancel: CancellationToken) -> Self {
-        Self { tx, cancel }
+        Self {
+            tx,
+            cancel,
+            interrupt: None,
+        }
+    }
+
+    /// rabies: the gate firing stops the run's tool calls in flight without ending the run.
+    pub fn with_interrupt(mut self, interrupt: InterruptGate) -> Self {
+        self.interrupt = Some(interrupt);
+        self
     }
 
     pub fn emit(&self, event: AgentEvent) {
@@ -322,6 +335,14 @@ impl Emitter {
 
     pub fn cancel_token(&self) -> &CancellationToken {
         &self.cancel
+    }
+
+    /// rabies: the cancellation a tool call holds: the interrupt gate's when the run has
+    /// one, so a message sent now can stop it and the run go on; the run's own otherwise.
+    pub fn tool_cancel_token(&self) -> CancellationToken {
+        self.interrupt
+            .as_ref()
+            .map_or_else(|| self.cancel.clone(), InterruptGate::token)
     }
 
     pub async fn cancelled(&self) {

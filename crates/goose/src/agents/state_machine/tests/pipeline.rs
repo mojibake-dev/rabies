@@ -713,7 +713,12 @@ impl TestPipeline {
     async fn run_turn(&self, cancel: CancellationToken) -> Result<TestRun> {
         let machine = self.machine(cancel.clone()).await;
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let emit = Emitter::new(tx, cancel);
+        let emit = Emitter::new(tx, cancel.clone()).with_interrupt(
+            self.services()
+                .await
+                .runtime
+                .arm_interrupt(&self.session_id, cancel),
+        );
         let session = crate::agents::state_machine::session::run(
             &machine,
             self.session_manager.as_ref(),
@@ -1346,7 +1351,13 @@ pub(super) async fn run_machine(pipeline: &TestPipeline) -> Result<Vec<AgentEven
     let cancel = CancellationToken::new();
     let machine = pipeline.machine(cancel.clone()).await;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let emit = Emitter::new(tx, cancel);
+    let emit = Emitter::new(tx, cancel.clone()).with_interrupt(
+        pipeline
+            .services()
+            .await
+            .runtime
+            .arm_interrupt(&pipeline.session_id, cancel),
+    );
     let mut events = Vec::new();
     loop {
         let session = pipeline.session().await?;

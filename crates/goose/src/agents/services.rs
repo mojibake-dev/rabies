@@ -633,6 +633,12 @@ impl StateMachineServices {
         self.runtime.clear_steers(session_id).await;
     }
 
+    /// rabies: stops the turn's tool calls in flight, keeping what they produced, so
+    /// what was sent now reaches the model in the same turn; the turn goes on.
+    pub fn interrupt_tools(&self, session_id: &str) {
+        self.runtime.interrupt_tools(session_id);
+    }
+
     #[cfg(test)]
     pub(crate) fn hold_turn_for_test(&self, session_id: &str) -> impl Drop {
         self.runtime
@@ -1330,7 +1336,8 @@ impl StateMachineServices {
         Ok(Box::pin(
             async_stream::try_stream! {
                 let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
-                let emit = Emitter::new(tx, cancel.clone());
+                let emit = Emitter::new(tx, cancel.clone())
+                    .with_interrupt(self.runtime.arm_interrupt(&session_id, cancel.clone()));
                 let result = {
                     let run = crate::session_context::with_session_id(
                         Some(session_id.clone()),

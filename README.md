@@ -253,8 +253,10 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     `/effort <level>` or `/effort ultra`; Shift+Tab cycles the mode, as at the
     prompt. Any other slash command queues to run when the turn ends. Esc interrupts, as Ctrl+C
     does, and what is queued goes next. Ctrl+X Ctrl+S sends what is queued and typed
-    now, interrupting the turn; Ctrl+Enter does too in terminals that tell it from
-    Enter, which Terminal.app doesn't. Up from the box's first line takes back what is
+    now: a tool still running is stopped and comes back with what it printed, and the
+    turn goes on to the message; with no tool to stop, the turn is interrupted and the
+    message goes next. Ctrl+Enter does too in terminals that tell it from Enter, which
+    Terminal.app doesn't. Up from the box's first line takes back what is
     queued into it, one entry per line, to edit or drop. Text typed and not sent comes
     back in the prompt;
   - tool output collapsed as in Claude Code: a read shows how many lines it read,
