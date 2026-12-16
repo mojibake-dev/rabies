@@ -180,9 +180,12 @@ fn ask_schema(question: &AskQuestion) -> Value {
         "const": OWN_ANSWER,
         "title": "Something else (in my own words)",
     }));
+    // Required, so the list opens on the first option rather than on a "Skip"; Esc still
+    // stops the questions.
     serde_json::json!({
         "type": "object",
         "properties": {"answer": {"type": "string", "oneOf": choices}},
+        "required": ["answer"],
     })
 }
 

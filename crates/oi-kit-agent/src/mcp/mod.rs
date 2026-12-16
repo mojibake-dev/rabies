@@ -86,6 +86,36 @@ impl Stream for ActionRequiredStream {
     }
 }
 
+/// The stream through which a tool call's requests for the user (elicitations) reach the
+/// client, registered for `tool_call_id` in `scope_id`, or `None` when the call has one
+/// already. `requester` names who asks, as the client shows it.
+pub async fn action_required_stream(
+    manager: &Arc<ActionRequiredManager>,
+    scope_id: &str,
+    tool_call_id: &str,
+    requester: Option<String>,
+) -> Option<Box<dyn Stream<Item = Message> + Send + Unpin>> {
+    if manager
+        .has_action_required_stream(scope_id, tool_call_id)
+        .await
+    {
+        return None;
+    }
+    let receiver = manager
+        .register_action_required_stream_for(
+            scope_id.to_string(),
+            tool_call_id.to_string(),
+            requester,
+        )
+        .await;
+    Some(Box::new(ActionRequiredStream::new(
+        receiver,
+        manager.clone(),
+        scope_id.to_string(),
+        tool_call_id.to_string(),
+    )))
+}
+
 impl Drop for ActionRequiredStream {
     fn drop(&mut self) {
         let manager = self.manager.clone();

@@ -23,8 +23,8 @@ use tracing::warn;
 
 use super::{
     get_tool_meta_value, get_tool_owner, get_tool_resource_uri, insert_trusted_tool_update_meta,
-    recover_mangled_tool_name, remove_untrusted_mcp_app_meta, ActionRequiredStream, Extension,
-    ExtensionHost, ExtensionLoadResult, ExtensionSlot, ExtensionSpec, GooseMcpAppToolAttachment,
+    recover_mangled_tool_name, remove_untrusted_mcp_app_meta, Extension, ExtensionHost,
+    ExtensionLoadResult, ExtensionSlot, ExtensionSpec, GooseMcpAppToolAttachment,
     ToolCallNotificationEmitter, ToolCallResult, TOOL_CALL_NOTIFICATION_CHANNEL_CAPACITY,
 };
 use crate::action_required_manager::ActionRequiredManager;
@@ -634,28 +634,13 @@ impl<C: ExtensionSpec> ExtensionLease<C> {
         tool_call_id: Option<&str>,
         extension_config: &C,
     ) -> Option<Box<dyn Stream<Item = Message> + Send + Unpin>> {
-        let tool_call_id = tool_call_id?;
-        if self
-            .action_required
-            .has_action_required_stream(&self.scope_id, tool_call_id)
-            .await
-        {
-            return None;
-        }
-        let receiver = self
-            .action_required
-            .register_action_required_stream_for(
-                self.scope_id.clone(),
-                tool_call_id.to_string(),
-                Some(extension_config.name()),
-            )
-            .await;
-        Some(Box::new(ActionRequiredStream::new(
-            receiver,
-            self.action_required.clone(),
-            self.scope_id.clone(),
-            tool_call_id.to_string(),
-        )))
+        super::action_required_stream(
+            &self.action_required,
+            &self.scope_id,
+            tool_call_id?,
+            Some(extension_config.name()),
+        )
+        .await
     }
 
     fn notifications_for_call(

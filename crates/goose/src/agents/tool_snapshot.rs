@@ -556,21 +556,34 @@ impl PlatformTools {
         services: &Arc<StateMachineServices>,
     ) -> Vec<(crate::conversation::message::ToolRequest, ToolCallResult)> {
         let catalog = snapshot.platform_catalog().await;
-        requests
-            .into_iter()
-            .filter_map(|request| {
-                let call = request.tool_call.as_ref().ok()?;
-                let item = catalog.iter().find(|item| item.tool.name == call.name)?;
-                let result = self.call(
-                    item,
-                    call.clone(),
-                    CallRequest::new(request.id.clone()).with_container(session.container.clone()),
-                    cancellation.clone(),
-                    snapshot.clone(),
-                    Arc::clone(services),
-                );
-                Some((request, services.applying_mutation(result, &session.id)))
-            })
-            .collect()
+        let mut prepared = Vec::new();
+        for request in requests {
+            let Some(call) = request.tool_call.as_ref().ok() else {
+                continue;
+            };
+            let Some(item) = catalog.iter().find(|item| item.tool.name == call.name) else {
+                continue;
+            };
+            let mut result = self.call(
+                item,
+                call.clone(),
+                CallRequest::new(request.id.clone()).with_container(session.container.clone()),
+                cancellation.clone(),
+                snapshot.clone(),
+                Arc::clone(services),
+            );
+            // rabies: a platform tool may ask the user through goose's elicitation (as
+            // ask_user does), which travels on the call's action-required stream; only
+            // MCP servers' calls had one.
+            result.action_required_stream = oi_kit_agent::mcp::action_required_stream(
+                &services.session_manager.action_required(),
+                &self.session_id,
+                &request.id,
+                Some(self.entries[item.entry].key.clone()),
+            )
+            .await;
+            prepared.push((request, services.applying_mutation(result, &session.id)));
+        }
+        prepared
     }
 }
