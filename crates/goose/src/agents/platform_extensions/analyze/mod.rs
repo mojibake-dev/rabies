@@ -4,6 +4,7 @@ pub mod languages;
 pub mod parser;
 
 use crate::agents::extension::PlatformExtensionContext;
+use crate::agents::platform_extensions::developer::sandbox::Private;
 use crate::agents::platform_extensions::PlatformExtension;
 use crate::agents::tool_execution::ToolCallContext;
 use anyhow::Result;
@@ -103,7 +104,18 @@ impl AnalyzeClient {
         }
     }
 
+    #[cfg(test)]
     fn analyze(&self, params: AnalyzeParams, path: PathBuf) -> CallToolResult {
+        self.analyze_leaving_out(params, path, &Private::default())
+    }
+
+    /// rabies: [`Self::analyze`], `private` places left out of its walks.
+    fn analyze_leaving_out(
+        &self,
+        params: AnalyzeParams,
+        path: PathBuf,
+        private: &Private,
+    ) -> CallToolResult {
         if !path.exists() {
             return CallToolResult::error(vec![ContentBlock::text(format!(
                 "Error: path not found: {}",
@@ -118,11 +130,12 @@ impl AnalyzeClient {
                 params.follow_depth,
                 params.max_depth,
                 params.force,
+                private,
             )
         } else if path.is_file() {
             self.semantic_mode(&path, params.force)
         } else {
-            self.structure_mode(&path, params.max_depth, params.force)
+            self.structure_mode(&path, params.max_depth, params.force, private)
         }
     }
 
@@ -133,7 +146,17 @@ impl AnalyzeClient {
     }
 
     pub fn collect_files(dir: &Path, max_depth: u32) -> Vec<PathBuf> {
+        Self::collect_files_leaving_out(dir, max_depth, &Private::default())
+    }
+
+    /// rabies: [`Self::collect_files`], `private` places left out of the walk.
+    pub fn collect_files_leaving_out(
+        dir: &Path,
+        max_depth: u32,
+        private: &Private,
+    ) -> Vec<PathBuf> {
         let mut builder = WalkBuilder::new(dir);
+        private.leave_out_of(&mut builder, dir);
         if max_depth > 0 {
             builder.max_depth(Some(max_depth as usize));
         }
@@ -145,8 +168,14 @@ impl AnalyzeClient {
             .collect()
     }
 
-    fn structure_mode(&self, dir: &Path, max_depth: u32, force: bool) -> CallToolResult {
-        let files = Self::collect_files(dir, max_depth);
+    fn structure_mode(
+        &self,
+        dir: &Path,
+        max_depth: u32,
+        force: bool,
+        private: &Private,
+    ) -> CallToolResult {
+        let files = Self::collect_files_leaving_out(dir, max_depth, private);
         let total_files = files.len();
 
         let analyses: Vec<FileAnalysis> = files
@@ -179,11 +208,12 @@ impl AnalyzeClient {
         follow_depth: u32,
         max_depth: u32,
         force: bool,
+        private: &Private,
     ) -> CallToolResult {
         let files = if path.is_file() {
             vec![path.to_path_buf()]
         } else {
-            Self::collect_files(path, max_depth)
+            Self::collect_files_leaving_out(path, max_depth, private)
         };
 
         let analyses: Vec<FileAnalysis> = files
@@ -240,7 +270,12 @@ impl PlatformExtension for AnalyzeClient {
             "analyze" => match Self::parse_args::<AnalyzeParams>(arguments) {
                 Ok(params) => {
                     let path = Self::resolve_path(&params.path, working_dir);
-                    Ok(self.analyze(params, path))
+                    // rabies: the places the shell may not read, this tool doesn't either.
+                    let private = Private::configured(working_dir);
+                    if let Some(refusal) = private.refusal(&path) {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(refusal)]));
+                    }
+                    Ok(self.analyze_leaving_out(params, path, &private))
                 }
                 Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "Error: {error}"

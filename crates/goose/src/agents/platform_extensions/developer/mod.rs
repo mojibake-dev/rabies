@@ -260,6 +260,11 @@ impl PlatformExtension for DeveloperClient {
     ) -> Result<CallToolResult, Error> {
         let working_dir = ctx.working_dir.as_deref();
         let plan_sandbox = self.plan_sandbox(&ctx.session_id).await;
+        // rabies: the file tools keep out of the places the shell may neither read nor
+        // write, under the same policy.
+        let policy = plan_sandbox.unwrap_or_else(sandbox::SandboxPolicy::configured);
+        let private = || sandbox::Private::under(policy, working_dir);
+        let refused = |refusal: String| Ok(CallToolResult::error(vec![visible_text(refusal)]));
         if plan_sandbox.is_some() && matches!(name, "write" | "edit" | "splice") {
             return Ok(CallToolResult::error(vec![visible_text(
                 "Plan mode is read-only: no files were changed. Present the plan with \
@@ -273,7 +278,6 @@ impl PlatformExtension for DeveloperClient {
                     if let Some(reason) = code_tools::refusal(&params.command, working_dir).await {
                         return Ok(ShellTool::error_result(&reason, None));
                     }
-                    let policy = plan_sandbox.unwrap_or_else(sandbox::SandboxPolicy::configured);
                     Ok(self
                         .shell_tool
                         .shell_with_policy(
@@ -290,8 +294,11 @@ impl PlatformExtension for DeveloperClient {
             },
             "write" => match Self::parse_args::<FileWriteParams>(arguments) {
                 Ok(params) => {
-                    let _writing = WRITING.lock().await;
                     let path = edit::resolve_path(&params.path, working_dir);
+                    if let Some(refusal) = private().refusal(&path) {
+                        return refused(refusal);
+                    }
+                    let _writing = WRITING.lock().await;
                     // rabies: a file changed since the session saw it is not written whole.
                     if path.exists() {
                         if let Some(reason) = reads::stale_write(&ctx.session_id, &path) {
@@ -308,8 +315,11 @@ impl PlatformExtension for DeveloperClient {
             },
             "edit" => match Self::parse_args::<FileEditParams>(arguments) {
                 Ok(params) => {
-                    let _writing = WRITING.lock().await;
                     let path = edit::resolve_path(&params.path, working_dir);
+                    if let Some(refusal) = private().refusal(&path) {
+                        return refused(refusal);
+                    }
+                    let _writing = WRITING.lock().await;
                     let result = self.edit_tools.file_edit_with_cwd(params, working_dir);
                     reads::keep(&ctx.session_id, &path, &result);
                     Ok(result)
@@ -319,16 +329,25 @@ impl PlatformExtension for DeveloperClient {
                 ))])),
             },
             "tree" => match Self::parse_args::<TreeParams>(arguments) {
-                Ok(params) => Ok(self.tree_tool.tree_with_cwd(params, working_dir)),
+                Ok(params) => Ok(self
+                    .tree_tool
+                    .tree_with_cwd(params, working_dir, &private())),
                 Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
                     "Error: {error}"
                 ))])),
             },
             "read_image" => match Self::parse_args::<ImageReadParams>(arguments) {
-                Ok(params) => Ok(self
-                    .image_tool
-                    .image_read_with_cwd(params, working_dir)
-                    .await),
+                Ok(params) => {
+                    if let Some(refusal) = image::local_path(&params.source, working_dir)
+                        .and_then(|path| private().refusal(&path))
+                    {
+                        return refused(refusal);
+                    }
+                    Ok(self
+                        .image_tool
+                        .image_read_with_cwd(params, working_dir)
+                        .await)
+                }
                 Err(error) => Ok(CallToolResult::error(vec![visible_text(format!(
                     "Error: {error}"
                 ))])),
@@ -336,7 +355,18 @@ impl PlatformExtension for DeveloperClient {
             code_tools::EXCERPT => match Self::parse_args::<code_tools::ExcerptParams>(arguments) {
                 Ok(params) => {
                     let shown = params.op == code_tools::ExcerptOp::Show;
-                    let result = code_tools::excerpt(params, working_dir, cancel_token).await;
+                    if let Some(refusal) = params
+                        .path
+                        .as_deref()
+                        .and_then(|path| private().refusal(&edit::resolve_path(path, working_dir)))
+                    {
+                        return refused(refusal);
+                    }
+                    // excerpt walks directories itself, so it reads only where the shell
+                    // may: under the read-only sandbox, while the shell is confined.
+                    let confined = policy != sandbox::SandboxPolicy::Off;
+                    let result =
+                        code_tools::excerpt(params, working_dir, confined, cancel_token).await;
                     if shown && result.is_error != Some(true) {
                         for path in code_tools::shown_paths(&result) {
                             reads::record(&ctx.session_id, &edit::resolve_path(&path, working_dir));
@@ -350,6 +380,12 @@ impl PlatformExtension for DeveloperClient {
             },
             code_tools::SPLICE => match Self::parse_args::<code_tools::SpliceParams>(arguments) {
                 Ok(params) => {
+                    let private = private();
+                    if let Some(refusal) = code_tools::changed_paths(&params.script)
+                        .find_map(|path| private.refusal(&edit::resolve_path(path, working_dir)))
+                    {
+                        return refused(refusal);
+                    }
                     let _writing = WRITING.lock().await;
                     let script = (!params.dry_run).then(|| params.script.clone());
                     let result = code_tools::splice(params, working_dir, cancel_token).await;
@@ -433,6 +469,69 @@ mod tests {
             ContentBlock::Text(text) => &text.text,
             _ => panic!("expected text content"),
         }
+    }
+
+    /// rabies: where the shell is confined, the file tools keep out of the private places
+    /// too: no edit preview of a private file, no write into one, no listing of one.
+    #[tokio::test]
+    async fn file_tools_keep_out_of_private_places_as_the_shell_does() {
+        if !sandbox::available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let secret = root.join("secret");
+        let cwd = root.join("workspace");
+        fs::create_dir_all(&secret).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(
+            secret.join("id_ed25519"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&secret, cwd.join("link")).unwrap();
+        let private = secret.display().to_string();
+        let _guard = env_lock::lock_env([
+            ("GOOSE_SHELL_SANDBOX_PRIVATE", Some(private.as_str())),
+            ("GOOSE_SHELL_SANDBOX", Some("workspace")),
+        ]);
+        let client = DeveloperClient::new().unwrap();
+        let ctx = ToolCallContext::new("session".to_owned(), Some(cwd.clone()), None);
+        let call = |name: &'static str, arguments: rmcp::model::JsonObject| {
+            let (client, ctx) = (&client, &ctx);
+            async move {
+                client
+                    .call_tool(ctx, name, Some(arguments), CancellationToken::new())
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let key = secret.join("id_ed25519").display().to_string();
+        for path in [
+            key.clone(),
+            "link/id_ed25519".into(),
+            "../secret/id_ed25519".into(),
+        ] {
+            let edit = call(
+                "edit",
+                object!({"path": path.clone(), "before": "no such text", "after": "x"}),
+            )
+            .await;
+            let said = first_text(&edit);
+            assert_eq!(edit.is_error, Some(true), "{path}");
+            assert!(said.ends_with("Operation not permitted"), "{path}: {said}");
+            assert!(!said.contains("PRIVATE KEY"), "{path}: {said}");
+        }
+        let write = call("write", object!({"path": "link/planted", "content": "x"})).await;
+        assert_eq!(write.is_error, Some(true));
+        assert!(!secret.join("planted").exists());
+        let tree = call("tree", object!({"path": ".."})).await;
+        let listed = first_text(&tree);
+        assert!(
+            listed.contains("workspace") && !listed.contains("id_ed25519"),
+            "{listed}"
+        );
     }
 
     #[tokio::test]

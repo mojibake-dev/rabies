@@ -501,6 +501,92 @@ pub fn allow_for_good(paths: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// rabies: the private places ([`private`]) as the file tools keep them: a tool that reads
+/// or writes files refuses a path in one, and a walk through a directory leaves them out,
+/// as the shell can neither read nor write them. Empty while the shell runs unconfined, so
+/// the tools follow the shell's policy.
+#[derive(Clone, Debug, Default)]
+pub struct Private(Vec<PathBuf>);
+
+impl Private {
+    /// The private places under `policy`, from `working_dir`.
+    pub fn under(policy: SandboxPolicy, working_dir: Option<&Path>) -> Self {
+        Self(match policy {
+            SandboxPolicy::Off => Vec::new(),
+            _ => private(working_dir),
+        })
+    }
+
+    /// The private places under the policy outside plan mode.
+    pub fn configured(working_dir: Option<&Path>) -> Self {
+        Self::under(SandboxPolicy::configured(), working_dir)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(places: Vec<PathBuf>) -> Self {
+        Self(places)
+    }
+
+    /// Whether `path` lies in a private place, as the system would resolve it.
+    pub fn holds(&self, path: &Path) -> bool {
+        !self.0.is_empty() && self.holds_resolved(&resolved(path))
+    }
+
+    /// [`Self::holds`] for a path resolved already, such as an entry of a walk from a
+    /// resolved root that follows no links.
+    pub fn holds_resolved(&self, path: &Path) -> bool {
+        self.0.iter().any(|place| path.starts_with(place))
+    }
+
+    /// Leaves the private places out of a walk from `root`. The walk follows no links, so
+    /// an entry resolves to the resolved root and its path from there.
+    pub fn leave_out_of(&self, walk: &mut ignore::WalkBuilder, root: &Path) {
+        if self.0.is_empty() {
+            return;
+        }
+        let (walked, resolved_root, private) = (root.to_path_buf(), resolved(root), self.clone());
+        walk.filter_entry(move |entry| {
+            entry
+                .path()
+                .strip_prefix(&walked)
+                .map(|rel| !private.holds_resolved(&resolved_root.join(rel)))
+                .unwrap_or(true)
+        });
+    }
+
+    /// The refusal a file tool gives for `path`, in the shell's words; `None` when it may
+    /// go there.
+    pub fn refusal(&self, path: &Path) -> Option<String> {
+        self.holds(path)
+            .then(|| format!("{}: Operation not permitted", path.display()))
+    }
+}
+
+/// rabies: `path` as the system would resolve it: links followed as far as it exists,
+/// and `.` and `..` taken in the rest, which a write may yet create. So neither a link
+/// nor a `..` routes around a private place.
+pub fn resolved(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let parts: Vec<Component> = path.components().collect();
+    for split in (1..=parts.len()).rev() {
+        let head: PathBuf = parts[..split].iter().collect();
+        let Ok(mut resolved) = head.canonicalize() else {
+            continue;
+        };
+        for part in &parts[split..] {
+            match part {
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                Component::CurDir => {}
+                other => resolved.push(other.as_os_str()),
+            }
+        }
+        return resolved;
+    }
+    path.to_path_buf()
+}
+
 /// Places the shell may neither read nor connect to (see the module docs), plus
 /// `GOOSE_SHELL_SANDBOX_PRIVATE`. A place that contains the working directory is left
 /// out: the user chose to work there.
@@ -784,6 +870,35 @@ fn command(policy: SandboxPolicy, shell: &str, places: &Places) -> Option<tokio:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_place_is_found_through_a_link_and_through_dots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let secret = root.join("secret");
+        let open = root.join("open");
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::write(secret.join("key"), "k").unwrap();
+        std::fs::write(open.join("notes"), "n").unwrap();
+        std::os::unix::fs::symlink(&secret, open.join("link")).unwrap();
+        let private = Private::of(vec![secret.clone()]);
+
+        assert!(private.holds(&secret.join("key")));
+        assert!(private.holds(&secret.join("not-yet-written")));
+        assert!(private.holds(&open.join("link").join("key")));
+        assert!(private.holds(&open.join("..").join("secret").join("key")));
+        // A `..` after folders a write would create still lands where it points.
+        assert!(private.holds(&open.join("new/../../secret/made")));
+        assert!(!private.holds(&open.join("notes")));
+        assert!(!private.holds(&open.join("link-not")));
+        assert!(!Private::default().holds(&secret.join("key")));
+        let through = open.join("link").join("key");
+        assert_eq!(
+            private.refusal(&through),
+            Some(format!("{}: Operation not permitted", through.display()))
+        );
+    }
 
     fn counted(writable: usize, private: usize, guarded: usize) -> Places {
         let some = |n: usize| vec![PathBuf::from("/x"); n];

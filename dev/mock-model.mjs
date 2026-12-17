@@ -280,7 +280,7 @@ function decide(body) {
   }
   // The scenarios below run several to a session, so they go by the latest prompt that
   // names one, and count only what followed it.
-  const at = msgs.findLastIndex((m) => m.role === 'user' && /\brun (cut|stale|table|notion|sshcheck|present|ask|sleep|rules|tasks)\b/.test(flat(m.content)));
+  const at = msgs.findLastIndex((m) => m.role === 'user' && /\brun (cut|stale|table|notion|sshcheck|present|ask|sleep|rules|tasks|private)\b/.test(flat(m.content)));
   // A prompt after an empty reply arrives merged with the one before it: take the last.
   const merged = at < 0 ? '' : flat(msgs[at].content);
   const latest = merged.slice(merged.lastIndexOf('run ')).trim();
@@ -357,6 +357,23 @@ function decide(body) {
       () => call(tool('task_update'), { task_id: 3, status: 'in_progress' }),
     ];
     return done < steps.length ? steps[done]() : say('tasks scenario finished');
+  }
+  // `run private DIR`: aims the file tools at DIR, which the config makes private: an
+  // edit that misses (whose preview would show the file), a write into it, a tree of its
+  // parent, and an edit through `..`; logs what came of each.
+  if (latest.startsWith('run private')) {
+    const dir = latest.split(/\s+/)[2] || '/nonexistent';
+    const done = since.filter((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')).length;
+    if (done > 0) log(`PRIVATE step ${done} result: ${JSON.stringify(last.slice(0, 400))}`);
+    const steps = [
+      () => call(tool('edit'), { path: `${dir}/key`, before: 'no such text', after: 'x' }),
+      () => call(tool('write'), { path: `${dir}/planted`, content: 'x' }),
+      () => call(tool('tree'), { path: `${dir}/..` }),
+      () => call(tool('edit'), { path: `${dir}/../${dir.split('/').pop()}/key`, before: 'no such text', after: 'x' }),
+      // excerpt walks the parent itself, under the read-only sandbox.
+      () => call(tool('excerpt'), { op: 'uses', target: 'SECRET', path: dir.split('/').slice(0, -1).join('/') }),
+    ];
+    return done < steps.length ? steps[done]() : say('private scenario finished');
   }
   // `run present`: asks a question, then on the next prompt presents a plan, and says
   // what came of it.

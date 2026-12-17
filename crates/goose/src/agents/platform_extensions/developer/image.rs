@@ -165,6 +165,16 @@ async fn load_image(
     })
 }
 
+/// rabies: the file `source` names, as [`load_image_bytes`] reads it; `None` for a web
+/// address.
+pub(super) fn local_path(source: &str, working_dir: Option<&Path>) -> Option<PathBuf> {
+    match url::Url::parse(source) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => None,
+        Ok(url) if url.scheme() == "file" => url.to_file_path().ok(),
+        _ => Some(resolve_path(source, working_dir)),
+    }
+}
+
 async fn load_image_bytes(source: &str, working_dir: Option<&Path>) -> Result<Vec<u8>, String> {
     if let Ok(url) = url::Url::parse(source) {
         match url.scheme() {

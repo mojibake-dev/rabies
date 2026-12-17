@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
+use super::sandbox::Private;
 use ignore::{DirEntry, WalkBuilder};
 use rmcp::model::{CallToolResult, ContentBlock};
 use schemars::JsonSchema;
@@ -28,10 +29,16 @@ impl TreeTool {
 
     pub fn tree(&self, params: TreeParams) -> CallToolResult {
         let root = PathBuf::from(&params.path);
-        self.tree_at(root, params.depth)
+        self.tree_at(root, params.depth, &Private::default())
     }
 
-    pub fn tree_with_cwd(&self, params: TreeParams, working_dir: Option<&Path>) -> CallToolResult {
+    /// rabies: `private` places are refused as the root and left out of the walk.
+    pub fn tree_with_cwd(
+        &self,
+        params: TreeParams,
+        working_dir: Option<&Path>,
+        private: &Private,
+    ) -> CallToolResult {
         let path = PathBuf::from(&params.path);
         let root = if path.is_absolute() {
             path
@@ -42,10 +49,13 @@ impl TreeTool {
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(path)
         };
-        self.tree_at(root, params.depth)
+        self.tree_at(root, params.depth, private)
     }
 
-    fn tree_at(&self, root: PathBuf, depth: u32) -> CallToolResult {
+    fn tree_at(&self, root: PathBuf, depth: u32, private: &Private) -> CallToolResult {
+        if let Some(refusal) = private.refusal(&root) {
+            return CallToolResult::error(vec![ContentBlock::text(refusal)]);
+        }
         if !root.exists() {
             return CallToolResult::error(vec![ContentBlock::text(format!(
                 "Path does not exist: {}",
@@ -66,7 +76,7 @@ impl TreeTool {
             Some(depth as usize)
         };
 
-        let mut tree = collect_tree(&root, max_depth);
+        let mut tree = collect_tree(&root, max_depth, private);
         tree.compute_total_lines();
 
         let mut output = String::new();
@@ -167,8 +177,10 @@ impl DirectoryNode {
     }
 }
 
-fn collect_tree(root: &Path, max_depth: Option<usize>) -> DirectoryNode {
+fn collect_tree(root: &Path, max_depth: Option<usize>, private: &Private) -> DirectoryNode {
     let mut builder = WalkBuilder::new(root);
+    // rabies: a private place is not walked into.
+    private.leave_out_of(&mut builder, root);
     builder.git_ignore(true);
     builder.git_exclude(true);
     builder.git_global(true);
@@ -371,6 +383,45 @@ fn format_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_place_is_refused_as_the_root_and_left_out_of_a_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("secret")).unwrap();
+        std::fs::create_dir_all(root.join("open")).unwrap();
+        std::fs::write(root.join("secret/grades.txt"), "a\n").unwrap();
+        std::fs::write(root.join("open/notes.txt"), "n\n").unwrap();
+        std::os::unix::fs::symlink(root.join("secret"), root.join("open/link")).unwrap();
+        let private = Private::of(vec![root.join("secret")]);
+        let tree = |path: &str| {
+            let result = TreeTool::new().tree_with_cwd(
+                TreeParams {
+                    path: path.to_string(),
+                    depth: 0,
+                },
+                Some(&root),
+                &private,
+            );
+            let text = result.content[0].as_text().unwrap().text.clone();
+            (result.is_error == Some(true), text)
+        };
+
+        let (failed, listed) = tree(".");
+        assert!(!failed, "{listed}");
+        assert!(listed.contains("notes.txt"), "{listed}");
+        assert!(
+            !listed.contains("secret") && !listed.contains("grades"),
+            "{listed}"
+        );
+        for path in ["secret", "open/link", "open/../secret"] {
+            let (failed, said) = tree(path);
+            assert!(
+                failed && said.ends_with("Operation not permitted"),
+                "{path}: {said}"
+            );
+        }
+    }
     use rmcp::model::ContentBlock;
     use tempfile::TempDir;
 

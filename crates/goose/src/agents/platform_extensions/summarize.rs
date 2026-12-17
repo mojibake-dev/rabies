@@ -1,3 +1,4 @@
+use crate::agents::platform_extensions::developer::sandbox::Private;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -249,6 +250,8 @@ fn collect_files(
     })?;
     let mut files = Vec::new();
     let mut total_size: usize = 0;
+    // rabies: the places the shell may not read, this tool doesn't either.
+    let private = Private::configured(Some(working_dir));
 
     for path_str in paths {
         if Path::new(path_str).is_absolute() {
@@ -271,6 +274,13 @@ fn collect_files(
             ));
         }
 
+        if private.holds_resolved(&canonical_path) {
+            return Err(format!(
+                "{}: Operation not permitted",
+                joined_path.display()
+            ));
+        }
+
         if canonical_path.is_dir() {
             collect_from_dir(
                 &canonical_path,
@@ -278,6 +288,7 @@ fn collect_files(
                 extensions,
                 gitignore,
                 &mut total_size,
+                &private,
             )?;
         } else if canonical_path.is_file() && should_include_file(&canonical_path, extensions) {
             collect_file(&canonical_path, &mut files, &mut total_size)?;
@@ -293,6 +304,7 @@ fn collect_from_dir(
     extensions: &Option<Vec<String>>,
     gitignore: &Gitignore,
     total_size: &mut usize,
+    private: &Private,
 ) -> Result<(), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("Failed to read directory: {}", e))?;
     let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
@@ -316,12 +328,13 @@ fn collect_from_dir(
         let is_dir = metadata.is_dir();
         let is_file = metadata.is_file();
 
-        if gitignore.matched(&path, is_dir).is_ignore() {
+        // The walk starts from a resolved path and follows no links.
+        if gitignore.matched(&path, is_dir).is_ignore() || private.holds_resolved(&path) {
             continue;
         }
 
         if is_dir {
-            collect_from_dir(&path, files, extensions, gitignore, total_size)?;
+            collect_from_dir(&path, files, extensions, gitignore, total_size, private)?;
         } else if is_file && should_include_file(&path, extensions) {
             collect_file(&path, files, total_size)?;
         }

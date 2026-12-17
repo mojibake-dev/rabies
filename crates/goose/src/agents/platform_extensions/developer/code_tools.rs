@@ -151,9 +151,12 @@ fn excerpt_args(params: &ExcerptParams) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
+/// rabies: `confined`, excerpt runs under the shell's read-only sandbox, so it reads only
+/// where the shell may, private places left out wherever its walk goes.
 pub async fn excerpt(
     params: ExcerptParams,
     cwd: Option<&Path>,
+    confined: bool,
     cancel: CancellationToken,
 ) -> CallToolResult {
     let args = match excerpt_args(&params) {
@@ -163,7 +166,11 @@ pub async fn excerpt(
     let Some(bin) = installed(EXCERPT) else {
         return not_installed(EXCERPT, EXCERPT_INSTALL);
     };
-    finished(EXCERPT, run(&bin, &args, None, cwd, RUN_FOR, &cancel).await)
+    let confined = confined.then_some(super::sandbox::SandboxPolicy::ReadOnly { network: false });
+    finished(
+        EXCERPT,
+        run_under(confined, &bin, &args, None, cwd, RUN_FOR, &cancel).await,
+    )
 }
 
 pub async fn splice(
@@ -311,7 +318,23 @@ async fn run(
     limit: Duration,
     cancel: &CancellationToken,
 ) -> io::Result<Output> {
-    let mut command = Command::new(bin);
+    run_under(None, bin, args, stdin, cwd, limit, cancel).await
+}
+
+/// [`run`], under `sandbox` when it names a policy the shell's sandbox can apply here.
+async fn run_under(
+    sandbox: Option<super::sandbox::SandboxPolicy>,
+    bin: &Path,
+    args: &[String],
+    stdin: Option<&str>,
+    cwd: Option<&Path>,
+    limit: Duration,
+    cancel: &CancellationToken,
+) -> io::Result<Output> {
+    let confined = sandbox
+        .zip(bin.to_str())
+        .and_then(|(policy, bin)| super::sandbox::sandboxed(policy, bin, cwd, &[]));
+    let mut command = confined.unwrap_or_else(|| Command::new(bin));
     command
         .args(args)
         .stdin(if stdin.is_some() {

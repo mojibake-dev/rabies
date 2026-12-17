@@ -120,7 +120,12 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     git runs code from or follows elsewhere: config, hooks, the `.git` entry and the
     worktree pointers. Changes there never show in `git diff`.
   - In every mode the shell can neither read, write nor connect to other agents'
-    sessions, scratch folders or inbox sockets. It also has no way out of the
+    sessions, scratch folders or inbox sockets, nor the places
+    `RABIES_SHELL_SANDBOX_PRIVATE` names. The file tools keep out of them too:
+    `write`, `edit`, `splice`, `tree`, `read_image`, `analyze` and `summarize`
+    refuse a path in one, resolved through links and `..` as the system would, with
+    the shell's "Operation not permitted", and leave them out of a directory walk;
+    `excerpt` runs under the read-only sandbox. It also has no way out of the
     sandbox, after sandbox-runtime: no `authd` (admin password prompts), no opening
     apps or documents, Apple Events or launchd jobs, no signalling or debugging
     processes outside the sandbox, no typing into the terminal (`TIOCSTI`), and no
