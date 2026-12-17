@@ -706,6 +706,27 @@ async fn requested_model_is_recorded_without_resolved_model() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn the_ledger_records_the_model_each_call_asked_for() -> Result<()> {
+    let (pipeline, api) = test_pipeline().await?;
+    api.on("hello").reply("hi there");
+
+    let result = pipeline.run(["hello"]).await?;
+    let requested = &result.session.model_config.as_ref().unwrap().model_name;
+    let services = pipeline.services().await;
+    let pool = services.session_manager.storage().pool().await?;
+    let recorded: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT requested_model FROM usage_ledger WHERE session_id = ?")
+            .bind(&pipeline.session_id)
+            .fetch_all(pool)
+            .await?;
+    assert!(!recorded.is_empty());
+    assert!(recorded
+        .iter()
+        .all(|model| model.as_ref() == Some(requested)));
+    Ok(())
+}
+
 async fn turn(pipeline: &super::pipeline::TestPipeline) -> oi_kit_providers::model::ModelConfig {
     pipeline
         .services()

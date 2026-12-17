@@ -718,7 +718,7 @@ impl Provider for CodexProvider {
             ProviderError::RequestFailed(format!("Failed to write request log: {}", e))
         })?;
 
-        let provider_usage = ProviderUsage::new(model_config.model_name.clone(), usage);
+        let provider_usage = ProviderUsage::new(ProviderUsage::answered_by(None), usage);
         Ok(super::base::stream_from_single_message(
             message,
             provider_usage,

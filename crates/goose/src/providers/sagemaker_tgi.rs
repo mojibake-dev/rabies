@@ -328,7 +328,6 @@ impl Provider for SageMakerTgiProvider {
         } else {
             Some(session_id.as_str())
         };
-        let model_name = &model_config.model_name;
 
         let request_payload = self
             .create_tgi_request(model_config, system, messages)
@@ -361,7 +360,7 @@ impl Provider for SageMakerTgiProvider {
             Some(&usage),
         )?;
 
-        let provider_usage = ProviderUsage::new(model_name.to_string(), usage);
+        let provider_usage = ProviderUsage::new(ProviderUsage::answered_by(None), usage);
         Ok(super::base::stream_from_single_message(
             message,
             provider_usage,

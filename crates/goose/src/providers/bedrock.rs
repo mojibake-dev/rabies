@@ -689,7 +689,6 @@ impl BedrockProvider {
         system: &str,
         messages: &[Message],
         tools: &[Tool],
-        model_name: &str,
     ) -> Result<MessageStream, ProviderError> {
         let (bedrock_message, bedrock_usage, stop_reason) = self
             .with_retry(|| {
@@ -736,7 +735,7 @@ impl BedrockProvider {
             Some(&usage),
         )?;
 
-        let provider_usage = ProviderUsage::new(model_name.to_string(), usage)
+        let provider_usage = ProviderUsage::new(ProviderUsage::answered_by(None), usage)
             .with_finish_reasons(vec![stop_reason.as_str().to_string()]);
         Ok(super::base::stream_from_single_message(
             message,
@@ -1091,19 +1090,10 @@ impl Provider for BedrockProvider {
             return stream_responses_compat(response, log);
         }
 
-        let model_name = model_config.model_name.clone();
-
         // Escape hatch: restore the previous blocking-Converse behaviour.
         if self.streaming_disabled() {
             return self
-                .stream_via_converse(
-                    model_config,
-                    session_id_opt,
-                    system,
-                    messages,
-                    tools,
-                    &model_name,
-                )
+                .stream_via_converse(model_config, session_id_opt, system, messages, tools)
                 .await;
         }
 
@@ -1195,7 +1185,7 @@ impl Provider for BedrockProvider {
 
                 let (messages, usage) = process_stream_event(event, &mut state, &message_id);
                 if let Some(usage) = usage {
-                    final_usage = Some(ProviderUsage::new(model_name.clone(), usage));
+                    final_usage = Some(ProviderUsage::new(ProviderUsage::answered_by(None), usage));
                 }
                 for message in messages {
                     if let Some(text) = message.content.first().and_then(|c| c.as_text()) {
@@ -1221,7 +1211,7 @@ impl Provider for BedrockProvider {
             }
 
             let mut usage = final_usage
-                .unwrap_or_else(|| ProviderUsage::new(model_name.clone(), Usage::default()))
+                .unwrap_or_else(|| ProviderUsage::new(ProviderUsage::answered_by(None), Usage::default()))
                 .with_first_token_at(first_token_at);
             if let Some(reason) = stop_reason.as_ref().map(|reason| reason.as_str().to_string()) {
                 usage.finish_reasons = Some(vec![reason]);
@@ -1355,7 +1345,7 @@ mod tests {
 
         let messages = vec![Message::user().with_text("hi")];
         let stream = provider
-            .stream_via_converse(&model, None, "", &messages, &[], &model.model_name)
+            .stream_via_converse(&model, None, "", &messages, &[])
             .await
             .unwrap();
         stream.map(|item| item.unwrap()).collect().await

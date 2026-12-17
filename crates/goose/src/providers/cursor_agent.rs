@@ -562,7 +562,7 @@ impl Provider for CursorAgentProvider {
         let mut log = start_log(model_config, &payload)?;
         log.write(&response, Some(&usage))?;
 
-        let provider_usage = ProviderUsage::new(model_config.model_name.clone(), usage);
+        let provider_usage = ProviderUsage::new(ProviderUsage::answered_by(None), usage);
         Ok(stream_from_single_message(message, provider_usage))
     }
 }

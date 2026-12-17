@@ -146,7 +146,10 @@ impl OpenAiCompatibleProvider {
             })?;
             let usage_json = json.get("usage").unwrap_or(&Value::Null);
             let usage_data = get_usage(usage_json);
-            let mut usage = ProviderUsage::new(model_config.model_name.clone(), usage_data);
+            let mut usage = ProviderUsage::new(
+                ProviderUsage::answered_by(json.get("model").and_then(Value::as_str)),
+                usage_data,
+            );
             usage.request_id = request_id;
             record_response_metadata(&mut usage, &json);
             if let Some(cost) = get_cost(usage_json) {

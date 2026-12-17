@@ -494,7 +494,10 @@ impl OpenAiProvider {
                 responses_api_to_message(&parsed).map_err(|e| annotate(ProviderError::from(e)))?;
             let usage_data = get_responses_usage(&parsed);
             let usage_json = json.get("usage").unwrap_or(&serde_json::Value::Null);
-            let mut usage = ProviderUsage::new(model_config.model_name.clone(), usage_data);
+            let mut usage = ProviderUsage::new(
+                ProviderUsage::answered_by(json.get("model").and_then(serde_json::Value::as_str)),
+                usage_data,
+            );
             usage.request_id = request_id;
             usage.response_id = Some(parsed.id.clone());
             let finish_reason = json
@@ -1019,7 +1022,12 @@ impl Provider for OpenAiProvider {
 
                 let usage_json = json.get("usage").unwrap_or(&serde_json::Value::Null);
                 let usage_data = get_usage(usage_json);
-                let mut usage = ProviderUsage::new(model_config.model_name.clone(), usage_data);
+                let mut usage = ProviderUsage::new(
+                    ProviderUsage::answered_by(
+                        json.get("model").and_then(serde_json::Value::as_str),
+                    ),
+                    usage_data,
+                );
                 usage.request_id = request_id;
                 record_response_metadata(&mut usage, &json);
                 if let Some(cost) = get_cost(usage_json) {

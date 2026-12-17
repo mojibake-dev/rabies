@@ -17,13 +17,8 @@ pub fn strip_unicode_tags(text: &str) -> String {
 
 /// Extract the model name from a JSON object. Common with most providers to have this top level attribute.
 pub fn get_model(data: &serde_json::Value) -> String {
-    if let Some(model) = data.get("model") {
-        if let Some(model_str) = model.as_str() {
-            model_str.to_string()
-        } else {
-            "Unknown".to_string()
-        }
-    } else {
-        "Unknown".to_string()
-    }
+    // rabies: the same "unknown" every path records when the response names no model.
+    crate::conversation::token_usage::ProviderUsage::answered_by(
+        data.get("model").and_then(|model| model.as_str()),
+    )
 }

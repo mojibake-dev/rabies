@@ -815,6 +815,8 @@ impl Provider for ClaudeCodeProvider {
 
             process.needs_drain = true;
             let mut line = String::new();
+            // rabies: the model that answered, once a message names it.
+            let mut answered_by: Option<String> = None;
             let mut accumulated_usage = Usage::default();
             let mut stream_error: Option<ProviderError> = None;
             let stream_timestamp = chrono::Utc::now().timestamp();
@@ -863,6 +865,15 @@ impl Provider for ClaudeCodeProvider {
                                                 }
                                             }
                                             Some("message_start") => {
+                                                // rabies: the model that answered, as the
+                                                // message names it.
+                                                if let Some(model) = event
+                                                    .get("message")
+                                                    .and_then(|m| m.get("model"))
+                                                    .and_then(|m| m.as_str())
+                                                {
+                                                    answered_by = Some(model.to_string());
+                                                }
                                                 if let Some(usage_info) = event
                                                     .get("message")
                                                     .and_then(|m| m.get("usage"))
@@ -1040,7 +1051,10 @@ impl Provider for ClaudeCodeProvider {
                 Err(err)?;
             }
 
-            let provider_usage = ProviderUsage::new(model_name, accumulated_usage);
+            let provider_usage = ProviderUsage::new(
+                ProviderUsage::answered_by(answered_by.as_deref()),
+                accumulated_usage,
+            );
             yield (None, Some(provider_usage));
         }))
     }

@@ -224,7 +224,6 @@ impl Provider for GeminiCliProvider {
             prompt_write,
         } = self.spawn_command(system, messages, &model_config.model_name)?;
         let session_id_lock = Arc::clone(&self.cli_session_id);
-        let model_name = model_config.model_name.clone();
         let message_id = uuid::Uuid::new_v4().to_string();
 
         let stderr = child.stderr.take();
@@ -328,7 +327,7 @@ impl Provider for GeminiCliProvider {
                     "Failed to write prompt to stdin: {e}"
                 )))?;
 
-            let provider_usage = ProviderUsage::new(model_name, accumulated_usage);
+            let provider_usage = ProviderUsage::new(ProviderUsage::answered_by(None), accumulated_usage);
             yield (None, Some(provider_usage));
         }))
     }

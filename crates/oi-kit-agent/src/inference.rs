@@ -614,7 +614,11 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
                         )
                     }
                 };
-                if let Some(usage) = usage_opt {
+                if let Some(mut usage) = usage_opt {
+                    // rabies: the ledger keeps what was asked beside what answered.
+                    usage
+                        .requested_model
+                        .get_or_insert_with(|| model_config.model_name.clone());
                     record_chat_usage(&tracing::Span::current(), &usage);
                     let mut output = self.output();
                     output.usage.truncate(attempt_start);

@@ -49,7 +49,10 @@ pub(crate) fn resolve_usage_cost(
     if let Some(cost) = usage.cost {
         return (Some(cost), Some(CostSource::ProviderReported));
     }
-    match provider.and_then(|provider| estimate_model_cost(provider, &usage.model, &usage.usage)) {
+    let Some(model) = usage.priced_model() else {
+        return (None, None);
+    };
+    match provider.and_then(|provider| estimate_model_cost(provider, model, &usage.usage)) {
         Some(cost) => (Some(cost), Some(CostSource::Estimated)),
         None => (None, None),
     }

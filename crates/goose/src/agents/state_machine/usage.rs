@@ -59,11 +59,12 @@ pub(super) async fn record(
 ) -> Result<()> {
     let ledger = MessageUsage::from_provider_usage(usage, compaction);
     session_manager
-        .record_usage_metrics(
+        .record_requested_usage_metrics(
             &session.id,
             session.schedule_id.clone(),
             usage.usage,
             &usage.model,
+            usage.requested_model.as_deref(),
             &ledger,
         )
         .await?;

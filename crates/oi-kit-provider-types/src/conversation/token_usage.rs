@@ -4,9 +4,18 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+/// rabies: what [`ProviderUsage::model`] holds when the response named no model: the
+/// model that answered is not known, whatever was asked for.
+pub const UNREPORTED_MODEL: &str = "unknown";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderUsage {
+    /// The model that answered, as the response named it, or [`UNREPORTED_MODEL`].
     pub model: String,
+    /// rabies: the model the call asked for, set where the call is made; a router or a
+    /// gateway may answer with another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
     pub usage: Usage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<ProviderStats>,
@@ -58,6 +67,7 @@ impl ProviderUsage {
     pub fn new(model: String, usage: Usage) -> Self {
         Self {
             model,
+            requested_model: None,
             usage,
             stats: None,
             cost: None,
@@ -67,6 +77,23 @@ impl ProviderUsage {
             request_id: None,
             additional_data: None,
         }
+    }
+
+    /// rabies: the model a response named, or [`UNREPORTED_MODEL`] when it named none.
+    pub fn answered_by(named: Option<&str>) -> String {
+        named
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .unwrap_or(UNREPORTED_MODEL)
+            .to_string()
+    }
+
+    /// rabies: the model to price the call by: the one that answered, or the one asked
+    /// for when the response named none.
+    pub fn priced_model(&self) -> Option<&str> {
+        Some(self.model.as_str())
+            .filter(|model| *model != UNREPORTED_MODEL)
+            .or(self.requested_model.as_deref())
     }
 
     pub fn with_stats(mut self, stats: ProviderStats) -> Self {
@@ -214,6 +241,24 @@ impl Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_model_that_answered_is_kept_apart_from_the_one_asked_for() {
+        assert_eq!(
+            ProviderUsage::answered_by(Some("gpt-4o-2024-08-06")),
+            "gpt-4o-2024-08-06"
+        );
+        assert_eq!(ProviderUsage::answered_by(Some("  ")), UNREPORTED_MODEL);
+        assert_eq!(ProviderUsage::answered_by(None), UNREPORTED_MODEL);
+
+        // A call is priced by the model that answered, else by the one asked for.
+        let mut usage = ProviderUsage::new(ProviderUsage::answered_by(None), Usage::default());
+        assert_eq!(usage.priced_model(), None);
+        usage.requested_model = Some("gpt-4o".to_string());
+        assert_eq!(usage.priced_model(), Some("gpt-4o"));
+        usage.model = "gpt-4o-mini".to_string();
+        assert_eq!(usage.priced_model(), Some("gpt-4o-mini"));
+    }
     use anyhow::Result;
     use serde_json::json;
 

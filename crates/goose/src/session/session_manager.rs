@@ -36,6 +36,9 @@ use std::sync::{Arc, LazyLock};
 use tracing::{info, warn};
 
 pub const CURRENT_SCHEMA_VERSION: i32 = 18;
+/// rabies: the ledger's column for the model a call asked for; `model` holds the one that
+/// answered.
+pub const REQUESTED_MODEL_COLUMN: &str = "requested_model";
 pub const SESSIONS_FOLDER: &str = "sessions";
 pub const DB_NAME: &str = "sessions.db";
 const MILLISECOND_TIMESTAMP_THRESHOLD: i64 = 10_000_000_000;
@@ -603,8 +606,37 @@ impl SessionManager {
         model: &str,
         ledger: &MessageUsage,
     ) -> Result<()> {
+        self.record_requested_usage_metrics(
+            session_id,
+            schedule_id,
+            current_usage,
+            model,
+            None,
+            ledger,
+        )
+        .await
+    }
+
+    /// rabies: [`Self::record_usage_metrics`], with the model the call asked for kept
+    /// beside the one that answered, so the ledger can tell a substitution from a match.
+    pub async fn record_requested_usage_metrics(
+        &self,
+        session_id: &str,
+        schedule_id: Option<String>,
+        current_usage: Usage,
+        model: &str,
+        requested_model: Option<&str>,
+        ledger: &MessageUsage,
+    ) -> Result<()> {
         self.storage
-            .record_usage_metrics(session_id, schedule_id, current_usage, model, ledger)
+            .record_usage_metrics(
+                session_id,
+                schedule_id,
+                current_usage,
+                model,
+                requested_model,
+                ledger,
+            )
             .await
     }
 
@@ -1057,10 +1089,13 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Session {
     }
 }
 
+/// `model` is the model that answered, as its response named it; rabies keeps
+/// `requested_model`, the one the call asked for, beside it ([`REQUESTED_MODEL_COLUMN`]).
 async fn insert_usage_ledger_row(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     session_id: &str,
     model: Option<&str>,
+    requested_model: Option<&str>,
     usage: &MessageUsage,
 ) -> Result<()> {
     let cost_source = usage.cost_source.map(|cs| match cs {
@@ -1071,16 +1106,17 @@ async fn insert_usage_ledger_row(
     sqlx::query(
         r#"
         INSERT INTO usage_ledger (
-            session_id, created_timestamp, model,
+            session_id, created_timestamp, model, requested_model,
             input_tokens, output_tokens, total_tokens,
             cache_read_tokens, cache_write_tokens,
             cost, cost_source, is_compaction
         )
-        VALUES (?, strftime('%s','now'), ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, strftime('%s','now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(session_id)
     .bind(model)
+    .bind(requested_model)
     .bind(usage.input_tokens)
     .bind(usage.output_tokens)
     .bind(usage.total_tokens)
@@ -1304,6 +1340,31 @@ impl SessionStorage {
 
         tx.commit().await?;
 
+        Self::add_rabies_columns(pool).await
+    }
+
+    /// rabies: the columns rabies adds to goose's tables, each added once if it is
+    /// missing, on every open. They stay outside goose's schema versions, so goose's own
+    /// migrations keep their numbers through the nightly merge.
+    async fn add_rabies_columns(pool: &Pool<Sqlite>) -> Result<()> {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        for (table, column) in [("usage_ledger", REQUESTED_MODEL_COLUMN)] {
+            let present = sqlx::query_scalar::<_, i32>(AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?"
+            )))
+            .bind(column)
+            .fetch_one(&mut *tx)
+            .await?
+                > 0;
+            if !present {
+                sqlx::query(AssertSqlSafe(format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} TEXT"
+                )))
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1443,7 +1504,7 @@ impl SessionStorage {
         }
 
         tx.commit().await?;
-        Ok(())
+        Self::add_rabies_columns(pool).await
     }
 
     async fn get_schema_version(tx: &mut sqlx::Transaction<'_, Sqlite>) -> Result<i32> {
@@ -2773,6 +2834,7 @@ impl SessionStorage {
         schedule_id: Option<String>,
         current_usage: Usage,
         model: &str,
+        requested_model: Option<&str>,
         ledger: &MessageUsage,
     ) -> Result<()> {
         let pool = self.pool().await?;
@@ -2851,7 +2913,7 @@ impl SessionStorage {
         .execute(&mut *tx)
         .await?;
 
-        insert_usage_ledger_row(&mut tx, session_id, Some(model), ledger).await?;
+        insert_usage_ledger_row(&mut tx, session_id, Some(model), requested_model, ledger).await?;
 
         tx.commit().await?;
         Ok(())
@@ -6091,7 +6153,7 @@ mod tests {
     ) -> Result<()> {
         let pool = sm.storage().pool().await?;
         let mut tx = pool.begin().await?;
-        insert_usage_ledger_row(&mut tx, session_id, None, usage).await?;
+        insert_usage_ledger_row(&mut tx, session_id, None, None, usage).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -6122,6 +6184,66 @@ mod tests {
         let child_totals = sm.get_session_usage_totals(&child).await.unwrap();
         assert_eq!(child_totals.accumulated_usage.input_tokens, Some(40));
         assert!((child_totals.accumulated_cost.unwrap() - 0.04).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn the_ledger_keeps_the_requested_model_beside_the_one_that_answered() {
+        let temp_dir = TempDir::new().unwrap();
+        let sm = SessionManager::new(temp_dir.path().to_path_buf());
+        let id = new_session(&sm).await;
+        for (answered, requested) in [("gpt-4o-mini", "gpt-4o"), ("unknown", "gpt-4o")] {
+            sm.record_requested_usage_metrics(
+                &id,
+                None,
+                Usage::new(Some(10), Some(2), Some(12)),
+                answered,
+                Some(requested),
+                &message_usage(10, 2, 0.0, false),
+            )
+            .await
+            .unwrap();
+        }
+        let pool = sm.storage().pool().await.unwrap();
+        let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT model, requested_model FROM usage_ledger WHERE session_id = ? ORDER BY id",
+        )
+        .bind(&id)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (Some("gpt-4o-mini".to_string()), Some("gpt-4o".to_string())),
+                (Some("unknown".to_string()), Some("gpt-4o".to_string())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ledger_from_before_the_requested_model_gains_the_column_once() {
+        let temp_dir = TempDir::new().unwrap();
+        let pool = SessionStorage::create_pool(
+            &temp_dir.path().join("sessions.db"),
+            SqlitePoolOptions::new().max_connections(1),
+        );
+        SessionStorage::create_schema(&pool).await.unwrap();
+        sqlx::query("ALTER TABLE usage_ledger DROP COLUMN requested_model")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let has_column = |pool: Pool<Sqlite>| async move {
+            sqlx::query_scalar::<_, i32>(
+                "SELECT COUNT(*) FROM pragma_table_info('usage_ledger') WHERE name = 'requested_model'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(has_column(pool.clone()).await, 0);
+        SessionStorage::run_migrations(&pool).await.unwrap();
+        SessionStorage::run_migrations(&pool).await.unwrap();
+        assert_eq!(has_column(pool.clone()).await, 1);
     }
 
     #[tokio::test]
