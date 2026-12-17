@@ -366,8 +366,8 @@ function decide(body) {
     if (!latest.includes('go')) return say('Which drive should the test use?');
     return call(tool('present_plan'), { plan: '1. Document the cutover in docs/plans.\n2. Add a ROADMAP item.' });
   }
-  // `run ask`: asks the user two questions with ask_user, one with options and one
-  // open, and logs the answers that came back.
+  // `run ask`: asks the user three questions with ask_user: pick one, pick any and an
+  // open one, and logs the answers that came back.
   if (latest.startsWith('run ask')) {
     const done = since.filter((m) => m.role === 'assistant' && Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')).length;
     if (done > 0) {
@@ -379,6 +379,11 @@ function decide(body) {
         { question: 'Erase media-2tb-copy on the 990 PRO?', options: [
           { label: 'Erase', description: 'the test gets the whole drive' },
           { label: 'Keep', description: 'the test shrinks to the free space' },
+        ] },
+        { question: 'Which checks should run first?', multiSelect: true, options: [
+          { label: 'SMART', description: 'the drive reports its own health' },
+          { label: 'badblocks', description: 'a read pass over every sector' },
+          { label: 'fsck', description: 'the filesystem, unmounted' },
         ] },
         { question: 'Which host should I read first?' },
       ],

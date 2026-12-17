@@ -30,9 +30,10 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   annotations. Each turn reminds it, as Claude Code's plan mode does, to explore until
   it understands the task, to ask where what you want is unclear or a decision is
   yours, and to end the turn with a question or a plan. It asks with `ask_user`, in any
-  mode, as Claude Code asks with AskUserQuestion: one to four questions, each a list of
-  its options plus "Something else" for your own words, or a line to type in, and the
-  turn waits for the answers. A headless run (`rabies run`) declines the question, and
+  mode, as Claude Code asks with AskUserQuestion: one to four questions, each a pick one
+  (radio marks) or a pick any (boxes to tick with space), its options spaced out with
+  what each means under them, plus a row for your own words that you type into in
+  place; an open question is that row alone. The turn waits for the answers. A headless run (`rabies run`) declines the question, and
   the model hears that nobody answered, where goose stopped the run. In a test of
   planning core's move to FreeBSD, no run asked before planning to erase a pool. It
   leaves through

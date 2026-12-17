@@ -9,6 +9,9 @@ use std::io;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+// rabies: Lyssa's own questions.
+#[cfg(unix)]
+pub(super) mod ask;
 #[cfg(any(windows, test))]
 mod console_line;
 #[cfg(windows)]
@@ -109,51 +112,19 @@ pub(super) fn output() -> Term {
 pub(super) fn choose(
     prompt: &str,
     options: &[&str],
-    selected: usize,
+    mut selected: usize,
     shortcuts: &[char],
     cancel: &CancellationToken,
 ) -> io::Result<Option<usize>> {
-    Ok(
-        pick(prompt, options, selected, shortcuts, None, cancel)?.and_then(|picked| match picked {
-            Picked::Row(index) => Some(index),
-            Picked::Wrote(_) => None,
-        }),
-    )
-}
-
-/// rabies: what a pick from a list came to: a row, or what was typed into the row that
-/// takes text.
-pub(super) enum Picked {
-    Row(usize),
-    Wrote(String),
-}
-
-/// rabies: a list to pick a row from, as [`choose`], where the row `write_in` (an answer
-/// in the user's own words) is a text field, as in Claude Code's questions: typing goes
-/// into it from any row, and Enter there sends what was typed. Arrows move between rows,
-/// and within the text on that row.
-pub(super) fn pick(
-    prompt: &str,
-    options: &[&str],
-    mut selected: usize,
-    shortcuts: &[char],
-    write_in: Option<usize>,
-    cancel: &CancellationToken,
-) -> io::Result<Option<Picked>> {
     let term = Term::stderr();
-    if !prompt.is_empty() {
-        term.write_line(&form_text(prompt, term.size().1))?;
-    }
+    term.write_line(&form_text(prompt, term.size().1))?;
     #[cfg(windows)]
     let stdin = io::stdin().lock();
     #[cfg(windows)]
     let mut input = match windows::Input::new(&stdin)? {
         windows::Input::Console(handle, mode) => windows::ConsoleInput::enter(handle, mode)?,
         windows::Input::Pipe(handle) => {
-            return Ok(windows::choose_from_pipe(
-                handle, &term, options, selected, shortcuts, cancel,
-            )?
-            .map(Picked::Row));
+            return windows::choose_from_pipe(handle, &term, options, selected, shortcuts, cancel);
         }
     };
     #[cfg(not(windows))]
@@ -162,105 +133,55 @@ pub(super) fn pick(
     // The use-dev-tty reader honors its poll timeout when stdin is nonblocking.
     let mut stdin = super::cancellable_stdin::Input::new(io::stdin().lock(), cancel)?;
     let mut previous_rows = 0;
-    let mut text = cliclack::StringCursor::default();
 
     let choice = loop {
         if previous_rows > 0 {
             term.clear_last_lines(previous_rows)?;
         }
         let (height, width) = term.size();
-        let room = usize::from(width.saturating_sub(4));
-        let keys_row = usize::from(write_in.is_some());
-        let rows = usize::from(height.saturating_sub(2 + keys_row as u16)).clamp(1, options.len());
+        let rows = usize::from(height.saturating_sub(2)).clamp(1, options.len());
         let start = (selected + 1).saturating_sub(rows);
         for (index, label) in options.iter().enumerate().skip(start).take(rows) {
+            let label = console::truncate_str(label, usize::from(width.saturating_sub(4)), "…");
             let marker = if index == selected { "›" } else { " " };
-            let shown = if Some(index) == write_in {
-                written_row(&text, label, index == selected, room)
-            } else {
-                console::truncate_str(label, room, "…").into_owned()
-            };
-            term.write_str(&format!("| {marker} {shown}\r\n"))?;
+            term.write_str(&format!("| {marker} {label}\r\n"))?;
         }
         previous_rows = rows;
-        if write_in.is_some() {
-            let keys = "\u{2191}\u{2193} to pick \u{00B7} type to answer in your own words \u{00B7} enter to send \u{00B7} esc to stop";
-            let keys = console::truncate_str(keys, usize::from(width.saturating_sub(4)), "…");
-            term.write_str(&format!("|   {}\r\n", console::style(keys).dim()))?;
-            previous_rows += 1;
-        }
 
         #[cfg(windows)]
         let key = input.next_key(cancel)?;
         #[cfg(not(windows))]
         let key = next_key(cancel)?;
-        let Some(key) = key else {
-            break None;
-        };
-        let writing = write_in.is_some_and(|row| row == selected);
-        let typed = matches!(key.code, KeyCode::Char(_))
-            && !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Enter if writing => {
-                let answer = text.to_string();
-                if !answer.trim().is_empty() {
-                    break Some(Picked::Wrote(answer.trim().to_string()));
-                }
-            }
-            KeyCode::Enter => break Some(Picked::Row(selected)),
-            KeyCode::Char(value) if typed && write_in.is_some() => {
-                selected = write_in.unwrap_or(selected);
-                text.insert(value);
-            }
-            KeyCode::Backspace if writing => text.delete_left(),
-            KeyCode::Delete if writing => text.delete_right(),
-            KeyCode::Left if writing => text.move_left(),
-            KeyCode::Right if writing => text.move_right(),
-            KeyCode::Home if writing => text.move_home(),
-            KeyCode::End if writing => text.move_end(),
-            KeyCode::Up | KeyCode::Left | KeyCode::Char('k' | 'h') => {
+        match key.map(|key| key.code) {
+            Some(KeyCode::Enter) => break Some(selected),
+            Some(KeyCode::Up | KeyCode::Left | KeyCode::Char('k' | 'h')) => {
                 selected = if shortcuts.is_empty() {
                     selected.saturating_sub(1)
                 } else {
                     1 - selected
                 };
             }
-            KeyCode::Down | KeyCode::Right | KeyCode::Char('j' | 'l') => {
+            Some(KeyCode::Down | KeyCode::Right | KeyCode::Char('j' | 'l')) => {
                 selected = if shortcuts.is_empty() {
                     (selected + 1).min(options.len() - 1)
                 } else {
                     1 - selected
                 };
             }
-            KeyCode::Home => selected = 0,
-            KeyCode::End => selected = options.len() - 1,
-            KeyCode::Char(value) => {
+            Some(KeyCode::Home) => selected = 0,
+            Some(KeyCode::End) => selected = options.len() - 1,
+            Some(KeyCode::Char(value)) => {
                 if let Some(index) = shortcuts
                     .iter()
                     .position(|&shortcut| shortcut.eq_ignore_ascii_case(&value))
                 {
-                    break Some(Picked::Row(index));
+                    break Some(index);
                 }
             }
+            None => break None,
             _ => {}
         }
     };
-    // rabies: a list that takes text leaves only the answer given, under its question.
-    if write_in.is_some() && previous_rows > 0 {
-        term.clear_last_lines(previous_rows)?;
-        let given = match &choice {
-            Some(Picked::Wrote(text)) => Some(text.as_str()),
-            Some(Picked::Row(index)) => options.get(*index).copied(),
-            None => None,
-        };
-        if let Some(given) = given {
-            let width = usize::from(term.size().1.saturating_sub(4));
-            let given = console::truncate_str(given, width, "…");
-            term.write_str(&format!("| \u{203A} {given}\r\n"))?;
-        }
-    }
     #[cfg(unix)]
     if !input_closed()? {
         stdin.discard_terminal_input()?;
@@ -270,52 +191,6 @@ pub(super) fn pick(
     #[cfg(windows)]
     input.discard()?;
     Ok(choice)
-}
-
-/// rabies: the row that takes text, in `room` columns: its label until something is
-/// typed, dim with the cursor before it while the row is picked; then what is typed, the
-/// cursor shown on it while picked and kept in view.
-fn written_row(text: &cliclack::StringCursor, label: &str, picked: bool, room: usize) -> String {
-    if text.is_empty() {
-        let label = console::truncate_str(label, room.saturating_sub(1), "…").into_owned();
-        return if picked {
-            format!(
-                "{}{}",
-                console::style(" ").reverse(),
-                console::style(label).dim()
-            )
-        } else {
-            label
-        };
-    }
-    let chars: Vec<char> = text.to_string().chars().collect();
-    let cursor = text.split().0.chars().count();
-    let room = room.max(3);
-    // The text from where the cursor stays in view, an ellipsis for what is cut before.
-    let first = (cursor + 2).saturating_sub(room);
-    let mut row = String::new();
-    let mut shown = 0;
-    if first > 0 {
-        row.push('…');
-        shown = 1;
-    }
-    for index in first + usize::from(first > 0)..=chars.len() {
-        if shown >= room {
-            break;
-        }
-        match chars.get(index) {
-            Some(value) if picked && index == cursor => {
-                row.push_str(&console::style(value).reverse().to_string())
-            }
-            Some(value) => row.push(*value),
-            None if picked && index == cursor => {
-                row.push_str(&console::style(" ").reverse().to_string())
-            }
-            None => {}
-        }
-        shown += 1;
-    }
-    row
 }
 
 pub(super) fn confirm(

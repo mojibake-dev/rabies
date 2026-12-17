@@ -341,6 +341,10 @@ struct AskQuestion {
     /// open question.
     #[serde(default)]
     options: Vec<AskOption>,
+    /// True when more than one of the options can apply, so the user picks any of them;
+    /// false, the default, when they pick one.
+    #[serde(default, alias = "multiSelect")]
+    multi_select: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -380,18 +384,31 @@ fn ask_schema(question: &AskQuestion) -> Value {
                 }
                 _ => option.label.clone(),
             };
-            serde_json::json!({"const": option.label, "title": title})
+            let mut choice = serde_json::json!({"const": option.label, "title": title});
+            // rabies: a client that draws the label and what it means apart reads both.
+            if let Some(description) = option.description.as_deref().map(str::trim) {
+                if !description.is_empty() {
+                    choice["description"] = serde_json::json!(description);
+                }
+            }
+            choice
         })
         .collect();
     choices.push(serde_json::json!({
         "const": OWN_ANSWER,
         "title": "Something else (in my own words)",
     }));
+    // rabies: a question where several options can apply takes a list of them.
+    let answer = if question.multi_select {
+        serde_json::json!({"type": "array", "items": {"anyOf": choices}})
+    } else {
+        serde_json::json!({"type": "string", "oneOf": choices})
+    };
     // Required, so the list opens on the first option rather than on a "Skip"; Esc still
     // stops the questions.
     serde_json::json!({
         "type": "object",
-        "properties": {"answer": {"type": "string", "oneOf": choices}},
+        "properties": {"answer": answer},
         "required": ["answer"],
     })
 }
@@ -465,8 +482,9 @@ impl PlanClient {
                 have, before you plan or act on a guess. Ask
                 one to four questions at once. Where the answer is a choice, give two to four
                 options, each saying what it means; they can always answer in their own
-                words. Don't ask what you can find out by reading, searching or running a
-                read-only command.
+                words. Set multi_select where more than one option can apply, and they pick
+                any of them. Don't ask what you can find out by reading, searching or running
+                a read-only command.
             "}
             .to_string(),
             schema.as_object().unwrap().clone(),
@@ -518,6 +536,9 @@ impl PlanClient {
     ) -> std::result::Result<Asked, String> {
         use oi_kit_agent::action_required_manager::ElicitationOutcome;
         let mut schema = ask_schema(question);
+        // What was picked before the user chose to answer in their own words, where the
+        // client asks for those words apart.
+        let mut picked_before: Vec<String> = Vec::new();
         loop {
             let outcome = manager
                 .request_and_wait(
@@ -531,16 +552,35 @@ impl PlanClient {
                 .map_err(|error| error.to_string())?;
             return Ok(match outcome {
                 ElicitationOutcome::Accept(value) => {
-                    match value.get("answer").and_then(Value::as_str).map(str::trim) {
-                        Some(OWN_ANSWER) => {
-                            schema = ask_schema(&AskQuestion {
-                                question: question.question.clone(),
-                                options: Vec::new(),
-                            });
-                            continue;
+                    // One answer, or several where any may be picked.
+                    let mut picked: Vec<String> = match value.get("answer") {
+                        Some(Value::Array(answers)) => answers
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|answer| !answer.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                        Some(Value::String(answer)) if !answer.trim().is_empty() => {
+                            vec![answer.trim().to_string()]
                         }
-                        Some(answer) if !answer.is_empty() => Asked::Answer(answer.to_string()),
-                        _ => Asked::Answer("(skipped)".to_string()),
+                        _ => Vec::new(),
+                    };
+                    if let Some(at) = picked.iter().position(|answer| answer == OWN_ANSWER) {
+                        picked.remove(at);
+                        picked_before.extend(picked);
+                        schema = ask_schema(&AskQuestion {
+                            question: question.question.clone(),
+                            options: Vec::new(),
+                            multi_select: false,
+                        });
+                        continue;
+                    }
+                    picked_before.extend(picked);
+                    if picked_before.is_empty() {
+                        Asked::Answer("(skipped)".to_string())
+                    } else {
+                        Asked::Answer(picked_before.join("; "))
                     }
                 }
                 ElicitationOutcome::Decline => Asked::Declined,
@@ -1030,6 +1070,7 @@ mod tests {
                     description: None,
                 },
             ],
+            multi_select: false,
         };
         let schema = ask_schema(&question);
         let choices = schema["properties"]["answer"]["oneOf"].as_array().unwrap();
@@ -1038,9 +1079,25 @@ mod tests {
         assert_eq!(choices[0]["title"], "Erase: the test gets the whole drive");
         assert_eq!(choices[1]["title"], "Keep");
         assert_eq!(choices[2]["const"], OWN_ANSWER);
+        assert_eq!(choices[0]["description"], "the test gets the whole drive");
+        assert!(choices[1].get("description").is_none());
+
+        // Where several can apply, the answer is a list of them.
+        let any: AskQuestion = serde_json::from_value(serde_json::json!({
+            "question": "Which checks?",
+            "options": [{"label": "SMART"}, {"label": "badblocks"}],
+            "multiSelect": true,
+        }))
+        .unwrap();
+        let schema = ask_schema(&any);
+        let answer = &schema["properties"]["answer"];
+        assert_eq!(answer["type"], "array");
+        assert_eq!(answer["items"]["anyOf"].as_array().unwrap().len(), 3);
+
         let open = ask_schema(&AskQuestion {
             question: "Which host?".to_string(),
             options: Vec::new(),
+            multi_select: false,
         });
         assert!(open["properties"]["answer"].get("oneOf").is_none());
 
