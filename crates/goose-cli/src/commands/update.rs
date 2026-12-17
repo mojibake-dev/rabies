@@ -251,10 +251,110 @@ fn verify_bundle(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// rabies: what the update is doing, and from what to what
+// ---------------------------------------------------------------------------
+
+/// The spinner while an update runs, so a line printed meanwhile goes above it.
+static SPINNER: std::sync::Mutex<Option<indicatif::ProgressBar>> = std::sync::Mutex::new(None);
+
+/// Prints `line`, above the spinner when one turns.
+fn say(line: &str) {
+    let spinner = SPINNER.lock().ok().and_then(|spinner| spinner.clone());
+    match spinner {
+        Some(spinner) => spinner.suspend(|| println!("{line}")),
+        None => println!("{line}"),
+    }
+}
+
+/// The spinner, stopped however the update ends.
+struct Spinning(indicatif::ProgressBar);
+
+impl Drop for Spinning {
+    fn drop(&mut self) {
+        self.0.finish_and_clear();
+        if let Ok(mut shown) = SPINNER.lock() {
+            *shown = None;
+        }
+    }
+}
+
+/// A spinner saying `doing`, as rabies' status line turns while a turn runs.
+fn spin(doing: &str) -> Spinning {
+    let spinner = indicatif::ProgressBar::new_spinner()
+        .with_style(
+            indicatif::ProgressStyle::with_template("  {spinner:.dim} {msg}")
+                .expect("the template parses")
+                .tick_chars("\u{280B}\u{2819}\u{2839}\u{2838}\u{283C}\u{2834}\u{2826}\u{2827}\u{2807}\u{280F} "),
+        )
+        .with_message(doing.to_string());
+    spinner.enable_steady_tick(std::time::Duration::from_millis(100));
+    if let Ok(mut shown) = SPINNER.lock() {
+        *shown = Some(spinner.clone());
+    }
+    Spinning(spinner)
+}
+
+/// A release as a release build's `--version` names it: `v1.63.0-rabies.33` built from
+/// `f99395f6a...` is `1.63.0-rabies.33 (f99395f6a)`.
+fn release_version(tag: &str, commit: &str) -> String {
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    let is_commit = commit.len() >= 7 && commit.chars().all(|c| c.is_ascii_hexdigit());
+    if is_commit {
+        format!("{version} ({})", commit.get(..9).unwrap_or(commit))
+    } else {
+        version.to_string()
+    }
+}
+
+/// The latest release: its tag and its version as `--version` names it. `None` when
+/// GitHub can't say, and the update goes on from the latest download link.
+async fn latest_release() -> Option<(String, String)> {
+    let mut request = reqwest::Client::new()
+        .get(format!(
+            "https://api.github.com/repos/{REPO}/releases/latest"
+        ))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("User-Agent", "goose-cli");
+    if let Some(value) =
+        sanitized_token(github_token().as_deref()).and_then(authorization_header_value)
+    {
+        request = request.header(AUTHORIZATION, value);
+    }
+    let release: serde_json::Value = request
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let tag = release.get("tag_name")?.as_str()?.to_string();
+    let commit = release
+        .get("target_commitish")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let version = release_version(&tag, commit);
+    Some((tag, version))
+}
+
+/// What a binary's `rabies --version` says, without the name.
+fn version_said(output: &str) -> Option<String> {
+    let said = output.trim();
+    let said = said.strip_prefix("rabies").unwrap_or(said).trim();
+    (!said.is_empty()).then(|| said.to_string())
+}
+
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / 1_048_576.0)
+}
+
 /// Returns `Ok(())` when the downloaded archive has verified provenance.
 async fn verify_provenance(archive_data: &[u8], tag: &str) -> Result<()> {
     let digest = sha256_hex(archive_data);
-    println!("Archive SHA-256: {digest}");
+    say(&format!("  Archive SHA-256: {digest}"));
 
     let workflow = match tag {
         "canary" => "canary.yml",
@@ -262,8 +362,6 @@ async fn verify_provenance(archive_data: &[u8], tag: &str) -> Result<()> {
     };
 
     let token = github_token();
-
-    println!("Verifying SLSA provenance via Sigstore...");
 
     let bundles = fetch_attestations(&digest, token.as_deref())
         .await
@@ -292,7 +390,10 @@ async fn verify_provenance(archive_data: &[u8], tag: &str) -> Result<()> {
             workflow,
         ) {
             Ok(()) => {
-                println!("Sigstore provenance verification passed.");
+                say(&format!(
+                    "  {} Sigstore provenance verified",
+                    goose::glyphs::CHECK
+                ));
                 return Ok(());
             }
             Err(e) => last_err = Some(e),
@@ -332,12 +433,29 @@ pub async fn update(canary: bool, reconfigure: bool) -> Result<()> {
         }
         let tag = "stable";
         let asset = asset_name();
-        let url = format!("https://github.com/{REPO}/releases/latest/download/{asset}");
 
-        println!("Downloading {asset} from the latest rabies release...");
+        // rabies: what is installed, and what the update brings.
+        let from = crate::cli::VERSION;
+        let latest = latest_release().await;
+        match &latest {
+            Some((_, to)) if to == from => {
+                println!("{} rabies is up to date: {from}", goose::glyphs::CHECK);
+                return reconfigure_if(reconfigure, &env::current_exe()?);
+            }
+            Some((_, to)) => println!("Updating rabies: {from} \u{2192} {to}"),
+            None => println!("Updating rabies from {from} to the latest release"),
+        }
+        // The release named above, not whatever is latest by the time it downloads.
+        let url = match &latest {
+            Some((release, _)) => {
+                format!("https://github.com/{REPO}/releases/download/{release}/{asset}")
+            }
+            None => format!("https://github.com/{REPO}/releases/latest/download/{asset}"),
+        };
 
         // --- Download -----------------------------------------------------------
-        let response = reqwest::get(&url)
+        let spinner = spin(&format!("Downloading {asset}"));
+        let mut response = reqwest::get(&url)
             .await
             .context("Failed to download release archive")?;
 
@@ -349,15 +467,30 @@ pub async fn update(canary: bool, reconfigure: bool) -> Result<()> {
             );
         }
 
-        let bytes = response
-            .bytes()
+        let total = response.content_length();
+        let mut bytes = Vec::with_capacity(total.unwrap_or(0) as usize);
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .context("Failed to read response body")?;
-
-        println!("Downloaded {} bytes.", bytes.len());
+            .context("Failed to read response body")?
+        {
+            bytes.extend_from_slice(&chunk);
+            let got = megabytes(bytes.len() as u64);
+            spinner.0.set_message(match total {
+                Some(total) => format!(
+                    "Downloading {asset} \u{00B7} {got} / {} MB",
+                    megabytes(total)
+                ),
+                None => format!("Downloading {asset} \u{00B7} {got} MB"),
+            });
+        }
 
         // --- Verify SLSA provenance via Sigstore --------------------------------
+        spinner
+            .0
+            .set_message("Verifying its provenance with Sigstore");
         verify_provenance(&bytes, tag).await?;
+        spinner.0.set_message("Installing");
 
         // --- Extract to temp dir (hardened against path traversal) --------------
         let tmp_dir = tempfile::tempdir().context("Failed to create temp directory")?;
@@ -384,22 +517,37 @@ pub async fn update(canary: bool, reconfigure: bool) -> Result<()> {
         #[cfg(target_os = "windows")]
         copy_dlls(&extracted_binary, &current_exe)?;
 
-        println!("rabies updated successfully (verified with Sigstore SLSA provenance).");
+        drop(spinner);
+        // What the new binary says it is, which holds even when GitHub couldn't say.
+        let installed = Command::new(&current_exe)
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|output| version_said(&String::from_utf8_lossy(&output.stdout)))
+            .or_else(|| latest.map(|(_, to)| to))
+            .unwrap_or_else(|| "the latest release".to_string());
+        println!(
+            "{} rabies updated: {from} \u{2192} {installed} (verified with Sigstore SLSA provenance)",
+            goose::glyphs::CHECK
+        );
 
-        // --- Reconfigure if requested -------------------------------------------
-        if reconfigure {
-            println!("Running rabies configure...");
-            let status = Command::new(current_exe)
-                .arg("configure")
-                .status()
-                .context("Failed to run rabies configure")?;
-            if !status.success() {
-                eprintln!("Warning: rabies configure exited with {status}");
-            }
-        }
-
-        Ok(())
+        reconfigure_if(reconfigure, &current_exe)
     }
+}
+
+/// Runs `rabies configure` after an update when asked to.
+fn reconfigure_if(reconfigure: bool, current_exe: &Path) -> Result<()> {
+    if reconfigure {
+        println!("Running rabies configure...");
+        let status = Command::new(current_exe)
+            .arg("configure")
+            .status()
+            .context("Failed to run rabies configure")?;
+        if !status.success() {
+            eprintln!("Warning: rabies configure exited with {status}");
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -658,6 +806,29 @@ fn copy_dlls(extracted_binary: &Path, current_exe: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_is_named_as_its_binary_names_itself() {
+        assert_eq!(
+            release_version(
+                "v1.63.0-rabies.33",
+                "f99395f6a89307293d867091f2f6137963c9f6bf"
+            ),
+            "1.63.0-rabies.33 (f99395f6a)"
+        );
+        // A release made from a branch name has no commit to show.
+        assert_eq!(
+            release_version("v1.63.0-rabies.33", "master"),
+            "1.63.0-rabies.33"
+        );
+        assert_eq!(
+            version_said(" 1.63.0-rabies.33 (f99395f6a)\n").as_deref(),
+            Some("1.63.0-rabies.33 (f99395f6a)")
+        );
+        assert_eq!(version_said("rabies 1.63.0\n").as_deref(), Some("1.63.0"));
+        assert_eq!(version_said("  \n"), None);
+        assert_eq!(megabytes(50_331_648), "48.0");
+    }
     use tempfile::tempdir;
 
     #[test]
