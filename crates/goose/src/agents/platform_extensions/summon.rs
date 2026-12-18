@@ -7,7 +7,6 @@ use crate::agents::tool_execution::ToolCallContext;
 use crate::config::paths::Paths;
 use crate::config::{resolve_extensions_for_new_session, Config, GooseMode};
 use crate::conversation::message::Message;
-use crate::providers;
 use crate::recipe::build_recipe::build_recipe_from_template;
 use crate::recipe::local_recipes::load_local_recipe_file;
 use crate::recipe::{Recipe, RecipeParameter, Response, Settings, RECIPE_FILE_EXTENSIONS};
@@ -1722,7 +1721,7 @@ impl SummonClient {
             .map_err(|e| format!("Failed to build recipe from agent: {}", e))
     }
 
-    async fn resolve_subagent_config(
+    fn resolve_subagent_config(
         &self,
         params: &DelegateParams,
         recipe: &Recipe,
@@ -1757,9 +1756,8 @@ impl SummonClient {
             }
         }
 
-        let (provider_name, model_config) = self
-            .resolve_provider_config(params, recipe, session)
-            .await?;
+        let (provider_name, model_config) =
+            self.resolve_provider_config(params, recipe, session)?;
 
         let max_turns = Self::resolve_max_turns(params, recipe, Config::global());
 
@@ -1791,7 +1789,6 @@ impl SummonClient {
         recipe: &Recipe,
         session: &crate::session::Session,
         provider_name: &str,
-        provider_default_model: Option<&str>,
     ) -> Result<oi_kit_providers::model::ModelConfig, anyhow::Error> {
         let env_model = crate::config::env_var("GOOSE_SUBAGENT_MODEL").ok();
         let env_provider = crate::config::env_var("GOOSE_SUBAGENT_PROVIDER").ok();
@@ -1841,20 +1838,21 @@ impl SummonClient {
                 session
                     .model_config
                     .as_ref()
-                    .filter(|_| matches_provider(session.provider_name.as_deref()))
-                    .map(|config| config.model_name.clone())
-            })
-            .or_else(|| {
-                provider_default_model
-                    .filter(|model| !model.is_empty())
-                    .map(str::to_string)
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "No model configured for provider '{}'; set GOOSE_SUBAGENT_MODEL",
-                    provider_name
-                )
-            })?;
+                    .map(|config| config.model_name.as_str()),
+            ),
+        ]
+        .into_iter()
+        .filter(|(provider, _)| matches_provider(*provider))
+        .filter_map(|(_, model)| model)
+        .find(|model| crate::config::model_is_selectable(provider_name, model))
+        .map(str::to_owned)
+        .or_else(|| crate::config::configured_model_for_provider(Config::global(), provider_name))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "No model configured for provider '{}'; set GOOSE_SUBAGENT_MODEL",
+                provider_name
+            )
+        })?;
 
         let parent = session.model_config.as_ref();
         let mut model_config = if parent.is_some_and(|config| {
@@ -1886,7 +1884,7 @@ impl SummonClient {
         Ok(model_config)
     }
 
-    async fn resolve_provider_config(
+    fn resolve_provider_config(
         &self,
         params: &DelegateParams,
         recipe: &Recipe,
@@ -1907,18 +1905,7 @@ impl SummonClient {
             .or_else(|| session.provider_name.clone())
             .ok_or_else(|| anyhow::anyhow!("No provider configured"))?;
 
-        let provider_entry = providers::get_from_registry(&provider_name).await;
-        let provider_default_model = provider_entry
-            .as_ref()
-            .ok()
-            .map(|entry| entry.metadata().default_model.as_str());
-        let model_config = self.resolve_model_config(
-            params,
-            recipe,
-            session,
-            &provider_name,
-            provider_default_model,
-        )?;
+        let model_config = self.resolve_model_config(params, recipe, session, &provider_name)?;
         Ok((provider_name, model_config))
     }
 
@@ -2106,9 +2093,7 @@ mod tests {
                 extensions: filter,
                 ..Default::default()
             };
-            let resolved = client
-                .resolve_subagent_config(&params, &recipe, &parent)
-                .await?;
+            let resolved = client.resolve_subagent_config(&params, &recipe, &parent)?;
             assert_eq!(
                 resolved
                     .extensions
@@ -2289,7 +2274,9 @@ mod tests {
         let result = {
             let _env =
                 env_lock::lock_env([("OPENAI_HOST", None), ("OPENAI_BASE_URL", Some("http://"))]);
-            assert!(providers::create("openai", Vec::new()).await.is_err());
+            assert!(crate::providers::create("openai", Vec::new())
+                .await
+                .is_err());
             client
                 .handle_delegate(&parent.id, temp_dir.path(), Some(args))
                 .await
@@ -3333,13 +3320,7 @@ You review code."#;
             ..Default::default()
         };
         client
-            .resolve_model_config(
-                &params,
-                &empty_recipe(),
-                &session_with(parent),
-                PROVIDER,
-                None,
-            )
+            .resolve_model_config(&params, &empty_recipe(), &session_with(parent), PROVIDER)
             .expect("resolve_model_config")
     }
 
@@ -3498,7 +3479,6 @@ You review code."#;
                 &empty_recipe(),
                 &session_with(parent_config()),
                 PROVIDER,
-                None,
             )
             .expect("resolve_model_config");
         assert_eq!(
@@ -3530,7 +3510,6 @@ You review code."#;
                 &recipe,
                 &session_with(parent_config()),
                 PROVIDER,
-                None,
             )
             .expect("resolve_model_config");
         assert_eq!(
@@ -3564,7 +3543,6 @@ You review code."#;
                 &recipe,
                 &session_with(parent_config()),
             )
-            .await
             .expect("resolve_provider_config");
         assert_eq!(
             provider_name, PROVIDER,
@@ -3592,43 +3570,10 @@ You review code."#;
             max_turns: None,
         });
         let session = crate::session::Session::default();
-        let (_, result) = client
+        let error = client
             .resolve_provider_config(&DelegateParams::default(), &recipe, &session)
-            .await
-            .expect("resolve_provider_config");
-
-        assert_ne!(
-            result.model_name, "gpt-5.2",
-            "env model for another provider must not be sent to the recipe provider"
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_resolve_model_config_env_provider_uses_provider_default_model() {
-        let _env = env_lock::lock_env([
-            ("GOOSE_CONTEXT_LIMIT", None::<&str>),
-            ("GOOSE_MAX_TOKENS", None::<&str>),
-            ("GOOSE_SUBAGENT_PROVIDER", Some(PROVIDER)),
-            ("GOOSE_SUBAGENT_MODEL", None::<&str>),
-            ("ANTHROPIC_API_KEY", Some("test-key")),
-        ]);
-
-        let client = SummonClient::new(create_test_context()).unwrap();
-        let params = DelegateParams::default();
-        let default_model = providers::get_from_registry(PROVIDER)
-            .await
-            .unwrap()
-            .metadata()
-            .default_model
-            .clone();
-        let session = crate::session::Session::default();
-        let (_, result) = client
-            .resolve_provider_config(&params, &empty_recipe(), &session)
-            .await
-            .expect("resolve_provider_config");
-
-        assert_eq!(result.model_name, default_model);
+            .unwrap_err();
+        assert!(error.to_string().contains("No model configured"));
     }
 
     #[tokio::test]
@@ -3650,7 +3595,6 @@ You review code."#;
         };
         let (_, result) = client
             .resolve_provider_config(&params, &empty_recipe(), &session_with(parent_config()))
-            .await
             .expect("resolve_provider_config");
 
         assert_eq!(result.model_name, OVERRIDE_MODEL);
@@ -3664,14 +3608,6 @@ You review code."#;
             ("GOOSE_MAX_TOKENS", None::<&str>),
             ("GOOSE_SUBAGENT_MODEL", None::<&str>),
         ]);
-
-        let default_model = providers::get_from_registry("lmstudio")
-            .await
-            .unwrap()
-            .metadata()
-            .default_model
-            .clone();
-        assert!(default_model.is_empty());
 
         let client = SummonClient::new(create_test_context()).unwrap();
         let params = DelegateParams {
@@ -3687,13 +3623,7 @@ You review code."#;
             ..Default::default()
         };
         let error = client
-            .resolve_model_config(
-                &params,
-                &empty_recipe(),
-                &session,
-                "lmstudio",
-                Some(&default_model),
-            )
+            .resolve_model_config(&params, &empty_recipe(), &session, "lmstudio")
             .unwrap_err();
 
         assert!(error

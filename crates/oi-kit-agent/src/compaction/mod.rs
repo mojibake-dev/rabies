@@ -515,6 +515,9 @@ impl CompactionOperation {
                 )
             }
             Err(error) => {
+                if let Some(unusable) = error.downcast_ref::<UnusableSummaryError>() {
+                    effects.push(E::record_usage(unusable.usage.clone()));
+                }
                 if let Some(request_index) = request_index {
                     effects.extend(Self::abandon(messages, request_index)?);
                 }
