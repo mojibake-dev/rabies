@@ -40,6 +40,11 @@ pub enum InputResult {
     Resume(Option<String>),
     /// rabies: draw the screen again, then go on with what was typed.
     Redraw(String),
+    /// rabies: a peer's message woke the input; what was typed comes back as the draft.
+    Wake(String),
+    /// rabies: peers' messages, framed, that go to the model without the user.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Peers(String),
     /// rabies: continue in a copy of this session, with the copy's name if one was given.
     Fork(Option<String>),
     /// rabies: where to write the conversation; with none, ask.
@@ -221,6 +226,34 @@ impl rustyline::ConditionalEventHandler for RedrawHandler {
     }
 }
 
+/// rabies: the key the host sends when a peer's message comes in while the input waits
+/// (see [`crate::host`]): the input returns what was typed, to come back as the draft
+/// while the model takes the message, and leaves nothing of it on the screen.
+pub const WAKE_KEY: rustyline::KeyCode = rustyline::KeyCode::F(11);
+
+struct WakeHandler {
+    completion_cache: Arc<std::sync::RwLock<CompletionCache>>,
+    paste_state: Arc<std::sync::RwLock<PasteState>>,
+}
+
+impl rustyline::ConditionalEventHandler for WakeHandler {
+    fn handle(
+        &self,
+        event: &rustyline::Event,
+        _n: u16,
+        _positive: bool,
+        _ctx: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        // In the middle of a paste the message waits for the input's next Enter.
+        if let Some(cmd) = take_pasted_key(&self.paste_state, event) {
+            return Some(cmd);
+        }
+        self.completion_cache.write().unwrap().wake = true;
+        super::rabies_ui::WAKING.store(true, std::sync::atomic::Ordering::SeqCst);
+        Some(rustyline::Cmd::AcceptLine)
+    }
+}
+
 /// The Ctrl-modified character that inserts a newline instead of submitting the
 /// prompt. Configurable via `GOOSE_CLI_NEWLINE_KEY`, defaulting to `j` (Ctrl+J).
 /// Characters already bound to other actions are rejected: `m` (Ctrl+M is Enter)
@@ -368,6 +401,14 @@ pub fn get_input(
     );
 
     editor.bind_sequence(
+        rustyline::KeyEvent(WAKE_KEY, rustyline::Modifiers::NONE),
+        rustyline::EventHandler::Conditional(Box::new(WakeHandler {
+            completion_cache: completion_cache.clone(),
+            paste_state: paste_state.clone(),
+        })),
+    );
+
+    editor.bind_sequence(
         rustyline::KeyEvent(rustyline::KeyCode::Tab, rustyline::Modifiers::NONE),
         rustyline::EventHandler::Conditional(Box::new(MenuTabHandler {
             completion_cache: completion_cache.clone(),
@@ -402,6 +443,9 @@ pub fn get_input(
     };
     if std::mem::take(&mut completion_cache.write().unwrap().redraw) {
         return Ok(InputResult::Redraw(input));
+    }
+    if std::mem::take(&mut completion_cache.write().unwrap().wake) {
+        return Ok(InputResult::Wake(input));
     }
     let input = super::paste::ends_lines(&input);
     // rabies: Enter runs the command picked in the menu, the first until Up or Down moves.

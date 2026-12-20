@@ -330,6 +330,8 @@ pub struct CompletionCache {
     pub menu: completion::MenuPick,
     /// rabies: the host's redraw key came, so the input returned to draw the screen again.
     pub redraw: bool,
+    /// rabies: the host's wake key came: a peer's message came in while the input waited.
+    pub wake: bool,
 }
 
 impl CompletionCache {
@@ -347,6 +349,7 @@ impl CompletionCache {
             status: rabies_ui::Status::Off,
             menu: completion::MenuPick::default(),
             redraw: false,
+            wake: false,
         }
     }
 }
@@ -776,14 +779,12 @@ impl CliSession {
                 .create_external_printer()
                 .ok()
                 .map(|printer| Arc::new(std::sync::Mutex::new(printer)));
-            inbox::Inbox::start(move |message| {
-                let line = inbox::notice(message);
-                match &printer {
-                    Some(printer) => {
-                        let _ = printer.lock().unwrap().print(line);
-                    }
-                    None => eprintln!("{line}"),
+            inbox::Inbox::start(move |line| match &printer {
+                // rustyline ends the line itself only while the input reads.
+                Some(printer) => {
+                    let _ = printer.lock().unwrap().print(format!("{line}\n"));
                 }
+                None => eprintln!("{line}"),
             })
         };
         #[cfg(unix)]
@@ -843,16 +844,41 @@ impl CliSession {
                     rabies_ui::print_typed(&text);
                     input::queued_input(&text)
                 }
-                None => input::get_input(
-                    &mut editor,
-                    Some(&conversation_strings),
-                    self.draft.take().as_deref(),
-                )?,
+                None => 'input: {
+                    // rabies: peers' messages that may go without the user go now, and
+                    // one that comes in while the input waits wakes it (see `inbox`).
+                    #[cfg(unix)]
+                    let _waiting = match inbox
+                        .as_ref()
+                        .map(|inbox| inbox.before_input(self.bypasses_permissions()))
+                    {
+                        Some(inbox::BeforeInput::Ready(messages)) => {
+                            break 'input InputResult::Peers(inbox::frame(&messages));
+                        }
+                        Some(inbox::BeforeInput::Wait(waiting)) => Some(waiting),
+                        None => None,
+                    };
+                    input::get_input(
+                        &mut editor,
+                        Some(&conversation_strings),
+                        self.draft.take().as_deref(),
+                    )?
+                }
             };
             self.apply_cycled_mode().await?;
-            // Peer messages ride with the next message, or go alone on an empty Enter.
+            // Peer messages ride with the user's next message, held ones too, or go alone
+            // on an empty Enter.
             #[cfg(unix)]
             let input = match (&inbox, input) {
+                (Some(inbox), InputResult::Wake(typed)) => {
+                    self.draft = Some(typed).filter(|typed| !typed.trim().is_empty());
+                    let messages = inbox.take_ready(self.bypasses_permissions());
+                    if messages.is_empty() {
+                        InputResult::Retry
+                    } else {
+                        InputResult::Peers(inbox::frame(&messages))
+                    }
+                }
                 (Some(inbox), InputResult::Message(text)) => {
                     let messages = inbox.take();
                     if messages.is_empty() {
@@ -914,7 +940,7 @@ impl CliSession {
         // here until background extension loading has finished.
         self.ensure_extensions_loaded(true).await?;
         match input {
-            InputResult::Message(content) => {
+            InputResult::Message(content) | InputResult::Peers(content) => {
                 self.handle_message_input(&content, history, editor).await?;
             }
             InputResult::Exit => unreachable!("Exit is handled in the main loop"),
@@ -987,6 +1013,10 @@ impl CliSession {
             InputResult::Redraw(typed) => {
                 self.draft = Some(typed).filter(|typed| !typed.is_empty());
                 self.redraw_due = true;
+            }
+            // Pressed by hand, or with no inbox: the input comes back as it was.
+            InputResult::Wake(typed) => {
+                self.draft = Some(typed).filter(|typed| !typed.trim().is_empty());
             }
             InputResult::Resume(target) => {
                 history.save(editor);
@@ -1158,6 +1188,14 @@ impl CliSession {
                 .dim()
             );
         }
+    }
+
+    /// rabies: whether this session bypasses permissions, in Claude Code's terms, as the
+    /// prompt shows its mode.
+    #[cfg(unix)]
+    fn bypasses_permissions(&self) -> bool {
+        let mode = self.completion_cache.read().unwrap().mode;
+        goose::agents::platform_extensions::peers::permission_class(mode) == "bypass"
     }
 
     /// Applies a mode picked with Shift+Tab at the prompt.

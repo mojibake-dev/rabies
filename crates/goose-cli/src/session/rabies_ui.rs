@@ -242,12 +242,17 @@ pub fn print_rule() {
 /// rabies: set when Enter sends the input, for the prompt's last draw ([`prompt_as_drawn`]).
 pub static SENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// rabies: set when a peer's message wakes the input: its last draw leaves nothing, so
+/// what was typed doesn't stay in the transcript as if sent. It comes back as the draft.
+pub static WAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// rabies: what rustyline prompts with: the task list pinned above the input box while a
 /// task on it is open, as Claude Code keeps its list above the prompt, then the box's top
 /// rule and `> `. rustyline draws it with the input, so the list stays above the box while
 /// typing, however the box changes.
 pub fn prompt() -> String {
     SENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    WAKING.store(false, std::sync::atomic::Ordering::SeqCst);
     let mut prompt = String::new();
     let tasks = super::output::pinned_task_rows();
     if !tasks.is_empty() {
@@ -266,6 +271,9 @@ pub fn prompt() -> String {
 /// the box is. Only that last draw drops rows, since rustyline clears what it drew before
 /// by the rows it counted.
 pub fn prompt_as_drawn(prompt: &str, mode: GooseMode) -> String {
+    if WAKING.load(std::sync::atomic::Ordering::SeqCst) {
+        return String::new();
+    }
     let Some((above, last)) = prompt.rsplit_once('\n') else {
         return paint_mode(prompt, mode);
     };

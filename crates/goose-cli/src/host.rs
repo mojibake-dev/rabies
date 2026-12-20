@@ -16,10 +16,14 @@
 //! and writes it whole, so the terminal never shows a redraw half done, even one that
 //! ignores the marks, and the bat's frames land between redraws.
 //!
+//! A peer's message can come in while the session's input waits for the user, and the
+//! input only returns for a key. So the session asks the host for one ([`wake_prompt`],
+//! with SIGUSR1), and the host sends [`WAKE_KEY`], as it sends [`REDRAW_KEY`].
+//!
 //! Otherwise the host stays out of the way. The pty's size follows the terminal's, signals
 //! pass through to the session, Ctrl+Z suspends both, and the host exits with the
 //! session's status. `RABIES_HOST=off` runs a session unhosted; the host sets it for its
-//! own child.
+//! own child, with its own pid in `RABIES_HOST_PID`.
 
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
@@ -32,7 +36,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use clap::Parser as _;
-use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGWINCH};
 use signal_hook::iterator::Signals;
 
 use crate::session::bat_art;
@@ -43,6 +47,12 @@ const DRAIN: Duration = Duration::from_millis(100);
 /// F12 as Terminal.app and xterm send it; the session's input binds it to drawing the
 /// screen again ([`crate::session`]).
 const REDRAW_KEY: &[u8] = b"\x1b[24~";
+/// F11 as Terminal.app and xterm send it; the session's input binds it to taking the peer
+/// messages that came in while it waited ([`crate::session`]).
+const WAKE_KEY: &[u8] = b"\x1b[23~";
+/// The host's pid, set for the session, so the parent it asks for [`WAKE_KEY`] is sure to
+/// be its host.
+const HOST_PID: &str = "RABIES_HOST_PID";
 /// How long the width must hold before the screen is drawn again, so dragging a window's
 /// edge draws it once.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -69,10 +79,24 @@ pub fn host_interactive_session() -> Option<i32> {
     Host::start().ok().map(Host::run)
 }
 
+/// From the session: asks its host to send [`WAKE_KEY`]. False when the session isn't
+/// hosted, or its host is gone: a session started some other way, or one whose host died,
+/// must not signal whatever its parent is now, such as a shell SIGUSR1 would end.
+pub fn wake_prompt() -> bool {
+    let Some(host) = std::env::var(HOST_PID)
+        .ok()
+        .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+    else {
+        return false;
+    };
+    host == unsafe { libc::getppid() } && unsafe { libc::kill(host, libc::SIGUSR1) } == 0
+}
+
 enum Event {
     Output(Vec<u8>),
     Suspend,
     Resize,
+    Wake,
     Exited(ExitStatus),
 }
 
@@ -152,7 +176,7 @@ impl Host {
         let (master, slave) = open_pty(&cooked, &size)?;
         let master = File::from(master);
         let (reader, writer) = (master.try_clone()?, master.try_clone()?);
-        let mut signals = Signals::new([SIGWINCH, SIGTERM, SIGHUP, SIGINT, SIGQUIT])?;
+        let mut signals = Signals::new([SIGWINCH, SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGUSR1])?;
         let mut args = std::env::args_os();
         let mut command = Command::new(std::env::current_exe()?);
         if let Some(arg0) = args.next() {
@@ -161,6 +185,7 @@ impl Host {
         command
             .args(args)
             .env(HOST, "off")
+            .env(HOST_PID, std::process::id().to_string())
             .stdin(slave.try_clone()?)
             .stdout(slave.try_clone()?)
             .stderr(slave);
@@ -195,11 +220,14 @@ impl Host {
         });
         std::thread::spawn(move || {
             for signal in signals.forever() {
-                if signal == SIGWINCH {
-                    let _ = events.send(Event::Resize);
-                } else {
-                    unsafe { libc::kill(-pid, signal) };
-                }
+                let _ = match signal {
+                    SIGWINCH => events.send(Event::Resize),
+                    SIGUSR1 => events.send(Event::Wake),
+                    _ => {
+                        unsafe { libc::kill(-pid, signal) };
+                        Ok(())
+                    }
+                };
             }
         });
 
@@ -286,6 +314,12 @@ impl Host {
                     // The shell drew over the screen meanwhile.
                     self.redraw_at = Some(Instant::now());
                 }
+                // The pager, or another full-screen program, has the keys; the message
+                // waits for the input's next Enter.
+                Some(Event::Wake) if !self.alternate => {
+                    let _ = (&self.master).write_all(WAKE_KEY);
+                }
+                Some(Event::Wake) => {}
                 Some(Event::Exited(status)) => break Some(status),
                 None => {}
             }

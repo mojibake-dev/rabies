@@ -717,6 +717,11 @@ impl Highlighter for GooseCompleter {
     }
 
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
+        // A peer's message woke the input: what was typed leaves the screen as the
+        // prompt does (see `rabies_ui::WAKING`).
+        if super::rabies_ui::WAKING.load(std::sync::atomic::Ordering::SeqCst) {
+            return Cow::Borrowed("");
+        }
         super::paste::hide_line_ends(line)
     }
 

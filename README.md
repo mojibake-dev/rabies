@@ -296,6 +296,15 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     for replies and new messages; other rabies sessions address it as `rabies:<pid>`.
   - A peer's message reaches the model as a request from another agent, never as the
     user's approval.
+  - It goes to the model as Claude Code takes one: at once when the prompt is
+    waiting, or when the turn under way ends. Whatever you were typing comes back as
+    the draft. The prompt only returns for a key, so the host sends it one, as it
+    does on a resize. Unhosted (`RABIES_HOST=off`), a message that comes while the
+    prompt waits goes with your next Enter. One that comes during a turn shows when
+    the turn ends, since a line written past the status line would be drawn over.
+  - A session in auto mode holds a message from a session that asks before running
+    tools until your Enter hands it over, as Claude Code does. Two sessions in auto
+    mode can keep answering each other; nothing limits that yet.
 - **Terminal.** The rest of the CLI changes are smaller:
   - the input sits between two rules, as in Claude Code, with a status line under
     it showing mode, model, context use, cost and the active goal; a command of your
