@@ -320,18 +320,20 @@ impl ShellTool {
             return Self::error_result(
                 &format!(
                     "The shell sandbox is set to `{wanted}` in the config and cannot be applied \
-                     here: either this system has none, or rabies is itself running inside a \
-                     sandbox, which macOS will not nest. No command ran. Set GOOSE_SHELL_SANDBOX \
-                     to `off` to run shell commands without a sandbox."
+                     here: {}. No command ran. Set GOOSE_SHELL_SANDBOX to `off` to run shell \
+                     commands without a sandbox.",
+                    sandbox::unavailable_reason()
                 ),
                 None,
             );
         }
         if policy != SandboxPolicy::Off && !sandbox::available() {
             return Self::error_result(
-                "This command must run in the shell sandbox (plan mode is read-only), and \
-                 the sandbox is not available here: either this system has none, or rabies \
-                 is itself running inside a sandbox, which macOS will not nest.",
+                &format!(
+                    "This command must run in the shell sandbox (plan mode is read-only), and \
+                     the sandbox is not available here: {}.",
+                    sandbox::unavailable_reason()
+                ),
                 None,
             );
         }
@@ -628,7 +630,8 @@ async fn run_command(
         output_collection_error: None,
     };
 
-    let mut command = tokio::select! {
+    // The placeholders are kept until the command is done: they go when dropped.
+    let (mut command, _placeholders) = tokio::select! {
         biased;
         _ = cancellation_token.cancelled() => return Ok(not_started(false, true)),
         _ = sleep_until_deadline(deadline) => return Ok(not_started(true, false)),
@@ -751,7 +754,7 @@ async fn build_shell_command(
     working_dir: Option<&std::path::Path>,
     session_id: Option<&str>,
     confine: (SandboxPolicy, &[std::path::PathBuf]),
-) -> tokio::process::Command {
+) -> (tokio::process::Command, sandbox::Placeholders) {
     #[cfg(windows)]
     let mut command = {
         let shell = windows_shell();
@@ -775,29 +778,41 @@ async fn build_shell_command(
         command
     };
 
+    #[cfg(windows)]
+    let placeholders = sandbox::Placeholders::default();
+
     #[cfg(not(windows))]
-    let mut command = {
+    let (mut command, placeholders) = {
         let shell = unix_shell();
 
         if is_flatpak() {
-            flatpak_shell_command(&shell, command_line, working_dir, session_id).await
+            (
+                flatpak_shell_command(&shell, command_line, working_dir, session_id).await,
+                sandbox::Placeholders::default(),
+            )
         } else {
             let (policy, also_writable) = confine;
-            let mut command = sandbox::sandboxed(policy, &shell, working_dir, also_writable)
-                .unwrap_or_else(|| tokio::process::Command::new(&shell));
+            let (mut command, placeholders) =
+                match sandbox::sandboxed(policy, &shell, working_dir, also_writable) {
+                    Some(sandboxed) => (sandboxed.command, sandboxed.placeholders),
+                    None => (
+                        tokio::process::Command::new(&shell),
+                        sandbox::Placeholders::default(),
+                    ),
+                };
             command.args(unix_shell_command_args(command_line));
             if let Some(path) = working_dir {
                 command.current_dir(path);
             }
             apply_session_environment(&mut command, session_id);
-            command
+            (command, placeholders)
         }
     };
 
     #[cfg(windows)]
     apply_session_environment(&mut command, session_id);
     command.set_no_window();
-    command
+    (command, placeholders)
 }
 
 #[cfg(not(windows))]
@@ -1933,6 +1948,10 @@ mod tests {
             }
         }
 
+        // rabies: under bubblewrap the command has a process namespace of its own, which
+        // ends with it and takes the backgrounded sleep along: nothing holds the output
+        // open, and the pid it printed names no process outside, so it is not killed.
+        let confined = cfg!(target_os = "linux") && sandbox::available();
         let tool = ShellTool::new();
         let start = std::time::Instant::now();
         let result = tool
@@ -1955,10 +1974,10 @@ mod tests {
             .find_map(|line| line.strip_prefix("bgpid:"))
             .map(str::trim)
             .expect("expected bgpid in output");
-        let _cleanup = KillOnDrop(background_pid.to_string());
-        assert!(
-            shell_output.output_truncated,
-            "backgrounded process should set output_truncated"
+        let _cleanup = (!confined).then(|| KillOnDrop(background_pid.to_string()));
+        assert_eq!(
+            shell_output.output_truncated, !confined,
+            "a backgrounded process holds the output open unless its namespace ended"
         );
         assert!(
             shell_output.output_collection_error.is_none(),

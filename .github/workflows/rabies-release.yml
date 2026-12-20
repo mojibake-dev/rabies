@@ -1,28 +1,224 @@
-# rabies: every Thursday, build rabies for Apple silicon from master and publish it as a GitHub
-# release with SLSA build provenance. `rabies update` installs the latest release after checking
-# that provenance came from this workflow. A week with no change to master publishes nothing.
-# The build steps are goose's own, from bundle-macos.yml and release.yml. It builds on an Intel
-# runner and cross-compiles for Apple silicon, as goose builds its Intel binary the other way
-# round: the arm64 runners (macos-latest) went short of machines for days in December 2026, and
-# a check below refuses to publish anything but an arm64 binary.
+# rabies: every Thursday, build rabies from master for Apple silicon and for x86-64 Linux,
+# test the Linux shell sandbox under bubblewrap, and publish both builds as one GitHub
+# release with SLSA build provenance. `rabies update` installs the latest release after
+# checking that provenance came from this workflow on master. A week with no change to
+# master publishes nothing.
+#
+# The build steps are goose's own: bundle-macos.yml and release.yml for macOS, and
+# build-cli-linux.yml for Linux, whose manylinux_2_28 container links against glibc 2.28,
+# so the binary runs on distributions back to RHEL 8 and Debian 10. macOS builds on an
+# Intel runner and cross-compiles for Apple silicon, as goose builds its Intel binary the
+# other way round: the arm64 runners (macos-latest) went short of machines for days in
+# December 2026. Each build is checked for its architecture before anything publishes.
+#
+# Run by hand from a branch with `publish` off, it builds and tests that branch and
+# publishes nothing: `gh workflow run rabies-release.yml --ref <branch> -f publish=false`.
 name: rabies release
 
 on:
   schedule:
     - cron: "41 15 * * 4"
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish a release (only from master); off builds and tests only"
+        type: boolean
+        default: true
 
 permissions: {}
 
 concurrency:
-  group: rabies-release
+  group: rabies-release-${{ github.ref }}
 
 jobs:
-  release:
+  plan:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.changed.outputs.build }}
+      publish: ${{ steps.changed.outputs.publish }}
+      last: ${{ steps.changed.outputs.last }}
+      tag: ${{ steps.name.outputs.tag }}
+      version: ${{ steps.name.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Skip an unchanged master
+        id: changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ github.event_name == 'schedule' || inputs.publish }}
+        run: |
+          last=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+          echo "last=$last" >> "$GITHUB_OUTPUT"
+          if [ "$WANTED" != "true" ] || [ "$GITHUB_REF" != "refs/heads/master" ]; then
+            echo "building $GITHUB_REF without publishing"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$last" ] && [ "$(git rev-parse "$last^{commit}")" = "$(git rev-parse HEAD)" ]; then
+            echo "master has not moved since $last"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Name the release
+        id: name
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "tag=v${version}-rabies.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}-rabies.${GITHUB_RUN_NUMBER} ($(git rev-parse --short=9 HEAD))" >> "$GITHUB_OUTPUT"
+
+  macos:
+    needs: plan
+    if: needs.plan.outputs.build
     runs-on: macos-15-intel
     timeout-minutes: 150
+    permissions:
+      contents: read
     env:
       TARGET: aarch64-apple-darwin
+      RABIES_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: rabies-release-intel-${{ env.TARGET }}
+
+      - name: Build
+        run: |
+          source ./bin/activate-hermit
+          rustup target add "$TARGET"
+          cargo build --locked --release -p goose-cli --bin rabies --target "$TARGET"
+
+      - name: Refuse anything but an Apple silicon binary
+        run: |
+          archs=$(lipo -archs "target/$TARGET/release/rabies")
+          echo "rabies is built for: $archs"
+          [ "$archs" = "arm64" ]
+
+      - name: Package
+        run: |
+          mkdir -p package dist
+          cp "target/$TARGET/release/rabies" package/rabies
+          tar -cjf "dist/rabies-$TARGET.tar.bz2" -C package .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: rabies-${{ env.TARGET }}
+          path: dist/rabies-${{ env.TARGET }}.tar.bz2
+          if-no-files-found: error
+
+  linux:
+    needs: plan
+    if: needs.plan.outputs.build
+    runs-on: ubuntu-22.04
+    container: quay.io/pypa/manylinux_2_28_x86_64@sha256:441c35fdc6ee809ff9260894f8468ab4fea8c15dc880f8700a3f81b7922c1cda
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      RABIES_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install build dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            openssl-devel dbus-devel libxcb-devel cmake perl-core clang git tar bzip2 binutils
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: rabies-release-manylinux-${{ env.TARGET }}
+
+      - name: Build
+        run: |
+          # Hermit's tool cache is the host runner's; in the container rustup is
+          # bootstrapped directly and rust-toolchain.toml pins the channel, as goose does.
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
+          export PATH="$HOME/.cargo/bin:$PATH"
+          channel=$(grep '^channel' rust-toolchain.toml | cut -d'"' -f2)
+          [ -n "$channel" ]
+          rustup toolchain install "$channel" --profile minimal --component rustc,cargo --target "$TARGET"
+          cargo build --locked --release -p goose-cli --bin rabies --target "$TARGET"
+
+      - name: Refuse anything but an x86-64 Linux binary
+        run: |
+          machine=$(readelf -h "target/$TARGET/release/rabies" | sed -n 's/^ *Machine: *//p')
+          echo "rabies is built for: $machine"
+          [ "$machine" = "Advanced Micro Devices X86-64" ]
+
+      - name: Package
+        run: |
+          mkdir -p package dist
+          cp "target/$TARGET/release/rabies" package/rabies
+          tar -cjf "dist/rabies-$TARGET.tar.bz2" -C package .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: rabies-${{ env.TARGET }}
+          path: dist/rabies-${{ env.TARGET }}.tar.bz2
+          if-no-files-found: error
+
+  # The container above can't make namespaces, so the sandbox is tested on the runner
+  # itself, under the bubblewrap Ubuntu ships. RABIES_SANDBOX_REQUIRED makes a test fail
+  # where the sandbox can't run, instead of skipping.
+  linux-sandbox:
+    needs: plan
+    if: needs.plan.outputs.build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install bubblewrap and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap build-essential pkg-config libssl-dev libdbus-1-dev libxcb1-dev
+          bwrap --version
+
+      # Ubuntu 23.10 and later keep unprivileged user namespaces from programs AppArmor
+      # has no profile for. Ubuntu's answer for bubblewrap is the bwrap-userns-restrict
+      # profile in its apparmor-profiles package, loaded here as the README and rabies's
+      # own refusal tell a user to; the restriction stays on.
+      - name: Let bubblewrap make its namespaces, the Ubuntu way
+        run: |
+          probe() { bwrap --unshare-pid --ro-bind / / --dev /dev --proc /proc true; }
+          if ! probe; then
+            sudo apt-get install -y apparmor-profiles
+            sudo install -m 644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+            probe
+          fi
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: rabies-sandbox-linux
+
+      - name: Test the shell sandbox and the tools that run under it
+        env:
+          RABIES_SANDBOX_REQUIRED: "1"
+          GOOSE_DISABLE_KEYRING: "1"
+        run: |
+          source ./bin/activate-hermit
+          export GOOSE_PATH_ROOT="$(mktemp -d)"
+          cargo test --locked -p goose --lib -- developer:: permission::
+
+  publish:
+    needs: [plan, macos, linux, linux-sandbox]
+    if: needs.plan.outputs.publish
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       id-token: write
@@ -30,75 +226,35 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: master
           fetch-depth: 0
 
-      - name: Skip an unchanged master
-        id: changed
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          last=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
-          echo "last=$last" >> "$GITHUB_OUTPUT"
-          if [ -n "$last" ] && [ "$(git rev-parse "$last^{commit}")" = "$(git rev-parse HEAD)" ]; then
-            echo "master has not moved since $last"
-          else
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Name the release
-        if: steps.changed.outputs.build
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          echo "RABIES_TAG=v${version}-rabies.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
-          echo "RABIES_VERSION=${version}-rabies.${GITHUB_RUN_NUMBER} ($(git rev-parse --short=9 HEAD))" >> "$GITHUB_ENV"
-
-      - name: Cache Rust dependencies
-        if: steps.changed.outputs.build
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          key: rabies-release-intel-${{ env.TARGET }}
-
-      - name: Build
-        if: steps.changed.outputs.build
-        run: |
-          source ./bin/activate-hermit
-          rustup target add "$TARGET"
-          cargo build --locked --release -p goose-cli --bin rabies --target "$TARGET"
-
-      - name: Refuse anything but an Apple silicon binary
-        if: steps.changed.outputs.build
-        run: |
-          archs=$(lipo -archs "target/$TARGET/release/rabies")
-          echo "rabies is built for: $archs"
-          [ "$archs" = "arm64" ]
-
-      - name: Package
-        if: steps.changed.outputs.build
-        run: |
-          mkdir -p package dist
-          cp "target/$TARGET/release/rabies" package/rabies
-          tar -cjf dist/rabies-aarch64-apple-darwin.tar.bz2 -C package .
+          pattern: rabies-*
+          path: dist
+          merge-multiple: true
 
       - name: Attest build provenance
-        if: steps.changed.outputs.build
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
-          subject-path: dist/rabies-aarch64-apple-darwin.tar.bz2
+          subject-path: |
+            dist/rabies-aarch64-apple-darwin.tar.bz2
+            dist/rabies-x86_64-unknown-linux-gnu.tar.bz2
 
       - name: Publish
-        if: steps.changed.outputs.build
         env:
           GH_TOKEN: ${{ github.token }}
-          LAST: ${{ steps.changed.outputs.last }}
+          LAST: ${{ needs.plan.outputs.last }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          tag="$RABIES_TAG"
           if [ -n "$LAST" ]; then
             notes=$(printf 'Changes since %s:\n\n%s\n' "$LAST" "$(git log --first-parent --format='- %s' "$LAST..HEAD" | head -200)")
           else
             notes="The first rabies release."
           fi
-          gh release create "$tag" dist/rabies-aarch64-apple-darwin.tar.bz2 \
+          gh release create "$TAG" \
+            dist/rabies-aarch64-apple-darwin.tar.bz2 \
+            dist/rabies-x86_64-unknown-linux-gnu.tar.bz2 \
             --target "$(git rev-parse HEAD)" --title "rabies $version ($(date -u +%Y-%m-%d))" \
             --notes "$notes" --latest

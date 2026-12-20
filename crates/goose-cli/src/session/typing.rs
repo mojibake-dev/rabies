@@ -3,10 +3,13 @@
 //! bottom under the status line ([`super::status`]), and keys go into it while the agent
 //! works. Enter queues a message, and goose's steer queue puts it in before the model's
 //! next call; a slash command queues to run once the turn ends. Esc interrupts, as Ctrl+C
-//! does, and what is queued goes next. Ctrl+X Ctrl+S, or Ctrl+Enter where the terminal
-//! tells it from Enter, sends what is queued and typed now: a tool in flight is stopped,
-//! keeping what it printed, and the turn goes on to the message; with no tool to stop,
-//! the turn is interrupted and the message goes next.
+//! does, and what is queued goes next. Shift+Enter or Ctrl+Enter, where the terminal
+//! tells them from Enter, and Ctrl+X Ctrl+S in any terminal, send what is queued and
+//! typed now: a tool in flight is stopped, keeping what it printed, and the turn goes on
+//! to the message; with no tool to stop, the turn is interrupted and the message goes
+//! next. A terminal tells them apart under the kitty keyboard protocol
+//! (<https://sw.kovidgoyal.net/kitty/keyboard-protocol/>), which the box asks for while
+//! it reads keys, or when it is set to send `\e[13;2u` for Shift+Enter.
 //! Up from the first line of the box takes back what is queued into the box, one entry
 //! per line, to edit or drop.
 
@@ -20,6 +23,45 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 const POLL: Duration = Duration::from_millis(50);
+
+/// The terminal tells Shift+Enter from Enter: it speaks the kitty keyboard protocol, or a
+/// Shift+Enter or Ctrl+Enter has come in.
+static MODIFIED_ENTER: AtomicBool = AtomicBool::new(false);
+
+/// The key the box names for sending now: Shift+Enter where the terminal tells it from
+/// Enter, else the chord every terminal sends.
+pub fn send_now_key() -> &'static str {
+    if MODIFIED_ENTER.load(SeqCst) {
+        "shift+enter"
+    } else {
+        "ctrl+x ctrl+s"
+    }
+}
+
+/// Whether the terminal speaks the kitty keyboard protocol, asked once, before the key
+/// thread starts: crossterm sends the protocol's query and a device attributes request,
+/// which every terminal answers, so one that doesn't know the protocol costs no wait.
+fn kitty_keyboard() -> bool {
+    static SPEAKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SPEAKS.get_or_init(|| {
+        let speaks = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+        if speaks {
+            MODIFIED_ENTER.store(true, SeqCst);
+        }
+        speaks
+    })
+}
+
+/// Turns on the protocol's first level, which tells modified keys apart and leaves the
+/// rest as it was, or turns it off again (`CSI > 1 u` and `CSI < u`).
+fn disambiguate(on: bool) {
+    if !kitty_keyboard() {
+        return;
+    }
+    let mut err = std::io::stderr();
+    let _ = err.write_all(if on { b"\x1b[>1u" } else { b"\x1b[<u" });
+    let _ = err.flush();
+}
 
 /// What a key did to the draft.
 #[derive(Debug, PartialEq)]
@@ -181,6 +223,7 @@ impl Draft {
     fn on_key(&mut self, key: KeyEvent) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         // Claude Code's chords: Ctrl+X Ctrl+S sends now, in any terminal. Its Ctrl+X Enter
         // queues, which Enter does here already.
         if std::mem::take(&mut self.chord) && ctrl && key.code == KeyCode::Char('s') {
@@ -211,8 +254,11 @@ impl Draft {
                 self.chord = true;
                 return Action::Nothing;
             }
-            // Only where the terminal tells Ctrl+Enter from Enter; Terminal.app doesn't.
-            KeyCode::Enter if ctrl => return self.send_now(),
+            // Only where the terminal tells them from Enter (see the module docs).
+            KeyCode::Enter if ctrl || shift => {
+                MODIFIED_ENTER.store(true, SeqCst);
+                return self.send_now();
+            }
             // Enter and Ctrl+J are the same byte here; Alt+Enter is the newline, as it is
             // at the prompt, and so is Enter after a `\`, as in Claude Code.
             KeyCode::Enter if alt => text.insert('\n'),
@@ -324,6 +370,7 @@ impl KeyReader {
         let cooked = termios()?;
         set_termios(&key_at_a_time(&cooked))?;
         bracketed_paste(true);
+        disambiguate(true);
         let flags = Arc::new(Flags::default());
         let (send, keys) = unbounded_channel();
         let reading = flags.clone();
@@ -356,6 +403,7 @@ impl KeyReader {
                 reading.idle.store(true, SeqCst);
             });
         let Ok(thread) = thread else {
+            disambiguate(false);
             set_termios(&cooked);
             bracketed_paste(false);
             return None;
@@ -374,6 +422,7 @@ impl KeyReader {
     pub fn pause(&self) {
         self.flags.paused.store(true, SeqCst);
         bracketed_paste(false);
+        disambiguate(false);
         let deadline = Instant::now() + POLL * 4;
         while !self.flags.idle.load(SeqCst) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
@@ -384,6 +433,7 @@ impl KeyReader {
     pub fn resume(&self) {
         set_termios(&key_at_a_time(&self.cooked));
         bracketed_paste(true);
+        disambiguate(true);
         self.flags.paused.store(false, SeqCst);
     }
 }
@@ -394,6 +444,7 @@ impl Drop for KeyReader {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        disambiguate(false);
         set_termios(&self.cooked);
         bracketed_paste(false);
     }
@@ -500,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_x_ctrl_s_and_ctrl_enter_send_what_is_queued_and_typed_now() {
+    fn shift_enter_ctrl_enter_and_ctrl_x_ctrl_s_send_what_is_queued_and_typed_now() {
         let ctrl = |c| key(KeyCode::Char(c), KeyModifiers::CONTROL);
         let mut draft = Draft::new("");
         assert_eq!(draft.on(ctrl('x')), Action::Nothing);
@@ -523,6 +574,14 @@ mod tests {
             draft.into_leftovers(),
             (vec!["now".to_string()], String::new())
         );
+
+        // Shift+Enter too, and from then on the box names it.
+        let mut draft = Draft::new("also now");
+        assert_eq!(
+            draft.on(key(KeyCode::Enter, KeyModifiers::SHIFT)),
+            Action::SendNow
+        );
+        assert_eq!(send_now_key(), "shift+enter");
 
         // A chord another key breaks leaves that key to do what it does.
         let mut draft = Draft::new("");

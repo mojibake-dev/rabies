@@ -243,9 +243,14 @@ fn verify_bundle(
         .map(|identity| identity.as_str())
         .ok_or_else(|| anyhow::anyhow!("No identity in certificate"))?;
 
-    let expected = format!("/.github/workflows/{workflow}");
+    // rabies: a release is signed by its workflow on master; the workflow builds other
+    // branches too, but publishes and attests nothing there.
+    let expected = match workflow {
+        RELEASE_WORKFLOW => format!("/.github/workflows/{workflow}@refs/heads/master"),
+        _ => format!("/.github/workflows/{workflow}"),
+    };
     if !identity.contains(&expected) {
-        bail!("Workflow mismatch: expected {workflow}, got {identity}");
+        bail!("Workflow mismatch: expected {expected}, got {identity}");
     }
 
     Ok(())

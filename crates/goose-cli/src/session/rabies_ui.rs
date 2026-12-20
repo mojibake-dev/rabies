@@ -407,8 +407,9 @@ pub fn typing_box<'a>(
     }
     lines.push(rule(cols));
     // The keys that do something now: Enter for what is typed, sending now once anything
-    // could go (Ctrl+X Ctrl+S, which every terminal sends), and Esc. Where they don't all
-    // fit beside the status, the first go, and Esc stays.
+    // could go (Shift+Enter where the terminal tells it from Enter, else Ctrl+X Ctrl+S,
+    // which every terminal sends), and Esc. Where they don't all fit beside the status,
+    // the first go, and Esc stays.
     let mut keys = Vec::new();
     let typed_any = !plain.trim().is_empty();
     let command = super::typing::is_command(&plain);
@@ -424,8 +425,9 @@ pub fn typing_box<'a>(
     if waiting {
         keys.push("up to take back");
     }
+    let send_now = format!("{} to send now", super::typing::send_now_key());
     if (typed_any || waiting) && !command {
-        keys.push("ctrl+x ctrl+s to send now");
+        keys.push(&send_now);
     }
     keys.push("esc to interrupt");
     let row = status_row(status, mode);

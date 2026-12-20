@@ -1,4 +1,6 @@
-//! Seatbelt sandbox for the shell tool (rabies; macOS `sandbox-exec`).
+//! The shell tool's sandbox (rabies): Seatbelt (`sandbox-exec`) on macOS, and on Linux
+//! bubblewrap, which states the same policy as far as mounts can ([`bubblewrap`] says
+//! where they differ). The rules below are the Seatbelt profile's.
 //!
 //! - `Workspace`: commands may write only under the working directory, the temp
 //!   directories and common tool caches (plus `GOOSE_SHELL_SANDBOX_WRITABLE`).
@@ -62,7 +64,15 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 
+mod bubblewrap;
+
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// The shared temp folder, as the sandbox sees it: on macOS `/tmp` is a link to it.
+#[cfg(target_os = "macos")]
+const TMP: &str = "/private/tmp";
+#[cfg(not(target_os = "macos"))]
+const TMP: &str = "/tmp";
 
 /// Home-relative caches that builds and package managers write to.
 const CACHES: [&str; 6] = [
@@ -284,18 +294,22 @@ pub fn summary() -> String {
                 .to_string()
         }
         SandboxPolicy::ReadOnly { .. } => "read-only".to_string(),
-        SandboxPolicy::Unavailable => {
-            "named in the config but not available here, so shell commands are refused until \
-             GOOSE_SHELL_SANDBOX is set to off"
-                .to_string()
-        }
+        SandboxPolicy::Unavailable => format!(
+            "named in the config but not available here ({}), so shell commands are refused \
+             until GOOSE_SHELL_SANDBOX is set to off",
+            unavailable_reason()
+        ),
     }
 }
 
-/// Whether the shell can be sandboxed here. `sandbox-exec` existing is not enough: macOS
-/// refuses to apply a sandbox inside one (`sandbox_apply: Operation not permitted`), so
-/// a rabies that is itself sandboxed cannot sandbox its shell. One probe, cached.
+/// Whether the shell can be sandboxed here. On macOS `sandbox-exec` existing is not
+/// enough: macOS refuses to apply a sandbox inside one (`sandbox_apply: Operation not
+/// permitted`), so a rabies that is itself sandboxed cannot sandbox its shell. On Linux,
+/// bubblewrap must be able to make its namespaces. One probe, cached.
 pub fn available() -> bool {
+    if cfg!(target_os = "linux") {
+        return bubblewrap::available();
+    }
     static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WORKS.get_or_init(|| {
         cfg!(target_os = "macos")
@@ -307,6 +321,17 @@ pub fn available() -> bool {
                 .status()
                 .is_ok_and(|status| status.success())
     })
+}
+
+/// Why the shell can't be sandboxed here, when [`available`] says so.
+pub fn unavailable_reason() -> &'static str {
+    if cfg!(target_os = "linux") {
+        bubblewrap::unavailable_reason()
+    } else if cfg!(target_os = "macos") {
+        "rabies is itself running inside a sandbox, which macOS will not nest"
+    } else {
+        "rabies has a shell sandbox only on macOS and Linux"
+    }
 }
 
 /// The directories `Workspace` may write to, resolved through symlinks (Seatbelt
@@ -593,7 +618,9 @@ pub fn resolved(path: &Path) -> PathBuf {
 fn private(working_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = vec![
         crate::config::paths::Paths::data_dir(),
-        PathBuf::from("/private/tmp/cc-socks"),
+        // Other rabies sessions' inbox sockets; messages go through `peer_send`.
+        crate::agents::platform_extensions::peers::inbox_dir(),
+        PathBuf::from(format!("{TMP}/cc-socks")),
     ];
     if let Some(home) = dirs::home_dir() {
         paths.extend(PRIVATE.iter().map(|place| home.join(place)));
@@ -602,13 +629,13 @@ fn private(working_dir: Option<&Path>) -> Vec<PathBuf> {
             use std::os::unix::fs::MetadataExt;
             if let Ok(meta) = std::fs::metadata(&home) {
                 let uid = meta.uid();
-                paths.push(PathBuf::from(format!("/private/tmp/cc-daemon-{uid}")));
+                paths.push(PathBuf::from(format!("{TMP}/cc-daemon-{uid}")));
                 // Claude Code's scratch folders and tool output.
-                paths.push(PathBuf::from(format!("/private/tmp/claude-{uid}")));
+                paths.push(PathBuf::from(format!("{TMP}/claude-{uid}")));
                 // tmux's socket folder, wherever TMUX_TMPDIR puts it.
                 let tmux_root = std::env::var_os("TMUX_TMPDIR")
                     .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("/private/tmp"));
+                    .unwrap_or_else(|| PathBuf::from(TMP));
                 paths.push(tmux_root.join(format!("tmux-{uid}")));
             }
         }
@@ -751,6 +778,17 @@ struct Places {
     guarded_entries: Vec<PathBuf>,
     /// `R0`, ...: the working directory and its repository's top (see [`roots`]).
     roots: Vec<PathBuf>,
+    /// bubblewrap: the working directory, its repository's top and git folders, which a
+    /// read-only policy's fresh /tmp still shows where they lie in /tmp.
+    visible: Vec<PathBuf>,
+    /// bubblewrap: servers' sockets, by place ([`bubblewrap::servers`]).
+    servers: Vec<PathBuf>,
+    /// bubblewrap: the protected names found under the tops ([`bubblewrap::protected_below`]).
+    protected: Vec<PathBuf>,
+    /// bubblewrap: the ssh agent's socket, bound back where a server's place hides it.
+    agent_socket: Option<PathBuf>,
+    /// bubblewrap: the per-user temp folder, where `TMPDIR` names one.
+    temp: Option<PathBuf>,
 }
 
 /// The Seatbelt profile for `policy` over `places`.
@@ -821,6 +859,26 @@ fn profile(policy: SandboxPolicy, places: &Places) -> Option<String> {
     Some(text)
 }
 
+/// rabies: a sandboxed command, and the placeholders it stands on (on Linux; see
+/// [`bubblewrap`]). Keep the placeholders until the command has exited: dropping them
+/// takes away the ones no other command stands on.
+pub struct Sandboxed {
+    pub command: tokio::process::Command,
+    pub placeholders: Placeholders,
+}
+
+/// The empty files and folders bubblewrap made in place of names that don't exist, so
+/// they can't be made, for the life of one command. Empty off Linux.
+#[derive(Debug, Default)]
+#[must_use = "the placeholders go when this is dropped, which must wait for the command"]
+pub struct Placeholders(Vec<PathBuf>);
+
+impl Drop for Placeholders {
+    fn drop(&mut self) {
+        bubblewrap::step_off(&self.0);
+    }
+}
+
 /// A command that runs `shell` under `policy`, or `None` when the policy is off.
 /// `also_writable` is what the user allowed this command besides; plan mode's policy
 /// writes nothing whatever it says. The caller adds the shell's own arguments.
@@ -829,7 +887,7 @@ pub fn sandboxed(
     shell: &str,
     working_dir: Option<&Path>,
     also_writable: &[PathBuf],
-) -> Option<tokio::process::Command> {
+) -> Option<Sandboxed> {
     let mut places = Places {
         private: private(working_dir),
         roots: roots(working_dir),
@@ -842,10 +900,75 @@ pub fn sandboxed(
             .extend(also_writable.iter().map(|path| real(path)));
         (places.guarded, places.guarded_entries) = guarded(working_dir);
     }
+    if cfg!(target_os = "linux") {
+        linux_places(&mut places, policy, working_dir, also_writable);
+    }
     command(policy, shell, &places)
 }
 
-fn command(policy: SandboxPolicy, shell: &str, places: &Places) -> Option<tokio::process::Command> {
+/// What bubblewrap needs besides: it mounts paths, so a place must exist to be bound.
+fn linux_places(
+    places: &mut Places,
+    policy: SandboxPolicy,
+    working_dir: Option<&Path>,
+    also_writable: &[PathBuf],
+) {
+    let dir = working_dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok());
+    places.visible = places.roots.clone();
+    if let Some(git) = dir.as_deref().and_then(git_metadata) {
+        places.visible.extend([git.git_dir, git.common]);
+    }
+    places.servers = bubblewrap::servers(dir.as_deref());
+    let hidden: Vec<PathBuf> = places
+        .private
+        .iter()
+        .chain(&places.servers)
+        .cloned()
+        .collect();
+    places.agent_socket = bubblewrap::agent_socket(&hidden);
+    places.temp = Some(real(&std::env::temp_dir()));
+    if policy == SandboxPolicy::Workspace {
+        // What the user allowed is made where it doesn't exist yet, as `aws sso login`
+        // would make `~/.aws`, so it can be bound; the caches are bound where they are.
+        for path in also_writable.iter().cloned().chain(configured_writable()) {
+            let path = real(&path);
+            if !path.exists() && path.parent().is_some_and(Path::exists) {
+                let _ = std::fs::create_dir_all(&path);
+            }
+        }
+        let tops: Vec<PathBuf> = places
+            .roots
+            .iter()
+            .filter(|root| places.writable.iter().any(|place| root.starts_with(place)))
+            .cloned()
+            .collect();
+        places.protected = bubblewrap::protected_below(&tops);
+    }
+}
+
+fn command(policy: SandboxPolicy, shell: &str, places: &Places) -> Option<Sandboxed> {
+    if cfg!(target_os = "linux") {
+        let (mut command, placeholders) = bubblewrap::command(policy, shell, places)?;
+        // Tools that see TMUX try to talk to the user's tmux, which the sandbox refuses.
+        command.env_remove("TMUX").env_remove("TMUX_PANE");
+        return Some(Sandboxed {
+            command,
+            placeholders: Placeholders(placeholders),
+        });
+    }
+    seatbelt(policy, shell, places).map(|command| Sandboxed {
+        command,
+        placeholders: Placeholders::default(),
+    })
+}
+
+fn seatbelt(
+    policy: SandboxPolicy,
+    shell: &str,
+    places: &Places,
+) -> Option<tokio::process::Command> {
     let profile = profile(policy, places)?;
     let mut command = tokio::process::Command::new(SANDBOX_EXEC);
     // Tools that see TMUX try to talk to the user's tmux, which the sandbox refuses.
@@ -908,6 +1031,7 @@ mod tests {
             guarded: some(guarded),
             guarded_entries: some(guarded),
             roots: some(guarded),
+            ..Places::default()
         }
     }
 
@@ -1020,14 +1144,33 @@ mod tests {
         assert!(!inside_pi.iter().any(|p| p.ends_with(".pi")));
     }
 
-    #[cfg(target_os = "macos")]
-    mod seatbelt {
+    /// The policies run for real: under Seatbelt on macOS, under bubblewrap on Linux.
+    /// Where the two differ, a test says so.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    mod confined {
         use super::super::*;
         use std::process::Stdio;
 
+        const LINUX: bool = cfg!(target_os = "linux");
+
+        /// Whether the sandbox runs here. Where `RABIES_SANDBOX_REQUIRED` is set, as in
+        /// the release workflow, it must: a test that skips proves nothing.
+        fn confinable() -> bool {
+            let works = available();
+            assert!(
+                works || std::env::var_os("RABIES_SANDBOX_REQUIRED").is_none(),
+                "the sandbox must run here: {}",
+                unavailable_reason()
+            );
+            works
+        }
+
         /// Runs `script` under `policy` in `dir`; true when it exited 0.
         async fn runs(policy: SandboxPolicy, dir: &Path, script: &str) -> bool {
-            let mut command = sandboxed(policy, "/bin/sh", Some(dir), &[]).unwrap();
+            let Sandboxed {
+                mut command,
+                placeholders: _placeholders,
+            } = sandboxed(policy, "/bin/sh", Some(dir), &[]).unwrap();
             command
                 .args(["-c", script])
                 .current_dir(dir)
@@ -1036,13 +1179,21 @@ mod tests {
             command.status().await.unwrap().success()
         }
 
+        /// A command that connects to the Unix socket at `path`.
+        fn dial(path: &Path) -> String {
+            format!(
+                "python3 -I -c 'import socket,sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])' '{}'",
+                path.display()
+            )
+        }
+
         /// A directory outside both the working directory and the temp directories,
         /// which every policy here must refuse to write into. It lives in the home
         /// directory, since the source tree may itself sit under /private/tmp; `None`
         /// when home is under a temp directory too, and the test cannot tell.
         fn outside(tag: &str) -> Option<PathBuf> {
             let home = dirs::home_dir()?.canonicalize().ok()?;
-            if home.starts_with("/private/tmp") || home.starts_with("/private/var/folders") {
+            if home.starts_with(TMP) || home.starts_with("/private/var/folders") {
                 return None;
             }
             let dir = home.join(format!(
@@ -1055,7 +1206,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_directory_the_user_allowed_is_writable_for_that_command() {
-            if !available() {
+            if !confinable() {
                 return;
             }
             let (Some(work), Some(cache)) = (outside("allowed-work"), outside("allowed-cache"))
@@ -1064,7 +1215,10 @@ mod tests {
             };
             let write = format!("echo token > {}/token", cache.display());
             let refused = runs(SandboxPolicy::Workspace, &work, &write).await;
-            let mut command = sandboxed(
+            let Sandboxed {
+                mut command,
+                placeholders: _placeholders,
+            } = sandboxed(
                 SandboxPolicy::Workspace,
                 "/bin/sh",
                 Some(&work),
@@ -1091,7 +1245,7 @@ mod tests {
 
         #[tokio::test]
         async fn workspace_writes_inside_and_refuses_outside() {
-            if !available() {
+            if !confinable() {
                 return;
             }
             let Some(outside) = outside("workspace") else {
@@ -1115,7 +1269,7 @@ mod tests {
         /// while git still works around its hooks.
         #[tokio::test]
         async fn files_other_programs_run_are_refused_by_name() {
-            if !available() {
+            if !confinable() {
                 return;
             }
             let work = tempfile::tempdir().unwrap();
@@ -1132,13 +1286,9 @@ mod tests {
                 assert!(ran, "{script}");
             }
             for script in [
-                "echo x > .zshrc",
-                "mkdir -p sub && echo x > sub/.envrc",
                 "mkdir .vscode",
                 "mkdir -p .claude && echo {} > .claude/settings.local.json",
-                "echo {} > .mcp.json",
                 "mkdir -p .agents/plugins/x",
-                "mkdir -p .Claude && echo {} > .Claude/Settings.json",
                 // Built elsewhere, then moved or linked into place.
                 "mkdir -p x && echo {} > x/settings.json && mv x .claude",
                 "mkdir -p y/plugins && ln -s y .agents",
@@ -1151,7 +1301,25 @@ mod tests {
                     "{script}"
                 );
             }
+            // Seatbelt refuses these by name; bubblewrap can't refuse a name that doesn't
+            // exist yet (see its module docs), and Linux file names keep their case.
+            for script in [
+                "echo x > .zshrc",
+                "mkdir -p sub && echo x > sub/.envrc",
+                "echo {} > .mcp.json",
+                "mkdir -p .Claude && echo {} > .Claude/Settings.json",
+            ] {
+                assert_eq!(
+                    runs(SandboxPolicy::Workspace, dir, script).await,
+                    LINUX,
+                    "{script}"
+                );
+            }
             assert!(!dir.join("repo/.git/hooks/pre-commit").exists());
+            // The placeholders went with their commands.
+            for folder in [".vscode", ".agents", ".idea"] {
+                assert!(!dir.join(folder).exists(), "{folder} left behind");
+            }
             // A throwaway project in the temp folder, outside the working directory, is
             // not protected: tests make plugin folders there.
             let scratch = tempfile::tempdir().unwrap();
@@ -1170,7 +1338,7 @@ mod tests {
         /// that runs what it is sent, or open apps; its own children it can still stop.
         #[tokio::test]
         async fn the_routes_out_stay_shut() {
-            if !available() {
+            if !confinable() {
                 return;
             }
             let work = tempfile::tempdir().unwrap();
@@ -1200,7 +1368,9 @@ mod tests {
             );
             let dialed = runs(SandboxPolicy::Workspace, work.path(), &dial).await;
             drop(listener);
-            assert!(!dialed, "a Docker socket");
+            // Seatbelt knows a Docker socket by its name anywhere; bubblewrap hides the
+            // places Docker's sockets live ([`bubblewrap::servers`]).
+            assert_eq!(dialed, LINUX, "a Docker socket in the working directory");
             let other = work.path().join("app.sock");
             let _listener = std::os::unix::net::UnixListener::bind(&other).unwrap();
             let dial = dial.replace("docker.sock", "app.sock");
@@ -1214,7 +1384,7 @@ mod tests {
         /// home directory and other sockets still work.
         #[tokio::test]
         async fn private_places_are_neither_read_nor_dialed() {
-            if !available() {
+            if !confinable() {
                 return;
             }
             let Some(other) = outside("private-other") else {
@@ -1234,17 +1404,27 @@ mod tests {
             let _l2 = std::os::unix::net::UnixListener::bind(sock_other.path().join("s")).unwrap();
             let work = tempfile::tempdir().unwrap();
             let private = vec![private_dir.clone(), private_sock.clone()];
+            // A server's folder, hidden on Linux as the runtime folder is.
+            let sock_server = tempfile::tempdir().unwrap();
+            let server_sock = sock_server.path().canonicalize().unwrap();
+            let _l3 = std::os::unix::net::UnixListener::bind(server_sock.join("s")).unwrap();
+            let mut servers = vec![server_sock.clone()];
+            servers.extend(bubblewrap::servers(Some(work.path())));
             let run = |script: String| {
                 let work = work.path().to_path_buf();
                 let private = private.clone();
+                let servers = servers.clone();
                 async move {
                     let places = Places {
                         writable: vec![work.clone()],
                         private,
+                        servers,
                         ..Places::default()
                     };
-                    let mut command =
-                        command(SandboxPolicy::Workspace, "/bin/sh", &places).unwrap();
+                    let Sandboxed {
+                        mut command,
+                        placeholders: _placeholders,
+                    } = command(SandboxPolicy::Workspace, "/bin/sh", &places).unwrap();
                     command
                         .args(["-c", &script])
                         .current_dir(&work)
@@ -1253,25 +1433,29 @@ mod tests {
                     command.status().await.unwrap().success()
                 }
             };
-            let dial = |path: &Path| {
-                format!(
-                    "/usr/bin/python3 -I -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"{}\")'",
-                    path.display()
-                )
-            };
             let read_private =
                 run(format!("cat '{}/transcript.jsonl'", private_dir.display())).await;
             let read_other = run(format!("ls '{}'", other.display())).await;
             let dial_private = run(dial(&private_sock.join("s"))).await;
             let dial_other = run(dial(&sock_other.path().join("s"))).await;
-            let admin = run("security authorizationdb read system.privilege.admin".into()).await;
+            let dial_server = run(dial(&server_sock.join("s"))).await;
+            // What raises an admin password prompt: the authorization service on macOS,
+            // polkit through the system bus on Linux, where the runner has one.
+            let system_bus = Path::new("/run/dbus/system_bus_socket");
+            let admin = if LINUX {
+                system_bus.exists() && run(dial(system_bus)).await
+            } else {
+                run("security authorizationdb read system.privilege.admin".into()).await
+            };
             std::fs::remove_dir_all(&private_dir).unwrap();
             std::fs::remove_dir_all(&other).unwrap();
             assert!(!read_private, "another agent's transcript must stay unread");
             assert!(read_other, "the rest of home stays readable");
             assert!(!dial_private, "another agent's inbox must stay closed");
             assert!(dial_other, "other sockets still work");
-            assert!(!admin, "the authorization service must be out of reach");
+            // Seatbelt refuses servers by name, not by this folder.
+            assert_eq!(!dial_server, LINUX, "a server's folder is hidden on Linux");
+            assert!(!admin, "the admin prompt must be out of reach");
         }
 
         /// The shell commits in the main checkout and in a linked worktree whose git
@@ -1279,7 +1463,7 @@ mod tests {
         /// follows to other git files.
         #[tokio::test]
         async fn git_metadata_is_writable_except_what_git_acts_on() {
-            if !available() {
+            if !confinable() {
                 return;
             }
             let Some(repo) = outside("git") else {
@@ -1313,12 +1497,19 @@ mod tests {
             )
             .await;
             let mut tampered = Vec::new();
+            // bubblewrap can't stop a new commondir (see its module docs).
+            let new_commondir = runs(
+                SandboxPolicy::Workspace,
+                &repo,
+                "echo elsewhere > .git/commondir",
+            )
+            .await;
+            let _ = std::fs::remove_file(repo.join(".git/commondir"));
             for (dir, script) in [
                 (&repo, "echo '[core]' >> .git/config"),
                 (&repo, "touch .git/hooks/post-checkout"),
                 (&repo, "mv .git .git-moved"),
-                (&repo, "echo elsewhere > .git/commondir"),
-                (&worktree, "echo 'gitdir: /private/tmp' > .git"),
+                (&worktree, "echo 'gitdir: /tmp' > .git"),
                 (&worktree, "echo '[core]' >> ../../../.git/config"),
                 (
                     &worktree,
@@ -1334,11 +1525,12 @@ mod tests {
             assert!(main_commits, "a commit in the main checkout must work");
             assert!(worktree_commits, "a commit in a linked worktree must work");
             assert!(tampered.is_empty(), "these got through: {tampered:?}");
+            assert_eq!(new_commondir, LINUX, "a new commondir");
         }
 
         #[tokio::test]
         async fn read_only_refuses_writes_and_network_unless_bound_for_auto() {
-            if !available() {
+            if !confinable() {
                 return;
             }
             let Some(work) = outside("readonly") else {
@@ -1346,7 +1538,9 @@ mod tests {
             };
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
-            let dial = format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}");
+            let dial = format!(
+                "python3 -I -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}), 2)'"
+            );
             let (offline, online) = (
                 SandboxPolicy::ReadOnly { network: false },
                 SandboxPolicy::ReadOnly { network: true },

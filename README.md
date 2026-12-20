@@ -85,8 +85,15 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   nothing outside the session, so it is allowed in every mode, plan mode
   included. After ten turns of Lyssa's without the list, a turn is reminded of
   it.
-- **A sandboxed shell (macOS).** Shell commands run under Seatbelt
-  (`sandbox-exec`).
+- **A sandboxed shell (macOS and Linux).** Shell commands run under Seatbelt
+  (`sandbox-exec`) on macOS and under
+  [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) on Linux, the
+  sandbox Flatpak and sandbox-runtime use there. Linux needs the `bubblewrap`
+  package and unprivileged user namespaces, which Ubuntu 23.10 and later
+  [restrict through AppArmor](https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces)
+  unless bubblewrap has a profile (see [Install](#install)). Where the sandbox
+  can't run, the shell runs without it and `/doctor` says why; if
+  `RABIES_SHELL_SANDBOX` names a policy, every command is refused instead.
   - Writes are limited to the working directory, the temp directories, tool caches
     and any paths you add. Dotfiles, keys and launch agents can't be written; a
     session started in your home folder or `/` doesn't make it writable, since that
@@ -131,6 +138,26 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     processes outside the sandbox, no typing into the terminal (`TIOCSTI`), and no
     connecting to programs that run what they're sent: tmux (`TMUX` isn't passed on),
     Docker and its desktop runtimes, and the Emacs, Neovim and kitty servers.
+  - On Linux the same policy is built from mounts: the system read-only, the
+    writable places bound over it, then what stays shut inside them bound read-only
+    over those, then the private places hidden under empty folders. Each command runs
+    in its own session and process namespace, so it can't type into the terminal or
+    signal anything outside, and it dies with rabies. The namespace ends with the
+    command, so a server started with `&` stops when the command returns, as under
+    sandbox-runtime; on macOS it keeps running. The per-user runtime folder
+    (the session bus, through which `systemd-run --user` starts anything), the
+    system bus (polkit's password prompts), Docker's, containerd's and Podman's
+    sockets and the X server's cookie are hidden; the ssh agent stays reachable.
+    Mounts work on paths, not names, so the names above are kept read-only where
+    they exist, at the project's top and three folders down, and a missing
+    `.claude`, `.agents`, `.vscode`, `.idea` or git hooks folder at the top gets an
+    empty read-only placeholder while the command runs, as sandbox-runtime does. A
+    new `.envrc`, `.mcp.json` or shell start-up file can still be made, since the
+    programs that read those ask first, and so can a new `commondir` in the main
+    repository's git folder, since git won't run with an empty one standing there.
+    Sockets with no path ([abstract sockets](https://man7.org/linux/man-pages/man7/unix.7.html))
+    belong to the network namespace, so plan mode bound for approval reaches none
+    and the workspace policy reaches them as you do.
 - **Commands that ask first, in every mode.** The sandbox keeps a command to the
   working tree, but it can't see into another machine, so some commands ask in auto
   mode too, and plan mode refuses the ones that can't be undone:
@@ -322,11 +349,16 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     steered: `/mode <name>`, `/plan` (its task, if any, goes to the model) and
     `/effort <level>` or `/effort ultra`; Shift+Tab cycles the mode, as at the
     prompt. Any other slash command queues to run when the turn ends. Esc interrupts, as Ctrl+C
-    does, and what is queued goes next. Ctrl+X Ctrl+S sends what is queued and typed
+    does, and what is queued goes next. Shift+Enter sends what is queued and typed
     now: a tool still running is stopped and comes back with what it printed, and the
     turn goes on to the message; with no tool to stop, the turn is interrupted and the
-    message goes next. Ctrl+Enter does too in terminals that tell it from Enter, which
-    Terminal.app doesn't. Up from the box's first line takes back what is
+    message goes next. Ctrl+Enter does the same. Both need a terminal that tells them
+    from Enter: kitty, Ghostty, WezTerm, foot and iTerm2 speak the
+    [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/),
+    which the box turns on while it reads keys. Terminal.app sends plain Enter for
+    both, and Return isn't among the keys its profiles can remap. Ctrl+X Ctrl+S
+    works in every terminal, and the box names whichever key yours can send. Up
+    from the box's first line takes back what is
     queued into it, one entry per line, to edit or drop. Text typed and not sent comes
     back in the prompt;
   - tool output collapsed as in Claude Code: a read shows how many lines it read,
@@ -373,13 +405,25 @@ extensions, recipes and the rest. This file covers only what rabies changes.
 
 ## Install
 
-Releases are built for Apple silicon Macs:
+Releases are built for Apple silicon Macs and x86-64 Linux:
 
 ```sh
 curl -fsSL https://github.com/mojibake-dev/rabies/releases/latest/download/rabies-aarch64-apple-darwin.tar.bz2 \
   | tar -xj -C ~/.local/bin rabies
 rabies configure
 rabies session
+```
+
+On Linux, the archive is `rabies-x86_64-unknown-linux-gnu.tar.bz2`. It needs glibc
+2.28 or later (RHEL 8, Debian 10, Ubuntu 18.10 and on), and the `bubblewrap`
+package for the shell sandbox. On Ubuntu 23.10 and later, load Ubuntu's AppArmor
+profile for bubblewrap too, which lets it make user namespaces with the
+restriction left on (the release workflow tests the sandbox this way):
+
+```sh
+sudo apt install bubblewrap apparmor-profiles
+sudo install -m 644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 ```
 
 After that, `rabies update` installs each new release. Each release is a new
@@ -438,6 +482,13 @@ more than 20,000 files.
   The profile language is analyzed in Deshotels et al.,
   [SandScout](https://dl.acm.org/doi/10.1145/2976749.2978336) (CCS 2016). Paths
   reach the profile as parameters and are never spliced into its text.
+- **bubblewrap** builds a sandbox from Linux namespaces an unprivileged user may
+  make: a mount namespace whose tree it assembles, plus process and network
+  namespaces. Kerrisk's [Namespaces in operation](https://lwn.net/Articles/531114/)
+  (LWN) explains them; Biederman's
+  [Multiple Instances of the Global Linux Namespaces](https://www.kernel.org/doc/ols/2006/ols2006v1-pages-101-112.pdf)
+  (OLS 2006) is the design they come from. Paths reach bubblewrap as separate
+  arguments, never through a shell.
 - **The `/goal` evaluator** uses a fresh context and no tools, so it judges the
   transcript instead of continuing the work. Models rate their own output higher
   than other models do (Panickssery et al.,
@@ -480,7 +531,7 @@ more than 20,000 files.
 
 - Workflow scripts with loops and resume; background agents and shells; `/loop`.
 - LSP and notebook tools.
-- A Linux sandbox, a network allowlist and a deny-by-default profile. Submodules'
+- A network allowlist and a deny-by-default profile. Submodules'
   `.git` files in the work tree aren't guarded yet.
 - `/goal`:
   - the model can't propose goals itself;
@@ -519,12 +570,16 @@ Two workflows keep it current, and they are the only workflows that run here:
   clippy and the goose and goose-cli tests pass. The workflow also turns off any
   workflow that upstream adds. The script is `.github/rabies/upstream-sync.sh`, and
   `DRY_RUN=1` runs it locally without pushing.
-- **`rabies-release`, Thursdays.** It builds master for Apple silicon, attests the
-  archive's provenance and publishes a release, unless master hasn't changed
-  since the last one. Run it from the Actions tab to release sooner. It builds on
+- **`rabies-release`, Thursdays.** It builds master for Apple silicon and x86-64
+  Linux, tests the Linux shell sandbox under bubblewrap, attests both archives'
+  provenance and publishes one release, unless master hasn't changed since the
+  last one. Run it from the Actions tab to release sooner, or from a branch with
+  `publish` off to build and test that branch without releasing. macOS builds on
   an Intel runner (`macos-15-intel`) and cross-compiles for arm64, since GitHub's
-  arm64 runners went short of machines for days, and refuses to publish anything
-  `lipo` doesn't report as arm64.
+  arm64 runners went short of machines for days; Linux builds in goose's
+  manylinux_2_28 container. Neither publishes unless `lipo` or `readelf` reports
+  the right architecture, and `rabies update` accepts only a release this workflow
+  signed on master.
 
 `dev/mock-model.mjs` is a scripted stand-in for the Anthropic API. It drives the
 real binary through these features without a paid model.

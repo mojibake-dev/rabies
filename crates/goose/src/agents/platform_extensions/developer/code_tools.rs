@@ -334,7 +334,11 @@ async fn run_under(
     let confined = sandbox
         .zip(bin.to_str())
         .and_then(|(policy, bin)| super::sandbox::sandboxed(policy, bin, cwd, &[]));
-    let mut command = confined.unwrap_or_else(|| Command::new(bin));
+    // The placeholders are kept until the command is done: they go when dropped.
+    let (mut command, _placeholders) = match confined {
+        Some(sandboxed) => (sandboxed.command, sandboxed.placeholders),
+        None => (Command::new(bin), super::sandbox::Placeholders::default()),
+    };
     command
         .args(args)
         .stdin(if stdin.is_some() {

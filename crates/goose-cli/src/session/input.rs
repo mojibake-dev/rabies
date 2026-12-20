@@ -734,7 +734,7 @@ Enter - Queue a message for the model's next call, or a /command to run when the
         /mode <name>, /plan and /effort <level> apply at once
 Shift+Tab - Cycle the mode, as at the prompt
 Esc or Ctrl+C - Interrupt; what is queued goes next
-Ctrl+X Ctrl+S or Ctrl+Enter - Send what is queued and typed now (Ctrl+Enter only where the terminal tells it from Enter)
+Shift+Enter, Ctrl+Enter or Ctrl+X Ctrl+S - Send what is queued and typed now (Shift+Enter and Ctrl+Enter where the terminal tells them from Enter)
 GOOSE_CLI_BELL=true - Ring the terminal bell when goose finishes a turn or needs approval"
     )
 }
