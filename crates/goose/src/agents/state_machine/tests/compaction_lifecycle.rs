@@ -296,7 +296,14 @@ async fn an_in_band_request_that_overflows_falls_back_to_a_standalone_summary() 
     let calls = api.calls();
     assert_eq!(calls.len(), 4);
     assert!(!calls[3].input_contains(WRITE_SUMMARY));
-    assert!(!calls[3].input_contains("fill the context"));
+    assert!(
+        !calls[3].input_contains("filled"),
+        "the reply before the summary is summarized away"
+    );
+    assert!(
+        calls[3].input_contains("fill the context"),
+        "what the user said stays word for word"
+    );
     assert!(compacted.emitted_error_kinds().is_empty());
 
     Ok(())

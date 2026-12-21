@@ -7,11 +7,20 @@ use rmcp::model::Role;
 const MAX_RESTORED_SKILLS: usize = 5;
 const MAX_RESTORED_SKILL_CHARS: usize = 20_000;
 /// rabies: what goes back after a summary is at most this share of the room a summary
-/// frees at the threshold, so a small context is not filled again at once. The skills
-/// go back first, most recent first; the files get what is left, which the summary
-/// carries for the host.
+/// frees at the threshold, so a small context is not filled again at once. What the
+/// user said goes back first, then the skills, most recent first; the files get what
+/// is left, which the summary carries for the host.
 const RESTORED_SHARE: usize = 5;
 const CHARS_PER_TOKEN: usize = 4;
+/// rabies: the newest of what the user said stays word for word ahead of a summary, up
+/// to about 20,000 tokens, as Codex keeps it (codex-rs/core/src/compact.rs,
+/// `COMPACT_USER_MESSAGE_MAX_TOKENS`): a summary the model writes can drop or reword
+/// an instruction still in force. At most half the restore budget, so a small
+/// context keeps room for the skills and files.
+const SAID_CHARS: usize = 20_000 * CHARS_PER_TOKEN;
+/// Marks a message kept that way, so the next compaction keeps it again.
+const SAID_NOTE: &str = "said";
+const SAID_CUT_TEXT: &str = "\n\n[The rest of this message is cut here; the summary covers it.]";
 
 pub const CONVERSATION_CONTINUATION_TEXT: &str =
     "Your context was compacted. The previous message contains a summary of the conversation so far.
@@ -49,11 +58,16 @@ pub(super) fn latest_prompt(messages: &[Message]) -> Option<usize> {
     })
 }
 
+/// The prompt for the model alone, marked as said so that a later compaction keeps it.
 fn reissued(prompt: &Message) -> Message {
-    prompt.agent_visible_content().content.into_iter().fold(
+    let mut reissued = prompt.agent_visible_content().content.into_iter().fold(
         Message::user().with_metadata(MessageMetadata::agent_only()),
         Message::with_content,
-    )
+    );
+    reissued
+        .metadata
+        .set_operation_note(NAME, SAID_NOTE, serde_json::Value::Null);
+    reissued
 }
 
 pub(super) fn compacted_conversation(
@@ -90,6 +104,8 @@ pub(super) fn compacted_conversation(
         .with_text(continuation_text)
         .with_metadata(MessageMetadata::agent_only());
     let continuation_created = continuation.created;
+    let (said, said_chars) = said(messages, end, prompt, SAID_CHARS.min(budget / 2));
+    compacted.extend(said);
     // rabies: the skills the conversation loaded are loaded again after the
     // summary, the most recent five, unless the prompt issued again carries one.
     let kept: &[Message] = prompt.map_or(&[], |index| &messages[index..=index]);
@@ -98,7 +114,7 @@ pub(super) fn compacted_conversation(
         continuation,
         &messages[..end],
         kept,
-        budget,
+        budget - said_chars,
     ));
 
     if let Some(index) = prompt {
@@ -139,6 +155,78 @@ pub(super) fn compacted_conversation(
     }
 
     Conversation::new_unvalidated(compacted)
+}
+
+/// rabies: what the user said before `end`, newest first within `budget` characters, as
+/// copies for the model alone, put back oldest first and each dated as it was said;
+/// also the characters they take. What the user said is a message both the user and
+/// the model see, or one an earlier compaction kept this way; never `prompt`, which is
+/// issued again, a summary, a turn's context, a skill, or a tool's call or result. The
+/// message that crosses the budget keeps its start.
+fn said(
+    messages: &[Message],
+    end: usize,
+    prompt: Option<usize>,
+    budget: usize,
+) -> (Vec<Message>, usize) {
+    let mut said = Vec::new();
+    let mut left = budget;
+    for (index, message) in messages[..end].iter().enumerate().rev() {
+        if Some(index) == prompt || !is_said(message) {
+            continue;
+        }
+        let text = message.agent_visible_content().as_concat_text();
+        if text.is_empty() {
+            continue;
+        }
+        let whole = text.len() <= left;
+        let text = if whole {
+            text
+        } else {
+            let room = left.saturating_sub(SAID_CUT_TEXT.len());
+            if room == 0 {
+                break;
+            }
+            format!("{}{SAID_CUT_TEXT}", cut(&text, room))
+        };
+        left -= text.len();
+        let mut copy = Message::user()
+            .with_text(text)
+            .with_metadata(MessageMetadata::agent_only());
+        copy.metadata
+            .set_operation_note(NAME, SAID_NOTE, serde_json::Value::Null);
+        copy.created = message.created;
+        said.push(copy);
+        if !whole {
+            break;
+        }
+    }
+    said.reverse();
+    (said, budget - left)
+}
+
+fn is_said(message: &Message) -> bool {
+    message.role == Role::User
+        && message.is_agent_visible()
+        && (message.is_user_visible() || message.metadata.operation_note(NAME, SAID_NOTE).is_some())
+        && !message.is_turn_context()
+        && !message.is_compaction_summary()
+        && !message.metadata.hide_response
+        && !message
+            .metadata
+            .operations
+            .as_ref()
+            .is_some_and(|notes| notes.contains_key(SKILL_NOTE))
+        && is_prompt(message)
+}
+
+/// `text` up to `at` bytes, cut back to a character's start.
+fn cut(text: &str, at: usize) -> &str {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    text.split_at(at).0
 }
 
 /// rabies: the messages from `start` up to `end` leave the model's context and the
@@ -254,20 +342,12 @@ fn restored_skills(
 /// The skill as the model last had it, marked so that a later compaction loads
 /// it again.
 fn restored_skill(name: &str, text: &str, created: i64) -> Message {
-    let cut = text.len() > MAX_RESTORED_SKILL_CHARS;
-    let text = if cut {
-        let mut at = MAX_RESTORED_SKILL_CHARS;
-        while !text.is_char_boundary(at) {
-            at -= 1;
-        }
-        text.split_at(at).0
-    } else {
-        text
-    };
+    let shortened = text.len() > MAX_RESTORED_SKILL_CHARS;
+    let text = cut(text, MAX_RESTORED_SKILL_CHARS);
     let mut full = format!(
         "The /{name} skill was loaded earlier in this conversation. Its instructions follow again, for any work it guides that is still going on.\n\n{text}"
     );
-    if cut {
+    if shortened {
         full.push_str(&format!(
             "\n\nThe rest of the skill is not repeated here. Call load_skill with the name {name} to read it again."
         ));
@@ -321,6 +401,7 @@ mod tests {
         assert_eq!(
             agent_texts,
             [
+                "earlier request",
                 "summary",
                 CONVERSATION_CONTINUATION_TEXT,
                 "the real current request",
@@ -376,6 +457,7 @@ mod tests {
         assert_eq!(
             agent_texts,
             [
+                "earlier request".to_owned(),
                 "summary".to_owned(),
                 CONVERSATION_CONTINUATION_TEXT.to_owned(),
                 "The /second skill was loaded earlier in this conversation. Its instructions follow again, for any work it guides that is still going on.\n\nsecond skill text".to_owned(),
@@ -633,6 +715,136 @@ mod tests {
             .and_then(|message| message.metadata.operation_note(NAME, RESTORE_NOTE))
             .and_then(serde_json::Value::as_u64);
         assert_eq!(left, Some((budget - cost("new")) as u64));
+    }
+
+    #[test]
+    fn what_the_user_said_stays_word_for_word_ahead_of_the_summary() {
+        let mut messages = vec![
+            Message::user().with_text("the first brief"),
+            Message::assistant().with_text("a reply"),
+            Message::user()
+                .with_text("injected for the model")
+                .with_metadata(MessageMetadata::agent_only()),
+            turn_context("<turn-context>card</turn-context>"),
+            skill_load("review", "skill text"),
+            Message::user()
+                .with_text("an earlier summary")
+                .with_metadata(MessageMetadata::agent_only().with_compaction_summary()),
+            Message::user()
+                .with_text("taken back")
+                .with_metadata(MessageMetadata::user_only()),
+            Message::user().with_text("the second brief"),
+            Message::assistant().with_text("another reply"),
+            Message::user().with_text("the current request"),
+        ];
+        for (index, message) in messages.iter_mut().enumerate() {
+            message.created = 10 * (index as i64 + 1);
+            message.id = Some(format!("m{index}"));
+        }
+
+        let compacted = compacted_conversation(
+            &messages,
+            messages.len(),
+            summary_clone(),
+            latest_prompt(&messages),
+            false,
+            usize::MAX,
+        );
+
+        let visible = compacted.agent_visible_messages();
+        let texts: Vec<String> = visible.iter().map(Message::as_concat_text).collect();
+        assert_eq!(
+            texts,
+            [
+                "the first brief".to_owned(),
+                "the second brief".to_owned(),
+                "summary".to_owned(),
+                CONVERSATION_CONTINUATION_TEXT.to_owned(),
+                "The /review skill was loaded earlier in this conversation. Its instructions follow again, for any work it guides that is still going on.\n\nskill text".to_owned(),
+                "the current request".to_owned(),
+            ]
+        );
+        for (copy, created) in visible[..2].iter().zip([10, 80]) {
+            assert!(
+                !copy.is_user_visible(),
+                "the user already sees the original"
+            );
+            assert_eq!(copy.id, None);
+            assert_eq!(copy.created, created, "dated as it was said");
+            assert_eq!(
+                copy.metadata.operation_note(NAME, SAID_NOTE),
+                Some(&serde_json::Value::Null)
+            );
+        }
+
+        let mut again = compacted.messages().to_vec();
+        again.push(Message::assistant().with_text("a reply after the summary"));
+        again.push(Message::user().with_text("the next request"));
+        let compacted = compacted_conversation(
+            &again,
+            again.len(),
+            summary_clone(),
+            latest_prompt(&again),
+            false,
+            usize::MAX,
+        );
+        let texts: Vec<String> = compacted
+            .agent_visible_messages()
+            .iter()
+            .map(Message::as_concat_text)
+            .collect();
+        assert_eq!(
+            texts[..4],
+            [
+                "the first brief",
+                "the second brief",
+                "the current request",
+                "summary"
+            ],
+            "the next compaction keeps them again, once each"
+        );
+    }
+
+    #[test]
+    fn the_newest_said_fit_the_budget_and_the_one_that_crosses_keeps_its_start() {
+        let messages = vec![
+            Message::user().with_text("oldest, dropped"),
+            Message::user().with_text(format!("crossing {}", "é".repeat(100))),
+            Message::user().with_text("b".repeat(300)),
+            Message::user().with_text("newest"),
+            Message::user().with_text("the current request"),
+        ];
+        let said_budget = 300 + "newest".len() + SAID_CUT_TEXT.len() + 41;
+
+        let compacted = compacted_conversation(
+            &messages,
+            messages.len(),
+            summary_clone(),
+            latest_prompt(&messages),
+            false,
+            said_budget * 2,
+        );
+
+        let texts: Vec<String> = compacted
+            .agent_visible_messages()
+            .iter()
+            .map(Message::as_concat_text)
+            .collect();
+        let crossing = &texts[0];
+        assert!(crossing.starts_with("crossing é"), "{crossing}");
+        assert!(crossing.ends_with(SAID_CUT_TEXT));
+        assert!(crossing.len() <= 41 + SAID_CUT_TEXT.len());
+        assert_eq!(texts[1], "b".repeat(300));
+        assert_eq!(texts[2], "newest");
+        assert_eq!(texts[3], "summary");
+        let left = compacted
+            .messages()
+            .iter()
+            .find(|message| message.is_compaction_summary())
+            .and_then(|message| message.metadata.operation_note(NAME, RESTORE_NOTE))
+            .and_then(serde_json::Value::as_u64)
+            .expect("what the skills and files have left");
+        assert!(left as usize >= said_budget, "the said take at most half");
     }
 
     fn skill_load(name: &str, text: &str) -> Message {

@@ -278,7 +278,8 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   `write`. `write` refuses to overwrite one that changed on disk since, as a formatter
   or the user may have changed it, and says to read it again. What goes back after the
   context is compacted takes a fifth of the room the compaction threshold frees, at
-  about four characters to a token. The skills it had loaded go back first, the five
+  about four characters to a token. Your newest messages take up to half of it (see
+  compaction below); the skills it had loaded go back next, the five
   most recent with the text the model was given, so a long task keeps its instructions
   across the summary; then the files it read or changed go back as they are on disk,
   the five most recent, each cut at 400 lines, 16 KB or at what is left, so the model
@@ -301,6 +302,14 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     a skill was loaded from. It's used only when it frees room for a while, since
     each clearing breaks the prompt cache; otherwise the summary runs. Your history
     keeps every result as it was.
+  - What was said stays word for word. A summary the model writes can drop or
+    reword an instruction still in force, so the newest messages you and other
+    sessions sent, up to about 20,000 tokens, go back ahead of the summary as they
+    were written, as
+    [Codex keeps them](https://github.com/openai/codex/blob/c97bbfb31ff9580524d3d2f6441fe7e51f94825f/codex-rs/core/src/compact.rs#L73).
+    The one that crosses the limit keeps its start. The per-turn card, skills, tool
+    results and earlier summaries don't count, and the next compaction keeps them
+    again.
 - **An answer cut by the output limit resumes.** When the model stops at its output
   limit, mid-answer or after reasoning alone, the turn goes on: the model is asked to
   resume exactly where it stopped, without apology or recap, up to three times. The
