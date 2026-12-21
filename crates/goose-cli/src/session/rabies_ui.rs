@@ -196,12 +196,13 @@ const UNNAMED: &str = "CLI Session";
 /// The session's name as the input box shows it, if it has one ([`name_the_box`]).
 static BOX_NAME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// rabies: the name the input box's top rule shows, from the session: its own name, or
-/// none while it has only the one it was created with.
+/// rabies: the name the input box's top rule and the terminal's title show, from the
+/// session: its own name, or none while it has only the one it was created with.
 pub fn name_the_box(name: Option<&str>) {
     let name = name
         .map(|name| super::output::sanitize_terminal_line(name.trim()))
         .filter(|name| !name.is_empty() && name != UNNAMED);
+    super::program_status::name(name.as_deref());
     if let Ok(mut shown) = BOX_NAME.lock() {
         *shown = name;
     }

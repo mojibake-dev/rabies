@@ -1909,7 +1909,7 @@ pub fn display_session_info(
     model: &str,
     session_id: &Option<String>,
 ) {
-    set_terminal_title();
+    super::program_status::show_title();
 
     let status = if resume {
         "resuming"
@@ -1945,21 +1945,6 @@ pub fn display_session_info(
     ];
     println!();
     bat_art::show(&info);
-}
-
-fn set_terminal_title() {
-    if !std::io::stdout().is_terminal() {
-        return;
-    }
-    let dir_name = std::env::current_dir()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_default();
-    // Sanitize: strip control characters (ESC, BEL, etc.) to prevent terminal escape injection
-    let sanitized: String = dir_name.chars().filter(|c| !c.is_control()).collect();
-    // OSC 0 sets the terminal window/tab title
-    print!("\x1b]0;rabies · {}\x07", sanitized);
-    let _ = std::io::stdout().flush();
 }
 
 pub fn display_banner(banners: &[String]) {

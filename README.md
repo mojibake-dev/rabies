@@ -313,6 +313,12 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     each does: the prompt's own, goose's, recipes and skills. Up and Down pick one,
     Tab completes it and Enter runs it, as in Claude Code. `/rename` renames the
     session;
+  - the terminal's title names the session as the input box does, as Claude Code's
+    does: ◐ and ◑ in turn before the name while the session works, ✳ while it waits
+    on you, and `rabies · ` and the directory until it has a name. VS Code puts a
+    program's title on its tab only for the agents it knows (Claude Code, Codex,
+    Copilot, Gemini, Command Code); `"terminal.integrated.tabs.title": "${sequence}"`
+    shows it for every tab, and a tab with no title shows its process as before;
   - Claude Code's session commands: `/resume [name]` lists the earlier sessions,
     newest first and filtered as you type, and continues the one picked the way
     `rabies session --resume` would, history and all; `/fork [name]` continues in a

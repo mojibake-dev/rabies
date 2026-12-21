@@ -1,10 +1,25 @@
+//! The session's status, told to the terminal: as OSC 7501, and (rabies) in the title,
+//! as Claude Code tells it: the session's name after a mark that turns (◐ ◑) while the
+//! session works and rests (✳) while it waits on you. OSC 0 sets the title, which a
+//! terminal shows on its tab or window; VS Code shows it only when
+//! `terminal.integrated.tabs.title` is `${sequence}`.
+//! <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Operating-System-Commands>
+
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use goose::agents::platform_extensions::peers::scrub_name;
 use goose::config::Config;
 use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
+use std::time::Duration;
 
 const MAX_MSG_BYTES: usize = 2048;
+
+/// rabies: the title's marks, Claude Code's: these two in turn while the session works,
+/// a frame apart, and the third while it doesn't.
+const TURNING: [&str; 2] = ["\u{25d0}", "\u{25d1}"];
+const RESTING: &str = "\u{2733}";
+const FRAME: Duration = Duration::from_millis(960);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BlockedKind {
@@ -25,12 +40,104 @@ pub enum ProgramStatus {
 struct Reporter {
     enabled: bool,
     last: Option<ProgramStatus>,
+    /// rabies: the session's name, for the title ([`name`]).
+    name: Option<String>,
+    /// Which turning mark the title shows.
+    frame: usize,
+    /// Counts the times the mark has started turning; what turns it stops once the
+    /// count has moved on.
+    turns: u64,
+}
+
+impl Reporter {
+    /// The title as the status has it.
+    fn title(&self) -> String {
+        let mark = match self.last {
+            Some(ProgramStatus::Clear) => return title(""),
+            Some(ProgramStatus::Working) => TURNING[self.frame % TURNING.len()],
+            _ => RESTING,
+        };
+        title(&format!("{mark} {}", named(self.name.as_deref())))
+    }
 }
 
 static REPORTER: Mutex<Reporter> = Mutex::new(Reporter {
     enabled: false,
     last: None,
+    name: None,
+    frame: 0,
+    turns: 0,
 });
+
+/// rabies: OSC 0, which sets the title; an empty one hands it back to the terminal.
+fn title(text: &str) -> String {
+    format!("\x1b]0;{text}\x07")
+}
+
+/// rabies: the session's name as its peers see it, or without one, `rabies · ` and the
+/// directory, as goose's title was.
+fn named(name: Option<&str>) -> String {
+    let name = scrub_name(name.unwrap_or_default());
+    if !name.is_empty() {
+        return name;
+    }
+    let dir = std::env::current_dir()
+        .ok()
+        .and_then(|dir| {
+            dir.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    format!("rabies \u{b7} {}", scrub_name(&dir))
+}
+
+/// rabies: the name the title gives the session, or none for `rabies · ` and the
+/// directory; the title changes at once.
+pub fn name(name: Option<&str>) {
+    let mut reporter = REPORTER.lock().unwrap();
+    if reporter.name.as_deref() == name {
+        return;
+    }
+    reporter.name = name.map(str::to_string);
+    if reporter.enabled {
+        write(&reporter.title());
+    }
+}
+
+/// rabies: puts the title up again, as after a redraw; before the session reports, the
+/// name alone.
+pub fn show_title() {
+    let reporter = REPORTER.lock().unwrap();
+    if reporter.enabled {
+        write(&reporter.title());
+    } else if std::io::stdout().is_terminal() {
+        write(&title(&named(reporter.name.as_deref())));
+    }
+}
+
+/// rabies: turns the title's mark a frame at a time, until the session reports anything
+/// but [`ProgramStatus::Working`] or stops reporting.
+fn turn_the_mark(turn: u64) {
+    let _ = std::thread::Builder::new()
+        .name("title".to_string())
+        .spawn(move || loop {
+            std::thread::sleep(FRAME);
+            let Ok(mut reporter) = REPORTER.lock() else {
+                return;
+            };
+            if !reporter.enabled || reporter.turns != turn {
+                return;
+            }
+            reporter.frame += 1;
+            write(&reporter.title());
+        });
+}
+
+fn write(text: &str) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(text.as_bytes());
+    let _ = stdout.flush();
+}
 
 pub fn enable(text_output: bool) {
     REPORTER.lock().unwrap().enabled = text_output
@@ -41,10 +148,13 @@ pub fn enable(text_output: bool) {
 }
 
 pub fn disable() {
-    *REPORTER.lock().unwrap() = Reporter {
-        enabled: false,
-        last: None,
-    };
+    let mut reporter = REPORTER.lock().unwrap();
+    // rabies: the title goes back to the terminal.
+    if reporter.enabled && reporter.last != Some(ProgramStatus::Clear) {
+        write(&title(""));
+    }
+    reporter.enabled = false;
+    reporter.last = None;
 }
 
 pub fn report(status: ProgramStatus, msg: Option<&str>) {
@@ -52,10 +162,24 @@ pub fn report(status: ProgramStatus, msg: Option<&str>) {
     if !reporter.enabled {
         return;
     }
+    let working = reporter.last == Some(ProgramStatus::Working);
     reporter.last = Some(status);
-    let mut stdout = std::io::stdout();
-    let _ = stdout.write_all(encode(status, msg).as_bytes());
-    let _ = stdout.flush();
+    // rabies: the title says it too; the mark turns from when the session starts
+    // working until it reports anything else.
+    let mut out = encode(status, msg);
+    match status {
+        ProgramStatus::Working if working => {}
+        ProgramStatus::Working => {
+            reporter.turns += 1;
+            turn_the_mark(reporter.turns);
+            out.push_str(&reporter.title());
+        }
+        _ => {
+            reporter.turns += 1;
+            out.push_str(&reporter.title());
+        }
+    }
+    write(&out);
 }
 
 pub fn report_idle() {
@@ -124,6 +248,58 @@ mod tests {
         assert_eq!(
             STANDARD.decode(msg).unwrap(),
             "é".repeat(MAX_MSG_BYTES / 2).as_bytes()
+        );
+    }
+
+    fn reporter(last: Option<ProgramStatus>, name: Option<&str>, frame: usize) -> Reporter {
+        Reporter {
+            enabled: true,
+            last,
+            name: name.map(str::to_string),
+            frame,
+            turns: 1,
+        }
+    }
+
+    #[test]
+    fn the_title_names_the_session_after_a_mark_that_turns_while_it_works() {
+        let named = Some("fix auth");
+        let working = |frame| reporter(Some(ProgramStatus::Working), named, frame).title();
+        assert_eq!(working(0), "\x1b]0;\u{25d0} fix auth\x07");
+        assert_eq!(working(1), "\x1b]0;\u{25d1} fix auth\x07");
+        assert_eq!(working(2), working(0));
+        for status in [
+            None,
+            Some(ProgramStatus::Idle),
+            Some(ProgramStatus::Done),
+            Some(ProgramStatus::Error),
+            Some(ProgramStatus::Blocked(BlockedKind::Permission)),
+        ] {
+            assert_eq!(
+                reporter(status, named, 1).title(),
+                "\x1b]0;\u{2733} fix auth\x07"
+            );
+        }
+        // Closing hands the title back to the terminal.
+        assert_eq!(
+            reporter(Some(ProgramStatus::Clear), named, 0).title(),
+            "\x1b]0;\x07"
+        );
+    }
+
+    #[test]
+    fn a_name_cannot_end_the_title_or_start_another_sequence() {
+        let title = reporter(None, Some("x\x07\x1b]0;spoofed\u{202e}"), 0).title();
+        assert_eq!(title, "\x1b]0;\u{2733} x]0;spoofed\x07");
+    }
+
+    #[test]
+    fn an_unnamed_session_is_rabies_and_its_directory() {
+        let dir = std::env::current_dir().unwrap();
+        let dir = dir.file_name().unwrap().to_string_lossy();
+        assert_eq!(
+            reporter(None, None, 0).title(),
+            format!("\x1b]0;\u{2733} rabies \u{b7} {dir}\x07")
         );
     }
 }
