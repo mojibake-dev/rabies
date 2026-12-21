@@ -5,7 +5,10 @@ use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::agents::state_machine::effects::GooseEffect;
-use crate::agents::state_machine::tool_hooks::{fire_post_tool_hooks, fire_pre_tool_hooks};
+use crate::agents::state_machine::ops_toolcalling::advertised_working_dir;
+use crate::agents::state_machine::tool_hooks::{
+    fire_claude_post_tool_hooks, fire_post_tool_hooks, fire_pre_tool_hooks,
+};
 use crate::agents::state_machine::usage;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::AgentEvent;
@@ -206,10 +209,28 @@ impl EffectHandler<Session, GooseEffect> for TurnRuntime<'_> {
         effects: &mut [GooseEffect],
         emit: &Emitter,
     ) -> Result<()> {
+        fire_claude_post_tool_hooks(self.tool_snapshot, session, effects).await;
         self.session_manager
             .apply_effects(session, effects, emit)
             .await?;
         fire_post_tool_hooks(self.hook_manager, self.tool_snapshot, session, effects).await;
+        // rabies: Claude Code runs its SessionStart hooks again after a compaction.
+        if effects
+            .iter()
+            .any(|effect| matches!(effect, GooseEffect::CompactConversation(_)))
+        {
+            let working_dir = advertised_working_dir(self.tool_snapshot, session);
+            if let Err(error) = crate::hooks::claude::refresh_session_start(
+                self.session_manager,
+                &session.id,
+                &working_dir,
+                "compact",
+            )
+            .await
+            {
+                tracing::warn!(%error, "Claude Code's SessionStart hooks after compaction");
+            }
+        }
         let mut turn_usage = self.usage.lock().unwrap();
         for effect in effects.iter() {
             if let Some(usage) = self.session_manager.usage(effect) {

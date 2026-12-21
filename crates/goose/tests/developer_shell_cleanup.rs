@@ -286,6 +286,7 @@ fn invoke(
                 command,
                 timeout_secs: Some(timeout),
                 writable: Vec::new(),
+                unsandboxed: false,
             },
             Some(&cwd),
             None,

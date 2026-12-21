@@ -26,6 +26,7 @@ async fn run_shell(tool: &ShellTool, command: &str) -> (CallToolResult, ShellOut
             command: command.to_string(),
             timeout_secs: None,
             writable: Vec::new(),
+            unsandboxed: false,
         })
         .await;
     let output = serde_json::from_value(result.structured_content.clone().unwrap()).unwrap();

@@ -173,6 +173,10 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     Commands are parsed with the bash grammar
     [Codex CLI uses for the same check](https://github.com/openai/codex/blob/main/codex-rs/shell-command/src/command_safety/is_dangerous_command.rs).
     The question names the command and offers no "always allow".
+  - A command that asks to run outside the sandbox (the shell's `unsandboxed`), as
+    Claude Code's `dangerouslyDisableSandbox` does: for a write the sandbox refuses
+    by name, such as `.gitmodules` in a new worktree, which `writable` can't allow.
+    The question starts on No and offers no "always allow"; plan mode refuses it.
 - **`/goal`.** `/goal <condition>` keeps the agent working across turns. After each
   turn, a separate evaluator judges the condition met, not met or impossible. The
   evaluator is a model call with no tools that sees only the transcript.
@@ -217,6 +221,26 @@ extensions, recipes and the rest. This file covers only what rabies changes.
 
   A rule with `paths:` frontmatter is read once a tool call touches a file its
   globs match. A project with an `AGENTS.md` gets only that.
+
+  Claude Code's [auto memory](https://code.claude.com/docs/en/memory#auto-memory)
+  for the project is read too, as Claude Code reads it, since rabies keeps none of its
+  own: the first 200 lines of `MEMORY.md` (at most 25KB) at the start, from
+  `~/.claude/projects/<project>/memory/`, where a git repository's worktrees share
+  their main checkout's. The shell and the file tools may read the notes in that
+  folder as the model needs them, and write none; the rest of `~/.claude/projects`,
+  other projects' memory and every transcript, stays private.
+
+  Claude Code's [hooks](https://code.claude.com/docs/en/hooks) run too, as Claude
+  Code runs them: the `hooks` of `~/.claude/settings.json`, and of the project's
+  `.claude/settings.json` and `.claude/settings.local.json` where Claude Code trusts
+  the project (its trust dialog, in `~/.claude.json`), since those are commands the
+  repository brings. `SessionStart` runs at the start and again after each
+  compaction (`source: compact`), and what it gives goes in the system prompt;
+  `PreToolUse` can refuse a call, with its reason for the model; `PostToolUse`
+  speaks to the model beside the tool's result. The shell, write and edit reach them
+  as Claude Code's `Bash`, `Write` and `Edit`, with Claude Code's input, and each
+  command gets `CLAUDE_PROJECT_DIR`. A hook's `"ask"` refuses the call, saying it
+  wants your approval, since nothing there can ask you.
 - **`orchestrate`.** This subagent tool runs a fixed pipeline. Stages run in order,
   and the subagents within a stage run in parallel. Each stage gets the outputs of
   the stage before it. No model turn decides what runs next, and the parent hears
@@ -297,11 +321,13 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - A peer's message reaches the model as a request from another agent, never as the
     user's approval.
   - It goes to the model as Claude Code takes one: at once when the prompt is
-    waiting, or when the turn under way ends. Whatever you were typing comes back as
-    the draft. The prompt only returns for a key, so the host sends it one, as it
-    does on a resize. Unhosted (`RABIES_HOST=off`), a message that comes while the
-    prompt waits goes with your next Enter. One that comes during a turn shows when
-    the turn ends, since a line written past the status line would be drawn over.
+    waiting, and during a turn at the turn's next step, beside the next tool result,
+    as a message you type during a turn goes, so a reply doesn't answer a brief that
+    a newer one already replaced. One the turn ends before reaching goes next.
+    Whatever you were typing comes back as the draft. The prompt only returns for a
+    key, so the host sends it one, as it does on a resize. Unhosted
+    (`RABIES_HOST=off`), a message that comes while the prompt waits goes with your
+    next Enter. Taking back what you queued (Up) leaves peers' messages in.
   - A session in auto mode holds a message from a session that asks before running
     tools until your Enter hands it over, as Claude Code does. Two sessions in auto
     mode can keep answering each other; nothing limits that yet.

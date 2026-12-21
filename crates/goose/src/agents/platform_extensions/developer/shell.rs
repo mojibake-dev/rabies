@@ -206,6 +206,13 @@ pub struct ShellParams {
     /// as works. The user is asked, and may allow a directory for good.
     #[serde(default)]
     pub writable: Vec<String>,
+    /// rabies: run this one command outside the sandbox, as Claude Code's
+    /// `dangerouslyDisableSandbox` does: only after the sandbox refused something the
+    /// command needs that `writable` can't allow, such as writing a file it protects by
+    /// name (`.gitmodules`, a shell start-up file, git hooks). The user is asked first, in
+    /// every mode, and sees the command; plan mode refuses it.
+    #[serde(default)]
+    pub unsandboxed: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -313,6 +320,19 @@ impl ShellTool {
         cancellation_token: CancellationToken,
         policy: SandboxPolicy,
     ) -> CallToolResult {
+        // rabies: a command the user let out of the sandbox runs without one, but never
+        // in plan mode, whose read-only sandbox holds until the plan is approved.
+        let policy = match policy {
+            SandboxPolicy::ReadOnly { .. } if params.unsandboxed => {
+                return Self::error_result(
+                    "Plan mode runs every command in its read-only sandbox, so `unsandboxed` \
+                     waits until the plan is approved. No command ran.",
+                    None,
+                );
+            }
+            _ if params.unsandboxed => SandboxPolicy::Off,
+            policy => policy,
+        };
         if policy == SandboxPolicy::Unavailable {
             let wanted = crate::config::Config::global()
                 .get_param::<String>("GOOSE_SHELL_SANDBOX")
@@ -469,7 +489,10 @@ impl ShellTool {
                 rendered.push_str(
                     "\n\nThe shell's sandbox may have refused a write. If this command must \
                      write outside the working directory (a login or credential cache, say), run \
-                     it again with `writable` naming that directory; the user is asked.",
+                     it again with `writable` naming that directory; the user is asked. If it \
+                     must write a file the sandbox protects by name, such as `.gitmodules`, a \
+                     shell start-up file or git hooks, run it again with `unsandboxed`; the \
+                     user is asked, and it runs outside the sandbox.",
                 );
             }
         }
@@ -1216,6 +1239,7 @@ mod tests {
                 command: "echo hello".to_string(),
                 timeout_secs: None,
                 writable: Vec::new(),
+                unsandboxed: false,
             })
             .await;
 
@@ -1249,6 +1273,7 @@ mod tests {
                     command: "printf 'out-1\\nout-2\\n'; printf 'err-1\\nerr-2\\n' >&2".to_string(),
                     timeout_secs: None,
                     writable: Vec::new(),
+                    unsandboxed: false,
                 },
                 None,
                 None,
@@ -1273,6 +1298,7 @@ mod tests {
                 command: "echo fail && exit 7".to_string(),
                 timeout_secs: None,
                 writable: Vec::new(),
+                unsandboxed: false,
             })
             .await;
 
@@ -1291,6 +1317,7 @@ mod tests {
                     command: "pwd".to_string(),
                     timeout_secs: None,
                     writable: Vec::new(),
+                    unsandboxed: false,
                 },
                 Some(dir.path()),
                 None,
@@ -1370,6 +1397,7 @@ mod tests {
                     command: "sleep 30".to_string(),
                     timeout_secs: None,
                     writable: Vec::new(),
+                    unsandboxed: false,
                 },
                 None,
                 None,
@@ -1406,6 +1434,7 @@ mod tests {
                     command: "echo started; sleep 30".to_string(),
                     timeout_secs: None,
                     writable: Vec::new(),
+                    unsandboxed: false,
                 },
                 None,
                 None,
@@ -1911,6 +1940,7 @@ mod tests {
                     command: command.to_string(),
                     timeout_secs: None,
                     writable: Vec::new(),
+                    unsandboxed: false,
                 })
                 .await;
             assert_eq!(
@@ -1959,6 +1989,7 @@ mod tests {
                 command: "echo before && sleep 300 & echo bgpid:$! && echo after".to_string(),
                 timeout_secs: None,
                 writable: Vec::new(),
+                unsandboxed: false,
             })
             .await;
 
@@ -2015,6 +2046,7 @@ mod tests {
                 command: "sleep 30".to_string(),
                 timeout_secs: Some(1),
                 writable: Vec::new(),
+                unsandboxed: false,
             })
             .await;
 

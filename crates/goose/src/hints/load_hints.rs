@@ -231,6 +231,15 @@ pub fn load_hint_files(
         hints.push_str(&local_hints_contents.join("\n"));
     }
 
+    // rabies: what Claude Code remembers about the project, as it loads it. rabies keeps
+    // no memory of its own to read first.
+    if let Some(memory) = claude::memory_index(cwd) {
+        if !hints.is_empty() {
+            hints.push_str("\n\n");
+        }
+        hints.push_str(&memory);
+    }
+
     hints
 }
 

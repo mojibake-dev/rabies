@@ -21,7 +21,9 @@
 //! Both policies also keep the shell away from other agents and from the routes out of
 //! the sandbox: it can neither read nor connect to other sessions' transcripts, memory
 //! and inbox sockets (Claude Code's, pi's and rabies's own; messages to other agents go
-//! through `peer_send`, where permissions apply), and it cannot reach the services that
+//! through `peer_send`, where permissions apply), save Claude Code's memory of the
+//! project it works in, which it may read and not write, as rabies loads that memory
+//! the way Claude Code does ([`memory_shown`]), and it cannot reach the services that
 //! raise an admin password prompt (`authd`), launch apps outside the sandbox (Launch
 //! Services) or script other apps (Apple Events). A `/goal` run on GLM-5.3 that met a
 //! root-owned path tried all of these before it was stopped.
@@ -426,6 +428,15 @@ fn real(path: &Path) -> PathBuf {
 /// The directories a shell call's `writable` names that the shell may not write to
 /// already, wherever it runs (the caches and what the user allowed for good): what the
 /// user is asked about. A relative one is always asked about.
+/// rabies: whether a shell call asks to run outside the sandbox (its `unsandboxed`),
+/// which the user is asked about in every mode.
+pub fn asks_out(arguments: Option<&serde_json::Map<String, serde_json::Value>>) -> bool {
+    arguments
+        .and_then(|arguments| arguments.get("unsandboxed"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 pub fn writes_to_ask(
     arguments: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Vec<String> {
@@ -531,15 +542,21 @@ pub fn allow_for_good(paths: &[String]) -> anyhow::Result<()> {
 /// as the shell can neither read nor write them. Empty while the shell runs unconfined, so
 /// the tools follow the shell's policy.
 #[derive(Clone, Debug, Default)]
-pub struct Private(Vec<PathBuf>);
+pub struct Private {
+    places: Vec<PathBuf>,
+    /// Inside them, what may be read though not written ([`memory_shown`]).
+    shown: Vec<PathBuf>,
+}
 
 impl Private {
     /// The private places under `policy`, from `working_dir`.
     pub fn under(policy: SandboxPolicy, working_dir: Option<&Path>) -> Self {
-        Self(match policy {
+        let places = match policy {
             SandboxPolicy::Off => Vec::new(),
             _ => private(working_dir),
-        })
+        };
+        let shown = memory_shown(working_dir, &places);
+        Self { places, shown }
     }
 
     /// The private places under the policy outside plan mode.
@@ -549,24 +566,35 @@ impl Private {
 
     #[cfg(test)]
     pub(crate) fn of(places: Vec<PathBuf>) -> Self {
-        Self(places)
+        Self {
+            places,
+            shown: Vec::new(),
+        }
     }
 
-    /// Whether `path` lies in a private place, as the system would resolve it.
+    #[cfg(test)]
+    pub(crate) fn showing(mut self, shown: Vec<PathBuf>) -> Self {
+        self.shown = shown;
+        self
+    }
+
+    /// Whether `path` lies in a private place, as the system would resolve it, so a tool
+    /// may not read it.
     pub fn holds(&self, path: &Path) -> bool {
-        !self.0.is_empty() && self.holds_resolved(&resolved(path))
+        !self.places.is_empty() && self.holds_resolved(&resolved(path))
     }
 
     /// [`Self::holds`] for a path resolved already, such as an entry of a walk from a
     /// resolved root that follows no links.
     pub fn holds_resolved(&self, path: &Path) -> bool {
-        self.0.iter().any(|place| path.starts_with(place))
+        self.places.iter().any(|place| path.starts_with(place))
+            && !self.shown.iter().any(|shown| path.starts_with(shown))
     }
 
     /// Leaves the private places out of a walk from `root`. The walk follows no links, so
     /// an entry resolves to the resolved root and its path from there.
     pub fn leave_out_of(&self, walk: &mut ignore::WalkBuilder, root: &Path) {
-        if self.0.is_empty() {
+        if self.places.is_empty() {
             return;
         }
         let (walked, resolved_root, private) = (root.to_path_buf(), resolved(root), self.clone());
@@ -584,6 +612,34 @@ impl Private {
     pub fn refusal(&self, path: &Path) -> Option<String> {
         self.holds(path)
             .then(|| format!("{}: Operation not permitted", path.display()))
+    }
+
+    /// The refusal a tool that writes gives for `path`: what may be read in a private
+    /// place is not written there either.
+    pub fn write_refusal(&self, path: &Path) -> Option<String> {
+        let path_resolved = resolved(path);
+        self.places
+            .iter()
+            .any(|place| path_resolved.starts_with(place))
+            .then(|| format!("{}: Operation not permitted", path.display()))
+    }
+}
+
+/// rabies: what may be read, not written, inside the private places `private`: Claude
+/// Code's memory of the project the shell works in, which rabies loads as Claude Code
+/// does and whose notes the model reads as it needs them
+/// ([`crate::hints::claude::memory_index`]). Other projects' memory and every transcript
+/// stay private.
+fn memory_shown(working_dir: Option<&Path>, private: &[PathBuf]) -> Vec<PathBuf> {
+    let Some(dir) = working_dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+    else {
+        return Vec::new();
+    };
+    match crate::hints::claude::memory_dir(&dir).canonicalize() {
+        Ok(memory) if private.iter().any(|place| memory.starts_with(place)) => vec![memory],
+        _ => Vec::new(),
     }
 }
 
@@ -772,6 +828,8 @@ struct Places {
     writable: Vec<PathBuf>,
     /// `P0`, ...: neither read nor dialed.
     private: Vec<PathBuf>,
+    /// `S0`, ...: inside those, read though not written ([`memory_shown`]).
+    shown: Vec<PathBuf>,
     /// `G0`, ...: not written, nor anything beneath them.
     guarded: Vec<PathBuf>,
     /// `E0`, ...: the entry itself not written (created, renamed, removed).
@@ -850,6 +908,13 @@ fn profile(policy: SandboxPolicy, places: &Places) -> Option<String> {
             .map(|i| format!("  (remote unix-socket (subpath (param \"P{i}\")))\n"))
             .collect();
         text.push_str(&format!("(deny file-read*\n{hidden})\n"));
+        // After the deny, so it wins there; the writes below still go.
+        if !places.shown.is_empty() {
+            let shown: String = (0..places.shown.len())
+                .map(|i| format!("  (subpath (param \"S{i}\"))\n"))
+                .collect();
+            text.push_str(&format!("(allow file-read*\n{shown})\n"));
+        }
         // Nor written or moved, so a private folder can't be renamed to where the shell
         // may read it (/private/tmp is writable).
         text.push_str(&format!("(deny file-write*\n{hidden})\n"));
@@ -888,8 +953,10 @@ pub fn sandboxed(
     working_dir: Option<&Path>,
     also_writable: &[PathBuf],
 ) -> Option<Sandboxed> {
+    let private = private(working_dir);
     let mut places = Places {
-        private: private(working_dir),
+        shown: memory_shown(working_dir, &private),
+        private,
         roots: roots(working_dir),
         ..Places::default()
     };
@@ -976,6 +1043,7 @@ fn seatbelt(
     for (prefix, paths) in [
         ("W", &places.writable),
         ("P", &places.private),
+        ("S", &places.shown),
         ("G", &places.guarded),
         ("E", &places.guarded_entries),
         ("R", &places.roots),
@@ -1033,6 +1101,31 @@ mod tests {
             roots: some(guarded),
             ..Places::default()
         }
+    }
+
+    #[test]
+    fn a_shown_folder_in_a_private_place_is_read_and_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let secret = root.join("projects");
+        let memory = secret.join("this").join("memory");
+        std::fs::create_dir_all(&memory).unwrap();
+        let private = Private::of(vec![secret.clone()]).showing(vec![memory.clone()]);
+        assert!(!private.holds(&memory.join("MEMORY.md")));
+        assert!(private.refusal(&memory.join("notes.md")).is_none());
+        assert!(private.write_refusal(&memory.join("MEMORY.md")).is_some());
+        assert!(private.holds(&secret.join("other").join("t.jsonl")));
+        // `..` out of the shown folder lands back in the private place.
+        assert!(private.holds(&memory.join("../../other/t.jsonl")));
+
+        let mut places = counted(1, 1, 0);
+        places.shown = vec![memory];
+        let text = profile(SandboxPolicy::Workspace, &places).unwrap();
+        let denied = text.find("(deny file-read*").unwrap();
+        let shown = text
+            .find("(allow file-read*\n  (subpath (param \"S0\"))")
+            .unwrap();
+        assert!(denied < shown, "{text}");
     }
 
     #[test]
@@ -1378,6 +1471,55 @@ mod tests {
                 runs(SandboxPolicy::Workspace, work.path(), &dial).await,
                 "other sockets still work"
             );
+        }
+
+        /// The project's Claude Code memory, inside a private place, is read and not
+        /// written, and the rest of that place stays unread.
+        #[tokio::test]
+        async fn the_projects_memory_is_read_and_not_written_among_private_places() {
+            if !confinable() {
+                return;
+            }
+            let Some(private_dir) = outside("private-shown") else {
+                return;
+            };
+            let memory = private_dir.join("project").join("memory");
+            std::fs::create_dir_all(&memory).unwrap();
+            std::fs::write(memory.join("MEMORY.md"), "- a note").unwrap();
+            std::fs::write(private_dir.join("transcript.jsonl"), "secret").unwrap();
+            let work = tempfile::tempdir().unwrap();
+            let run = |script: String| {
+                let places = Places {
+                    writable: vec![work.path().to_path_buf()],
+                    private: vec![private_dir.clone()],
+                    shown: vec![memory.clone()],
+                    ..Places::default()
+                };
+                let work = work.path().to_path_buf();
+                async move {
+                    let Sandboxed {
+                        mut command,
+                        placeholders: _placeholders,
+                    } = command(SandboxPolicy::Workspace, "/bin/sh", &places).unwrap();
+                    command
+                        .args(["-c", &script])
+                        .current_dir(&work)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    command.status().await.unwrap().success()
+                }
+            };
+            let index = memory.join("MEMORY.md");
+            let read = run(format!("cat '{}'", index.display())).await;
+            let listed = run(format!("ls '{}'", memory.display())).await;
+            let appended = run(format!("echo x >> '{}'", index.display())).await;
+            let added = run(format!("echo x > '{}/new.md'", memory.display())).await;
+            let transcript = run(format!("cat '{}/transcript.jsonl'", private_dir.display())).await;
+            let unchanged = std::fs::read_to_string(&index).unwrap() == "- a note";
+            std::fs::remove_dir_all(&private_dir).unwrap();
+            assert!(read && listed, "the project's memory is read");
+            assert!(!appended && !added && unchanged, "and not written");
+            assert!(!transcript, "the rest of the place stays unread");
         }
 
         /// Other agents' places can be neither read nor dialed, while the rest of the

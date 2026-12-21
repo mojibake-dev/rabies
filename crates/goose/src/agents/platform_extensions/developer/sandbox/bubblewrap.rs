@@ -337,7 +337,15 @@ pub(super) fn mounts(
     }
     for path in &places.private {
         match found(path) {
-            Found::Dir => mounts.emptied(path, Kind::Dir, empty),
+            // What may be read inside it is bound back, read-only, before the empty folder
+            // over it is made read-only too.
+            Found::Dir => {
+                mounts.push("--tmpfs", &[path.as_path()]);
+                for shown in places.shown.iter().filter(|shown| shown.starts_with(path)) {
+                    mounts.read_only(shown);
+                }
+                mounts.push("--remount-ro", &[path.as_path()]);
+            }
             Found::File => mounts.emptied(path, Kind::File, empty),
             Found::Missing => {}
         }
@@ -514,6 +522,7 @@ mod tests {
         Places {
             writable: vec![PathBuf::from("/w")],
             private: vec![PathBuf::from("/w/secret"), PathBuf::from("/p/key")],
+            shown: Vec::new(),
             guarded: vec![
                 PathBuf::from("/w/.git/config"),
                 PathBuf::from("/w/.git/hooks"),
@@ -538,6 +547,20 @@ mod tests {
             "/w" | "/top" | "/" => Found::Dir,
             _ => Found::Missing,
         }
+    }
+
+    #[test]
+    fn what_is_shown_in_a_private_folder_is_bound_back_read_only_before_it_shuts() {
+        let empty = Path::new("/e");
+        let mut places = places();
+        places.shown = vec![PathBuf::from("/w/secret/project/memory")];
+        let mounts = mounts(SandboxPolicy::Workspace, &places, empty, what, |_| false).unwrap();
+        let args = args(&mounts);
+        let emptied = at(&args, "--tmpfs", "/w/secret").unwrap();
+        let shown = at(&args, "--ro-bind", "/w/secret/project/memory").unwrap();
+        let shut = at(&args, "--remount-ro", "/w/secret").unwrap();
+        assert!(emptied < shown && shown < shut, "{args:?}");
+        assert!(at(&args, "--bind", "/w/secret/project/memory").is_none());
     }
 
     #[test]

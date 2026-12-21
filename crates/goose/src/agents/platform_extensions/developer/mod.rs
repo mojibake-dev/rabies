@@ -295,7 +295,7 @@ impl PlatformExtension for DeveloperClient {
             "write" => match Self::parse_args::<FileWriteParams>(arguments) {
                 Ok(params) => {
                     let path = edit::resolve_path(&params.path, working_dir);
-                    if let Some(refusal) = private().refusal(&path) {
+                    if let Some(refusal) = private().write_refusal(&path) {
                         return refused(refusal);
                     }
                     let _writing = WRITING.lock().await;
@@ -316,7 +316,7 @@ impl PlatformExtension for DeveloperClient {
             "edit" => match Self::parse_args::<FileEditParams>(arguments) {
                 Ok(params) => {
                     let path = edit::resolve_path(&params.path, working_dir);
-                    if let Some(refusal) = private().refusal(&path) {
+                    if let Some(refusal) = private().write_refusal(&path) {
                         return refused(refusal);
                     }
                     let _writing = WRITING.lock().await;
@@ -381,8 +381,10 @@ impl PlatformExtension for DeveloperClient {
             code_tools::SPLICE => match Self::parse_args::<code_tools::SpliceParams>(arguments) {
                 Ok(params) => {
                     let private = private();
-                    if let Some(refusal) = code_tools::changed_paths(&params.script)
-                        .find_map(|path| private.refusal(&edit::resolve_path(path, working_dir)))
+                    if let Some(refusal) =
+                        code_tools::changed_paths(&params.script).find_map(|path| {
+                            private.write_refusal(&edit::resolve_path(path, working_dir))
+                        })
                     {
                         return refused(refusal);
                     }

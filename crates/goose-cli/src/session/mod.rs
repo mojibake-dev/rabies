@@ -73,7 +73,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio;
@@ -293,6 +293,10 @@ pub struct CliSession {
     drawn_cols: Option<u16>,
     /// rabies: the host asked for the screen to be drawn again.
     redraw_due: bool,
+    /// rabies: the inbox, while the interactive session runs, for a turn to take peers'
+    /// messages from as they arrive.
+    #[cfg(unix)]
+    inbox: Option<Arc<inbox::Inbox>>,
 }
 
 /// rabies: the session to continue in once the current one closes.
@@ -411,6 +415,8 @@ impl CliSession {
             handoff: None,
             drawn_cols: None,
             redraw_due: false,
+            #[cfg(unix)]
+            inbox: None,
         }
     }
 
@@ -729,6 +735,12 @@ impl CliSession {
         program_status::enable(self.output_format == "text");
 
         let result = self.run_interactive(prompt).await;
+        // rabies: the inbox closes with the session, before a session /resume picked
+        // opens its own at the same path.
+        #[cfg(unix)]
+        {
+            self.inbox = None;
+        }
 
         self.services
             .emit_hook(goose::hooks::HookEvent::SessionEnd, &self.session_id)
@@ -786,7 +798,12 @@ impl CliSession {
                 }
                 None => eprintln!("{line}"),
             })
+            .map(Arc::new)
         };
+        #[cfg(unix)]
+        {
+            self.inbox = inbox.clone();
+        }
         #[cfg(unix)]
         if let Some(inbox) = &inbox {
             println!(
@@ -1192,7 +1209,7 @@ impl CliSession {
 
     /// rabies: whether this session bypasses permissions, in Claude Code's terms, as the
     /// prompt shows its mode.
-    #[cfg(unix)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn bypasses_permissions(&self) -> bool {
         let mode = self.completion_cache.read().unwrap().mode;
         goose::agents::platform_extensions::peers::permission_class(mode) == "bypass"
@@ -2143,6 +2160,11 @@ impl CliSession {
             show_draft(&draft, &footer);
         }
         let cwd = std::env::current_dir().unwrap_or_default();
+        // rabies: peers' messages go into the turn as they arrive, as typed ones do.
+        #[cfg(unix)]
+        let mut peers = TurnPeers::new(self.inbox.clone());
+        #[cfg(not(unix))]
+        let mut peers = TurnPeers::default();
         let mut running_tools: Vec<(String, String)> = Vec::new();
         // rabies: a plan whose answer ends the turn once its call is answered, and how.
         let mut ending_plan: Option<PlanExit> = None;
@@ -2256,6 +2278,8 @@ impl CliSession {
                                             }
                                             permission => permission,
                                         }
+                                    } else if sandbox_escape(&confirmation_request) {
+                                        prompt_unsandboxed(&confirmation_request)?
                                     } else if let Some(writes) = sandbox_writes(&confirmation_request) {
                                         prompt_sandbox_writes(&confirmation_request, &writes)?
                                     } else {
@@ -2278,9 +2302,11 @@ impl CliSession {
                                     cancel_token_clone.cancel();
                                     drain_stopped_run(&mut stream, &mut self.messages, &mut last_usage).await;
                                     return Ok(());
-                                } else if sandbox_writes(&confirmation_request).is_some() {
-                                    // Nobody is here to let a command write outside the sandbox.
-                                    tracing::warn!("A write outside the sandbox needs approval; refused headless");
+                                } else if sandbox_writes(&confirmation_request).is_some()
+                                    || sandbox_escape(&confirmation_request)
+                                {
+                                    // Nobody is here to let a command out of the sandbox.
+                                    tracing::warn!("A command outside the sandbox needs approval; refused headless");
                                     Permission::DenyOnce
                                 } else {
                                     // Non-interactive/headless mode: refuse to run in
@@ -2399,11 +2425,17 @@ impl CliSession {
                                 if is_stream_json_mode {
                                     emit_stream_event(&StreamEvent::Message { message: message.clone() });
                                 } else if !is_json_mode && message.metadata.steer {
-                                    // rabies: a message typed during the turn, taken by the model.
-                                    let text = draft
-                                        .delivered()
-                                        .unwrap_or_else(|| message.as_concat_text());
-                                    status::print(|| rabies_ui::print_steered(&text));
+                                    if is_peer_steer(&message) {
+                                        // A peer's message, shown when it arrived.
+                                        peers.taken();
+                                    } else {
+                                        // rabies: a message typed during the turn, taken by
+                                        // the model.
+                                        let text = draft
+                                            .delivered()
+                                            .unwrap_or_else(|| message.as_concat_text());
+                                        status::print(|| rabies_ui::print_steered(&text));
+                                    }
                                     show_draft(&draft, &footer);
                                 } else if !is_json_mode && !answers_cleared_plan(&ending_plan, &message) {
                                     let debug = self.debug;
@@ -2530,6 +2562,10 @@ impl CliSession {
                     }
                     typing::Action::TakeBack => {
                         self.services.clear_steers(&self.session_id).await;
+                        // Peers' messages were never the user's to take back.
+                        for message in peers.again(&cwd) {
+                            self.services.steer(&self.session_id, message).await?;
+                        }
                         show_draft(&draft, &footer);
                     }
                     typing::Action::Interrupt => {
@@ -2555,6 +2591,16 @@ impl CliSession {
                         show_draft(&draft, &footer);
                     }
                 },
+                _ = peers.arrived() => {
+                    let (notices, message) = peers.take(self.bypasses_permissions(), &cwd);
+                    if !notices.is_empty() {
+                        status::print(|| notices.iter().for_each(|line| println!("{line}")));
+                    }
+                    if let Some(message) = message {
+                        self.services.steer(&self.session_id, message).await?;
+                    }
+                    show_draft(&draft, &footer);
+                }
                 _ = cancel_token_clone.cancelled() => {
                     status::end();
                     drain_stopped_run(&mut stream, &mut self.messages, &mut last_usage).await;
@@ -2572,7 +2618,10 @@ impl CliSession {
         // as in Claude Code, also when the user stopped the turn. When the turn stopped
         // for its own reasons, such as a declined plan, it waits in the input instead.
         let (queued, unsent) = draft.into_leftovers();
-        if !queued.is_empty() {
+        // rabies: and a peer's message the model never took goes back to the inbox, which
+        // hands it over next.
+        let peers_missed = peers.put_back();
+        if !queued.is_empty() || peers_missed {
             self.services.discard_pending_steers(&self.session_id);
         }
         let some = |text: String| Some(text).filter(|text| !text.trim().is_empty());
@@ -3490,6 +3539,36 @@ fn settle_keys() {
     }
 }
 
+/// rabies: a shell command that asks to run outside the sandbox, as Claude Code's
+/// `dangerouslyDisableSandbox` does: this once, or not. Never for good, and No is the
+/// choice the prompt starts on, since the command could then write anything the user can.
+fn prompt_unsandboxed(request: &ToolConfirmationRequest) -> Result<Permission> {
+    output::hide_thinking();
+    output::emit_attention_bell();
+    output::render_tool_confirmation(
+        &request.tool_name,
+        &request.arguments,
+        request.prompt.as_deref(),
+    );
+    settle_keys();
+    let answer = cliclack::select("Let this command run outside the sandbox?")
+        .item(true, "Yes, this once", "it can write anything you can")
+        .item(false, "No", "the command does not run")
+        .initial_value(false)
+        .interact();
+    match answer {
+        Ok(true) => Ok(Permission::AllowOnce),
+        Ok(false) => Ok(Permission::DenyOnce),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(Permission::Cancel),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// rabies: whether a shell call asks to run outside the sandbox.
+fn sandbox_escape(request: &ToolConfirmationRequest) -> bool {
+    request.tool_name == "shell" && sandbox::asks_out(Some(&request.arguments))
+}
+
 /// rabies: the directories a shell call asks to write outside the sandbox and the user has
 /// not allowed yet, if any.
 fn sandbox_writes(request: &ToolConfirmationRequest) -> Option<Vec<String>> {
@@ -3703,6 +3782,108 @@ fn prompt_plan_entry(request: &ToolConfirmationRequest) -> Result<Permission> {
 }
 
 /// rabies: the next key typed into the input box during a turn; never, without the box.
+/// rabies: marks a peer's message steered into a turn, so the turn knows it from one the
+/// user typed when the model takes it.
+const PEER_STEER: (&str, &str) = ("rabies.peers", "steered");
+
+fn is_peer_steer(message: &Message) -> bool {
+    message
+        .metadata
+        .operation_note(PEER_STEER.0, PEER_STEER.1)
+        .is_some()
+}
+
+/// rabies: the peers' messages a turn takes as they arrive, steered in as a message typed
+/// during the turn is, and those the model has yet to take, oldest first.
+#[derive(Default)]
+struct TurnPeers {
+    #[cfg(unix)]
+    inbox: Option<Arc<inbox::Inbox>>,
+    #[cfg(unix)]
+    steered: VecDeque<Vec<inbox::PeerMessage>>,
+}
+
+impl TurnPeers {
+    #[cfg(unix)]
+    fn new(inbox: Option<Arc<inbox::Inbox>>) -> Self {
+        Self {
+            inbox,
+            steered: VecDeque::new(),
+        }
+    }
+
+    /// Resolves when a message has come in; never without an inbox.
+    async fn arrived(&self) {
+        #[cfg(unix)]
+        if let Some(inbox) = &self.inbox {
+            return inbox.arrived().await;
+        }
+        std::future::pending().await
+    }
+
+    /// The notices to show for what came in, and the message to steer in, if any may go
+    /// without the user (`bypass`: this session bypasses permissions).
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    fn take(&mut self, bypass: bool, cwd: &Path) -> (Vec<String>, Option<Message>) {
+        #[cfg(unix)]
+        if let Some(inbox) = &self.inbox {
+            let inbox::DuringTurn { ready, notices } = inbox.during_turn(bypass);
+            if ready.is_empty() {
+                return (notices, None);
+            }
+            let message = peer_steer(&ready, cwd);
+            self.steered.push_back(ready);
+            return (notices, Some(message));
+        }
+        (Vec::new(), None)
+    }
+
+    /// The model took the oldest message steered in.
+    fn taken(&mut self) {
+        #[cfg(unix)]
+        self.steered.pop_front();
+    }
+
+    /// The messages to steer in again, after the steer queue was emptied.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    fn again(&self, cwd: &Path) -> Vec<Message> {
+        #[cfg(unix)]
+        let messages = self
+            .steered
+            .iter()
+            .map(|messages| peer_steer(messages, cwd))
+            .collect();
+        #[cfg(not(unix))]
+        let messages = Vec::new();
+        messages
+    }
+
+    /// Puts what the model never took back in the inbox; whether there was any.
+    fn put_back(&mut self) -> bool {
+        #[cfg(unix)]
+        if let Some(inbox) = &self.inbox {
+            let missed: Vec<inbox::PeerMessage> = self.steered.drain(..).flatten().collect();
+            let any = !missed.is_empty();
+            if any {
+                inbox.put_back(missed);
+            }
+            return any;
+        }
+        false
+    }
+}
+
+/// rabies: peers' messages as the model takes them during a turn, framed as at the
+/// prompt and marked as a peer's.
+#[cfg(unix)]
+fn peer_steer(messages: &[inbox::PeerMessage], cwd: &Path) -> Message {
+    let mut message = rabies_ui::message_with_mentions(&inbox::frame(messages), cwd);
+    message
+        .metadata
+        .set_operation_note(PEER_STEER.0, PEER_STEER.1, true.into());
+    message
+}
+
 async fn next_key(
     keys: &mut Option<tokio::sync::mpsc::UnboundedReceiver<crossterm::event::Event>>,
 ) -> Option<crossterm::event::Event> {

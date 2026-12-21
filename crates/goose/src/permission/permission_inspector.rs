@@ -449,7 +449,18 @@ impl ToolInspector for PermissionInspector {
                 } else {
                     command_rules::Asks::default()
                 };
+                // rabies: a shell command that asks to run outside the sandbox asks the user
+                // in every mode, as Claude Code's `dangerouslyDisableSandbox` does; plan mode
+                // refuses it.
+                let unsandboxed = tool_name == "shell"
+                    && crate::agents::platform_extensions::developer::sandbox::asks_out(
+                        tool_call.arguments.as_ref(),
+                    );
                 let action = match goose_mode {
+                    _ if unsandboxed && goose_mode == GooseMode::Plan => InspectionAction::Deny,
+                    _ if unsandboxed => InspectionAction::RequireApproval(Some(
+                        "This command asks to run outside the sandbox".to_string(),
+                    )),
                     _ if !writes.is_empty() && goose_mode == GooseMode::Plan => {
                         InspectionAction::Deny
                     }
@@ -807,6 +818,23 @@ mod tests {
             action(shell(serde_json::json!([])), GooseMode::Auto).await,
             InspectionAction::Allow
         );
+        // Out of the sandbox altogether: asked in every mode, refused in plan mode.
+        let out = ToolRequest {
+            id: "req".into(),
+            tool_call: Ok(CallToolRequestParams::new("shell").with_arguments(object!({
+                "command": "git worktree add ../wt",
+                "unsandboxed": true,
+            }))),
+            metadata: None,
+            tool_meta: None,
+        };
+        for mode in [GooseMode::Auto, GooseMode::SmartApprove, GooseMode::Approve] {
+            assert!(matches!(
+                action(out.clone(), mode).await,
+                InspectionAction::RequireApproval(Some(reason)) if reason.contains("outside the sandbox")
+            ));
+        }
+        assert_eq!(action(out, GooseMode::Plan).await, InspectionAction::Deny);
     }
 
     #[tokio::test]

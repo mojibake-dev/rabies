@@ -39,6 +39,95 @@ pub(crate) fn user_rules_dir() -> PathBuf {
     Paths::claude_home_dir().join("rules")
 }
 
+/// How much of the memory's index Claude Code loads at the start: 200 lines, at most
+/// 25KB (<https://code.claude.com/docs/en/memory#auto-memory>).
+const MEMORY_LINES: usize = 200;
+const MEMORY_BYTES: usize = 25 * 1024;
+
+/// rabies: the folder of Claude Code's auto memory for the project `dir` belongs to:
+/// `projects/<name>/memory` in Claude Code's directory, named for the project's path as
+/// Claude Code names its project folders ([`project_folder_name`]). The project is the
+/// main checkout of the git repository `dir` is in, so its worktrees share one memory, as
+/// in Claude Code, else `dir` itself.
+pub(crate) fn memory_dir(dir: &Path) -> PathBuf {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let project = main_checkout(&dir).unwrap_or(dir);
+    Paths::claude_home_dir()
+        .join("projects")
+        .join(project_folder_name(&project))
+        .join("memory")
+}
+
+/// A project's path as Claude Code names its folder: every character but an ASCII letter
+/// or digit as `-`, so `/Users/eli/.pi` is `-Users-eli--pi`.
+fn project_folder_name(project: &Path) -> String {
+    project
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// The main checkout of the git repository `dir` (resolved) is in: the folder holding a
+/// `.git` folder, or for a linked worktree, the folder holding the `.git` its `commondir`
+/// names (gitrepository-layout(5)). A submodule's checkout is its own.
+fn main_checkout(dir: &Path) -> Option<PathBuf> {
+    let top = dir.ancestors().find(|top| top.join(".git").exists())?;
+    let entry = top.join(".git");
+    if entry.is_dir() {
+        return Some(top.to_path_buf());
+    }
+    let main = (|| {
+        let text = std::fs::read_to_string(&entry).ok()?;
+        let git_dir = top.join(text.trim().strip_prefix("gitdir:")?.trim());
+        let common = std::fs::read_to_string(git_dir.join("commondir")).ok()?;
+        let common = git_dir.join(common.trim()).canonicalize().ok()?;
+        (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf))?
+    })();
+    Some(main.unwrap_or_else(|| top.to_path_buf()))
+}
+
+/// rabies: what Claude Code loads of the project's memory at the start, as a hints
+/// section: the first lines of its `MEMORY.md` as far as Claude Code takes them, and the
+/// folder the files it names are in, which the model reads as it needs them. The shell
+/// and the file tools may read that folder, though it lies among other sessions'
+/// transcripts (see the developer sandbox).
+pub(crate) fn memory_index(dir: &Path) -> Option<String> {
+    let memory = memory_dir(dir);
+    let index = memory.join("MEMORY.md");
+    let text = std::fs::read_to_string(&index).ok()?;
+    let (kept, cut) = loaded_memory(&text);
+    if kept.trim().is_empty() {
+        return None;
+    }
+    let mut section = format!(
+        "### Claude Code's memory\nWhat Claude Code remembers about this project: the index \
+         of its notes, from {}. Each note it names is a file in {}; read one when it bears \
+         on the work.\n",
+        index.display(),
+        memory.display()
+    );
+    section.push_str(&kept);
+    if cut {
+        section
+            .push_str("(MEMORY.md goes on past what is loaded here; the rest is in the file.)\n");
+    }
+    Some(section)
+}
+
+/// The start of `text` that Claude Code loads, whole lines only, and whether it was cut.
+fn loaded_memory(text: &str) -> (String, bool) {
+    let mut kept = String::new();
+    for (i, line) in text.lines().enumerate() {
+        if i == MEMORY_LINES || kept.len() + line.len() + 1 > MEMORY_BYTES {
+            return (kept, true);
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    (kept, false)
+}
+
 /// A rule file, and the globs that scope it. No globs: it always applies.
 #[derive(Debug)]
 pub(crate) struct Rule {
@@ -305,5 +394,66 @@ mod tests {
         assert!(line.applies_to(&base.join("README.md")));
         assert!(!line.applies_to(&base.join("docs/README.md")));
         assert!(is_rule(&server.path));
+    }
+
+    #[test]
+    fn a_project_folder_is_named_as_claude_code_names_it() {
+        assert_eq!(
+            project_folder_name(Path::new("/Users/eli/Code/mojibake/thuum")),
+            "-Users-eli-Code-mojibake-thuum"
+        );
+        assert_eq!(
+            project_folder_name(Path::new("/Users/eli/.pi/claude-bridge")),
+            "-Users-eli--pi-claude-bridge"
+        );
+        assert_eq!(
+            project_folder_name(Path::new("/a/Project O.R.C.A Zine")),
+            "-a-Project-O-R-C-A-Zine"
+        );
+    }
+
+    #[test]
+    fn worktrees_share_their_main_checkout_and_a_submodule_keeps_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().canonicalize().unwrap().join("main");
+        fs::create_dir_all(main.join(".git/worktrees/wt")).unwrap();
+        fs::create_dir_all(main.join("deep/er")).unwrap();
+        assert_eq!(main_checkout(&main.join("deep/er")), Some(main.clone()));
+
+        let linked = main.join(".claude/worktrees/wt");
+        fs::create_dir_all(&linked).unwrap();
+        let git_dir = main.join(".git/worktrees/wt");
+        fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+        fs::write(git_dir.join("commondir"), "../..\n").unwrap();
+        assert_eq!(main_checkout(&linked), Some(main.clone()));
+
+        let submodule = main.join("sub");
+        fs::create_dir_all(main.join(".git/modules/sub")).unwrap();
+        fs::create_dir_all(&submodule).unwrap();
+        fs::write(submodule.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        assert_eq!(main_checkout(&submodule), Some(submodule.clone()));
+
+        let loose = tempfile::tempdir().unwrap();
+        assert_eq!(main_checkout(&loose.path().canonicalize().unwrap()), None);
+    }
+
+    #[test]
+    fn the_memory_index_loads_as_far_as_claude_code_takes_it() {
+        let short = "- [one](one.md)\n- [two](two.md)\n";
+        assert_eq!(loaded_memory(short), (short.to_string(), false));
+        let long: String = (0..250).map(|i| format!("- line {i}\n")).collect();
+        let (kept, cut) = loaded_memory(&long);
+        assert!(cut);
+        assert_eq!(kept.lines().count(), MEMORY_LINES);
+        let wide: String = (0..60)
+            .map(|i| format!("- {i} {}\n", "x".repeat(500)))
+            .collect();
+        let (kept, cut) = loaded_memory(&wide);
+        assert!(cut);
+        assert!(kept.len() <= MEMORY_BYTES && kept.ends_with('\n'));
     }
 }

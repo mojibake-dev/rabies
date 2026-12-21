@@ -48,6 +48,24 @@ impl StateMachineServices {
     /// Fires `SessionStart` for a client opening the session and returns the hooks'
     /// banners, which the client shows before the first prompt.
     pub async fn emit_session_start(&self, session_id: &str) -> Result<Vec<String>> {
+        // rabies: Claude Code's SessionStart hooks, whose context goes in the system
+        // prompt, at the start of a new session or one resumed.
+        let session = self.session_manager.get_session(session_id, false).await?;
+        let source = if session.message_count > 0 {
+            "resume"
+        } else {
+            "startup"
+        };
+        if let Err(error) = crate::hooks::claude::refresh_session_start(
+            &self.session_manager,
+            session_id,
+            &session.working_dir,
+            source,
+        )
+        .await
+        {
+            tracing::warn!(%error, "Claude Code's SessionStart hooks");
+        }
         let event = HookEvent::SessionStart;
         if !self.hook_manager.has_hooks(event) {
             return Ok(Vec::new());

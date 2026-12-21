@@ -8,19 +8,21 @@
 //! it, and another rabies session's `peer_send` writes the same. Auth lines are ignored.
 //!
 //! A message goes to the model framed as a peer's request, as Claude Code takes one: at
-//! once while the input waits for the user, or when the turn under way ends. The input
-//! only returns for a key, so the host sends it one ([`crate::host::wake_prompt`]); what
-//! was typed comes back as the draft. The exception is Claude Code's too: a session that
-//! bypasses permissions (auto mode) holds a message from a sender of the other class
-//! until the user's Enter hands it over. Unhosted, a message that comes in while the
-//! input waits goes with the next Enter.
+//! once while the input waits for the user, and during a turn at the turn's next step,
+//! beside the next tool result, as a message typed during the turn goes
+//! ([`Inbox::during_turn`]); one the turn ends before taking goes next
+//! ([`Inbox::put_back`]). The input only returns for a key, so the host sends it one
+//! ([`crate::host::wake_prompt`]); what was typed comes back as the draft. The exception
+//! is Claude Code's too: a session that bypasses permissions (auto mode) holds a message
+//! from a sender of the other class until the user's Enter hands it over. Unhosted, a
+//! message that comes in while the input waits goes with the next Enter.
 //!
 //! A message that is held, or can't wake the input, shows above the prompt as it
-//! arrives. One that wakes the input, or comes in during a turn, shows when it goes or
-//! the turn ends: the status line and the box under it are drawn from the session's own
-//! thread, and a line written past them would be drawn over. Names and classes are
-//! self-asserted by the sender, so names are sanitized for display and never treated as
-//! the user.
+//! arrives. One that wakes the input shows as it goes. During a turn the turn shows each
+//! one as it arrives, from the session's own thread, which draws the status line and the
+//! box under it: a line written past them from here would be drawn over. Names and
+//! classes are self-asserted by the sender, so names are sanitized for display and never
+//! treated as the user.
 //!
 //! `GOOSE_INBOX=off` turns the inbox off.
 
@@ -97,7 +99,16 @@ pub struct Inbox {
     path: PathBuf,
     state: Arc<Mutex<State>>,
     print: Print,
+    /// Told of every message that comes in, for a turn under way ([`Self::arrived`]).
+    arrived: Arc<tokio::sync::Notify>,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// What a turn under way takes from the inbox: the messages that go to the model now,
+/// and a line to show for each message not shown yet, held ones too.
+pub struct DuringTurn {
+    pub ready: Vec<PeerMessage>,
+    pub notices: Vec<String>,
 }
 
 /// What the input does next: hand messages that came in to the model, or wait.
@@ -155,11 +166,19 @@ impl Inbox {
             return None;
         }
         let state = Arc::new(Mutex::new(State::default()));
-        let task = tokio::spawn(serve(listener, state.clone(), print.clone(), wake));
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let task = tokio::spawn(serve(
+            listener,
+            state.clone(),
+            print.clone(),
+            wake,
+            arrived.clone(),
+        ));
         Some(Self {
             path,
             state,
             print,
+            arrived,
             task,
         })
     }
@@ -208,6 +227,49 @@ impl Inbox {
         self.hand_over(ready)
     }
 
+    /// Resolves once a message has come in since the last time it resolved, whenever
+    /// that was, so a turn misses none; one that finds nothing to take is harmless.
+    pub async fn arrived(&self) {
+        self.arrived.notified().await
+    }
+
+    /// During a turn: the messages that may go to the model without the user, and a
+    /// notice for each that came in and has not shown, which the turn prints above its
+    /// status line. A held message shows with its Enter note and stays for the user.
+    pub fn during_turn(&self, bypass: bool) -> DuringTurn {
+        let mut state = self.state.lock().unwrap();
+        state.bypass = bypass;
+        let ready = state.take(true);
+        let mut notices: Vec<String> = ready
+            .iter()
+            .filter(|arrival| !arrival.shown)
+            .map(|arrival| notice(&arrival.message, When::Now))
+            .collect();
+        for arrival in state.arrivals.iter_mut().filter(|arrival| !arrival.shown) {
+            arrival.shown = true;
+            notices.push(notice(&arrival.message, When::OnEnter));
+        }
+        DuringTurn {
+            ready: ready.into_iter().map(|arrival| arrival.message).collect(),
+            notices,
+        }
+    }
+
+    /// Messages a turn took and the model never reached, back at the front, shown
+    /// already: they go when the input next looks.
+    pub fn put_back(&self, messages: Vec<PeerMessage>) {
+        let mut state = self.state.lock().unwrap();
+        let mut arrivals: Vec<Arrival> = messages
+            .into_iter()
+            .map(|message| Arrival {
+                message,
+                shown: true,
+            })
+            .collect();
+        arrivals.append(&mut state.arrivals);
+        state.arrivals = arrivals;
+    }
+
     /// Every message that came in, held ones too: the user's Enter hands them over.
     pub fn take(&self) -> Vec<PeerMessage> {
         let all = self.state.lock().unwrap().take(false);
@@ -235,12 +297,19 @@ impl Drop for Inbox {
     }
 }
 
-async fn serve(listener: UnixListener, state: Arc<Mutex<State>>, print: Print, wake: Wake) {
+async fn serve(
+    listener: UnixListener,
+    state: Arc<Mutex<State>>,
+    print: Print,
+    wake: Wake,
+    arrived: Arc<tokio::sync::Notify>,
+) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             continue;
         };
-        let (state, print, wake) = (state.clone(), print.clone(), wake.clone());
+        let (state, print, wake, arrived) =
+            (state.clone(), print.clone(), wake.clone(), arrived.clone());
         tokio::spawn(async move {
             let mut lines = BufReader::new(stream.take(MAX_CONNECTION_BYTES)).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -250,6 +319,7 @@ async fn serve(listener: UnixListener, state: Arc<Mutex<State>>, print: Print, w
                 if let Some(when) = arrive(&state, message.clone(), &wake) {
                     print(notice(&message, when));
                 }
+                arrived.notify_one();
             }
         });
     }
@@ -257,8 +327,8 @@ async fn serve(listener: UnixListener, state: Arc<Mutex<State>>, print: Print, w
 
 /// Queues a message that came in, waking the input when it waits and the message may go
 /// without the user. Returns its notice's [`When`] when it shows now, which is only while
-/// the input waits: during a turn it shows when the turn ends, and one that woke the input
-/// shows as it goes. The key is asked for under the lock, so the input, once woken, finds
+/// the input waits: during a turn the turn shows it ([`Inbox::during_turn`]), and one that
+/// woke the input shows as it goes. The key is asked for under the lock, so the input, once woken, finds
 /// the message queued.
 fn arrive(state: &Mutex<State>, message: PeerMessage, wake: &Wake) -> Option<When> {
     let mut state = state.lock().unwrap();
@@ -521,6 +591,10 @@ mod tests {
             .await
             .unwrap();
         peer.shutdown().await.unwrap();
+        // A turn under way hears of it.
+        tokio::time::timeout(std::time::Duration::from_secs(2), inbox.arrived())
+            .await
+            .expect("a turn under way is told a message came in");
         let mut messages = Vec::new();
         for _ in 0..50 {
             messages = inbox.take();
@@ -679,6 +753,45 @@ mod tests {
         assert_eq!(printed.len(), 2);
         assert!(printed[0].contains("held") && printed[0].contains("(Enter"));
         assert!(printed[1].contains("built") && !printed[1].contains("(Enter"));
+    }
+
+    #[tokio::test]
+    async fn a_message_during_a_turn_goes_into_it_and_one_it_misses_goes_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let Counted {
+            inbox,
+            printed,
+            wake,
+            ..
+        } = counted(dir.path());
+        assert_eq!(arrive(&inbox.state, from("bypass", "built"), &wake), None);
+        assert_eq!(arrive(&inbox.state, from("prompting", "held"), &wake), None);
+        let DuringTurn { ready, notices } = inbox.during_turn(true);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].text, "built");
+        assert_eq!(notices.len(), 2);
+        assert!(notices[0].contains("built") && !notices[0].contains("(Enter"));
+        assert!(notices[1].contains("held") && notices[1].contains("(Enter"));
+        assert!(
+            printed.lock().unwrap().is_empty(),
+            "the turn prints them, from its own thread"
+        );
+        let again = inbox.during_turn(true);
+        assert!(
+            again.ready.is_empty() && again.notices.is_empty(),
+            "each shows once"
+        );
+
+        // The turn ended before the model took it: it goes next, shown already.
+        inbox.put_back(ready);
+        let BeforeInput::Ready(next) = inbox.before_input(true) else {
+            panic!("what the turn missed goes next");
+        };
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].text, "built");
+        assert!(printed.lock().unwrap().is_empty(), "nothing shows twice");
+        // The held one still waits for the user's Enter.
+        assert_eq!(inbox.take().len(), 1);
     }
 
     #[tokio::test]

@@ -40,6 +40,8 @@ use tracing_futures::Instrument;
 
 use crate::plugins::discovery::{discover_enabled_plugins, DiscoveredPlugin};
 
+pub mod claude;
+
 /// Default per-hook timeout when the plugin does not specify one.
 const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 30;
 
@@ -2117,6 +2119,7 @@ mod tests {
                 command: "path-probe".to_string(),
                 timeout_secs: None,
                 writable: Vec::new(),
+                unsandboxed: false,
             })
             .await;
         let stdout = shell.structured_content.unwrap()["stdout"]
