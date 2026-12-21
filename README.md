@@ -311,8 +311,9 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     own can replace it;
   - typing `/` opens a menu of the commands that match under the input, with what
     each does: the prompt's own, goose's, recipes and skills. Up and Down pick one,
-    Tab completes it and Enter runs it, as in Claude Code. `/rename` renames the
-    session;
+    Tab completes it and Enter runs it, as in Claude Code. A command's name, once it
+    names one, shows in bright blue in the input, the box under a turn and the
+    scrollback. `/rename` renames the session;
   - the terminal's title names the session as the input box does, as Claude Code's
     does: ◐ and ◑ in turn before the name while the session works, ✳ while it waits
     on you, and `rabies · ` and the directory until it has a name. VS Code puts a

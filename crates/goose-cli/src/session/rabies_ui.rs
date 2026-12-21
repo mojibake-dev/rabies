@@ -410,7 +410,8 @@ pub fn typing_box<'a>(
     let (left, at, right) = typed.split();
     let plain = format!("{left}{at}{right}");
     let cursor = Some(left.chars().count());
-    let wrapped = wrap_input(&plain, cols - 3, cursor, &console::Style::new());
+    let command = super::completion::command_span(&plain);
+    let wrapped = wrap_input(&plain, cols - 3, cursor, &console::Style::new(), command);
     for (i, line) in wrapped.into_iter().enumerate() {
         lines.push(format!("{}{line}", if i == 0 { "> " } else { "  " }));
     }
@@ -504,7 +505,9 @@ pub fn print_steered(text: &str) {
 /// wrapped as the input box wraps it, under the text rather than under the `> `.
 pub fn print_typed(text: &str) {
     let cols = terminal_cols();
-    let wrapped = wrap_input(text.trim_end(), cols - 3, None, &console::Style::new());
+    let text = text.trim_end();
+    let command = super::completion::command_span(text);
+    let wrapped = wrap_input(text, cols - 3, None, &console::Style::new(), command);
     for (i, line) in wrapped.iter().enumerate() {
         println!("{}{line}", if i == 0 { "> " } else { "  " });
     }
@@ -756,22 +759,71 @@ impl cliclack::Theme for PromptTheme {
         let bar = self.bar_color(state).apply_to(PROMPT_BAR);
         // The bar and two spaces, and a column spare so a full line never wraps itself.
         let width = usize::from(console::Term::stderr().size().1).saturating_sub(4);
-        wrap_input(&plain, width, cursor, &self.input_style(state))
+        wrap_input(&plain, width, cursor, &self.input_style(state), 0..0)
             .into_iter()
             .map(|line| format!("{bar}  {line}\n"))
             .collect()
     }
 }
 
+/// rabies: the color a command's name takes wherever what was typed shows, on top of
+/// `base`: bright blue, which no mode takes.
+pub fn command_style(base: &console::Style) -> console::Style {
+    base.clone().blue().bright()
+}
+
+/// `line` with the command it names ([`super::completion::command_span`]) in the
+/// command's color.
+pub fn paint_command(line: &str) -> std::borrow::Cow<'_, str> {
+    let command = super::completion::command_span(line);
+    let (Some(before), Some(name), Some(after)) = (
+        line.get(..command.start),
+        line.get(command.clone()).filter(|name| !name.is_empty()),
+        line.get(command.end..),
+    ) else {
+        return std::borrow::Cow::Borrowed(line);
+    };
+    std::borrow::Cow::Owned(format!(
+        "{before}{}{after}",
+        command_style(&console::Style::new()).apply_to(name),
+    ))
+}
+
 /// `text` as lines at most `width` columns wide, broken after a space where a line has
-/// one and mid-word where it doesn't. The character at `cursor` is reversed.
+/// one and mid-word where it doesn't. The character at `cursor` is reversed, and the bytes
+/// in `command` take the command's color.
 fn wrap_input(
     text: &str,
     width: usize,
     cursor: Option<usize>,
     style: &console::Style,
+    command: std::ops::Range<usize>,
 ) -> Vec<String> {
     let columns = |c: char| console::measure_text_width(c.encode_utf8(&mut [0; 4]));
+    // The command as characters, to match the cursor's count.
+    let chars_to = |end: usize| text.get(..end).map_or(0, |head| head.chars().count());
+    let command = chars_to(command.start)..chars_to(command.end);
+    let named = command_style(style);
+    let style_at = |i: usize| if command.contains(&i) { &named } else { style };
+    // `piece` drawn from the character at `from` of the text, a run per style.
+    let run = |from: usize, piece: &[char]| -> String {
+        let mut out = String::new();
+        let mut start = 0;
+        while start < piece.len() {
+            let style = style_at(from + start);
+            let mut end = start + 1;
+            while end < piece.len() && std::ptr::eq(style_at(from + end), style) {
+                end += 1;
+            }
+            out.push_str(
+                &style
+                    .apply_to(String::from_iter(&piece[start..end]))
+                    .to_string(),
+            );
+            start = end;
+        }
+        out
+    };
     let width = width.max(10);
     let mut lines = Vec::new();
     let mut index = 0;
@@ -791,17 +843,18 @@ fn wrap_input(
                 end = end.max(start + 1);
             }
             let piece = &chars[start..end];
+            let from = index + start;
             let at = cursor
-                .filter(|&c| (index + start..index + end).contains(&c))
-                .map(|c| c - index - start);
+                .filter(|&c| (from..index + end).contains(&c))
+                .map(|c| c - from);
             lines.push(match at {
                 Some(at) => format!(
                     "{}{}{}",
-                    style.apply_to(String::from_iter(&piece[..at])),
-                    style.clone().reverse().apply_to(piece[at]),
-                    style.apply_to(String::from_iter(&piece[at + 1..])),
+                    run(from, &piece[..at]),
+                    style_at(from + at).clone().reverse().apply_to(piece[at]),
+                    run(from + at + 1, &piece[at + 1..]),
                 ),
-                None => style.apply_to(String::from_iter(piece)).to_string(),
+                None => run(from, piece),
             });
             start = end;
             if start >= chars.len() {
@@ -875,12 +928,12 @@ mod tests {
     #[test]
     fn long_input_wraps_inside_the_bar_at_spaces() {
         let plain = console::Style::new();
-        let lines = wrap_input("so, to temper the plan i'd like", 12, None, &plain);
+        let lines = wrap_input("so, to temper the plan i'd like", 12, None, &plain, 0..0);
         assert_eq!(lines, ["so, to ", "temper the ", "plan i'd ", "like"]);
         assert!(lines
             .iter()
             .all(|line| console::measure_text_width(line) <= 12));
-        let unbroken = wrap_input("abcdefghijklmnop\nq", 10, None, &plain);
+        let unbroken = wrap_input("abcdefghijklmnop\nq", 10, None, &plain, 0..0);
         assert_eq!(unbroken, ["abcdefghij", "klmnop", "q"]);
     }
 
@@ -888,11 +941,42 @@ mod tests {
     fn the_cursor_is_drawn_on_whichever_line_it_wraps_to() {
         let styled = console::Style::new().force_styling(true);
         let text = "temper the plan ";
-        let lines = wrap_input(text, 11, Some(text.len() - 1), &styled);
+        let lines = wrap_input(text, 11, Some(text.len() - 1), &styled, 0..0);
         assert_eq!(lines.len(), 2);
         assert_eq!(console::strip_ansi_codes(&lines[1]), "plan ");
         assert!(lines[1].contains("\u{1b}[7m"), "{:?}", lines[1]);
         assert!(!lines[0].contains("\u{1b}[7m"));
+    }
+
+    #[test]
+    fn a_command_takes_its_color_and_the_cursor_still_shows_on_it() {
+        let styled = console::Style::new().force_styling(true);
+        let blue = "\u{1b}[38;5;12m";
+        // `/rename` and its argument: only the name is blue, the cursor on its `n`.
+        let lines = wrap_input("/rename tab", 40, Some(3), &styled, 0..7);
+        assert_eq!(console::strip_ansi_codes(&lines[0]), "/rename tab");
+        assert!(
+            lines[0].starts_with(&format!("{blue}/re")),
+            "{:?}",
+            lines[0]
+        );
+        assert!(lines[0].contains("\u{1b}[7m"), "{:?}", lines[0]);
+        let after = lines[0].rsplit("ame").next().unwrap();
+        assert!(!after.contains(blue), "{:?}", lines[0]);
+        // Wrapped, the name's color carries onto the line it continues on.
+        let lines = wrap_input("/deep-research", 6, None, &styled, 0..14);
+        assert!(lines.iter().all(|line| line.contains(blue)), "{lines:?}");
+    }
+
+    #[test]
+    fn only_a_command_that_exists_is_named() {
+        use super::super::completion::command_span;
+        assert_eq!(command_span("/rename tab title"), 0..7);
+        assert_eq!(command_span("  /rename"), 2..9);
+        assert_eq!(command_span("/renam"), 0..0);
+        assert_eq!(command_span("/no-such-command now"), 0..0);
+        assert_eq!(command_span("say /rename"), 0..0);
+        assert_eq!(command_span("/"), 0..0);
     }
 
     #[test]

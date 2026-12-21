@@ -599,6 +599,27 @@ fn naming_a_command(line: &str) -> bool {
     line.starts_with('/') && !line.contains(char::is_whitespace)
 }
 
+/// rabies: where `line` names a command, as bytes: its first word, `/` included, when a
+/// command has that name, for the command's color in the input. Empty otherwise.
+pub fn command_span(line: &str) -> std::ops::Range<usize> {
+    let trimmed = line.trim_start();
+    let start = line.len() - trimmed.len();
+    let word = trimmed
+        .split(char::is_whitespace)
+        .next()
+        .unwrap_or_default();
+    if word.len() > 1
+        && word.starts_with('/')
+        && matching_slash_commands(word)
+            .iter()
+            .any(|(name, _)| name == word)
+    {
+        start..start + word.len()
+    } else {
+        0..0
+    }
+}
+
 /// How many rows the command menu has for `line`.
 pub fn menu_rows(line: &str) -> usize {
     if naming_a_command(line) {
@@ -722,11 +743,17 @@ impl Highlighter for GooseCompleter {
         if super::rabies_ui::WAKING.load(std::sync::atomic::Ordering::SeqCst) {
             return Cow::Borrowed("");
         }
-        super::paste::hide_line_ends(line)
+        // rabies: a command's name in its own color, as Claude Code shows one.
+        match super::paste::hide_line_ends(line) {
+            Cow::Borrowed(line) => super::rabies_ui::paint_command(line),
+            Cow::Owned(line) => Cow::Owned(super::rabies_ui::paint_command(&line).into_owned()),
+        }
     }
 
-    fn highlight_char(&self, _line: &str, _pos: usize, _cmd_kind: CmdKind) -> bool {
-        false
+    /// A command's color depends on the whole of its name, so a line that may name one
+    /// is drawn again on every key.
+    fn highlight_char(&self, line: &str, _pos: usize, _cmd_kind: CmdKind) -> bool {
+        super::typing::is_command(line)
     }
 }
 
