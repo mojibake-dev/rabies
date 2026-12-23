@@ -6,7 +6,7 @@
 //! told to trust the project (its trust dialog, recorded in `~/.claude.json`, for the
 //! project or a folder above it). `disableAllHooks` in any of them turns them all off.
 //!
-//! Three events run, with Claude Code's input on stdin and its output read back:
+//! Four events run, with Claude Code's input on stdin and its output read back:
 //! - `SessionStart`, with `source` `startup`, `resume`, or `compact` after a compaction:
 //!   what it prints, or its `additionalContext`, goes in the system prompt, where it holds
 //!   until the next compaction runs it again.
@@ -14,16 +14,29 @@
 //!   `decision: "block"` refuses the call and tells the model why. `"ask"` refuses it as
 //!   well, saying the hook wants the user to approve it, since nothing here can ask;
 //!   `"allow"` changes nothing, as rabies's own checks still apply.
-//! - `PostToolUse`: exit 2 (stderr), `decision: "block"` with a `reason`, or
-//!   `additionalContext` reaches the model beside the tool's result.
+//! - `PostToolUse`, after a call that succeeded: exit 2 (stderr), `decision: "block"`
+//!   with a `reason`, or `additionalContext` reaches the model beside the tool's result.
+//!   The shell's `tool_response` is Claude Code's `Bash` one, `stdout`, `stderr`,
+//!   `interrupted` and `isImage`, with its `exit_code` besides; another tool's is
+//!   `{"content": <its text>}`.
+//! - `PostToolUseFailure`, after a call that failed, a shell command that exited non-zero
+//!   among them: `error` is Claude Code's text for it (`Exit code N`, then the output), and
+//!   the shell's streams come too, in `tool_response`. Exit 2 (stderr) or
+//!   `additionalContext` reaches the model; nothing can undo the call.
+//!
+//! A hook fails when it can't start, runs past its timeout, or exits with a code other
+//! than 0 or 2. The call goes ahead then, as in Claude Code, unless the hook says
+//! `"onFailure": "block"`: then a `PreToolUse` hook's failure refuses the call. A run in
+//! tmux logging enforced mode adds its own hooks besides, which `disableAllHooks` doesn't
+//! turn off (see `capture`).
 //!
 //! rabies's tools take Claude Code's names where one fits, with Claude Code's input: the
 //! shell is `Bash` (`command`), write is `Write` (`file_path`, `content`) and edit is
 //! `Edit` (`file_path`, `old_string`, `new_string`); other tools keep their own names. A
 //! matcher is a pattern on that name, whole (`Edit|Write`), or `*` or empty for any; for
 //! `SessionStart` it matches the source. Each command runs through `sh -c` in the
-//! session's directory with `CLAUDE_PROJECT_DIR` set to the project, for at most its
-//! `timeout` seconds, 60 by default.
+//! session's directory with `CLAUDE_PROJECT_DIR` set to the project and `RABIES_HOOK` to
+//! 1, for at most its `timeout` seconds, 60 by default.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -64,6 +77,9 @@ struct Action {
     command: Option<String>,
     #[serde(default)]
     timeout: Option<f64>,
+    /// `"block"`: a failure of this hook refuses the call, as Claude Code's `onFailure`.
+    #[serde(default, rename = "onFailure")]
+    on_failure: Option<String>,
 }
 
 /// The Claude Code hooks that apply to a session's directory.
@@ -76,11 +92,14 @@ pub struct ClaudeHooks {
     groups: HashMap<String, Vec<Group>>,
 }
 
-/// One command's run.
+/// One command's run. `code` is `None` when it didn't start, ran past its timeout or was
+/// killed; `stderr` then says which.
 struct Ran {
     code: Option<i32>,
     stdout: String,
     stderr: String,
+    /// Whether its failure refuses the call (`onFailure: "block"`).
+    must_succeed: bool,
 }
 
 impl Ran {
@@ -92,6 +111,11 @@ impl Ran {
 
     fn blocked(&self) -> bool {
         self.code == Some(2)
+    }
+
+    /// Whether the hook failed, as Claude Code counts it: it didn't finish with 0 or 2.
+    fn failed(&self) -> bool {
+        !matches!(self.code, Some(0) | Some(2))
     }
 }
 
@@ -122,11 +146,15 @@ impl ClaudeHooks {
                 }
             };
             if settings.disable_all_hooks {
-                return None;
+                groups.clear();
+                break;
             }
             for (event, found) in settings.hooks {
                 groups.entry(event).or_default().extend(found);
             }
+        }
+        if crate::hooks::capture::enforced() {
+            enforce(&mut groups);
         }
         groups.retain(|_, found| !found.is_empty());
         (!groups.is_empty()).then(|| Self {
@@ -156,18 +184,20 @@ impl ClaudeHooks {
         (!context.is_empty()).then(|| context.join("\n\n"))
     }
 
-    /// Why a `PreToolUse` hook refuses the call to `tool` with `arguments`, if one does.
+    /// Why a `PreToolUse` hook refuses the call `tool_use_id` to `tool` with `arguments`,
+    /// if one does.
     pub async fn pre_tool_use(
         &self,
         session_id: &str,
         tool: &str,
+        tool_use_id: &str,
         arguments: &Value,
     ) -> Option<String> {
         let (name, tool_input) = claude_tool(tool, arguments, &self.working_dir);
         let input = self.input(
             session_id,
             "PreToolUse",
-            json!({ "tool_name": name, "tool_input": tool_input }),
+            json!({ "tool_name": name, "tool_input": tool_input, "tool_use_id": tool_use_id }),
         );
         self.run("PreToolUse", &name, &input)
             .await
@@ -175,14 +205,15 @@ impl ClaudeHooks {
             .find_map(|ran| refusal(&ran))
     }
 
-    /// What `PostToolUse` hooks tell the model about the call to `tool`, which returned
-    /// `result`.
+    /// What `PostToolUse` hooks tell the model about the call `tool_use_id` to `tool`,
+    /// which succeeded with `response` (see [`tool_response`]).
     pub async fn post_tool_use(
         &self,
         session_id: &str,
         tool: &str,
+        tool_use_id: &str,
         arguments: &Value,
-        result: &str,
+        response: Value,
     ) -> Vec<String> {
         let (name, tool_input) = claude_tool(tool, arguments, &self.working_dir);
         let input = self.input(
@@ -191,10 +222,41 @@ impl ClaudeHooks {
             json!({
                 "tool_name": name,
                 "tool_input": tool_input,
-                "tool_response": { "content": result },
+                "tool_use_id": tool_use_id,
+                "tool_response": response,
             }),
         );
         self.run("PostToolUse", &name, &input)
+            .await
+            .into_iter()
+            .flat_map(|ran| feedback(&ran))
+            .collect()
+    }
+
+    /// What `PostToolUseFailure` hooks tell the model about the call `tool_use_id` to
+    /// `tool`, which failed with `error`; the shell's streams come as `response`.
+    pub async fn post_tool_use_failure(
+        &self,
+        session_id: &str,
+        tool: &str,
+        tool_use_id: &str,
+        arguments: &Value,
+        error: &str,
+        response: Option<Value>,
+    ) -> Vec<String> {
+        let (name, tool_input) = claude_tool(tool, arguments, &self.working_dir);
+        let mut fields = json!({
+            "tool_name": name,
+            "tool_input": tool_input,
+            "tool_use_id": tool_use_id,
+            "error": error,
+            "is_interrupt": false,
+        });
+        if let Some(response) = response {
+            fields["tool_response"] = response;
+        }
+        let input = self.input(session_id, "PostToolUseFailure", fields);
+        self.run("PostToolUseFailure", &name, &input)
             .await
             .into_iter()
             .flat_map(|ran| feedback(&ran))
@@ -231,52 +293,145 @@ impl ClaudeHooks {
                     .timeout
                     .filter(|secs| *secs > 0.0)
                     .map_or(DEFAULT_TIMEOUT, Duration::from_secs_f64);
-                Some((action.command.clone()?, timeout))
+                let must_succeed = action.on_failure.as_deref() == Some("block");
+                Some((action.command.clone()?, timeout, must_succeed))
             })
-            .map(|(command, timeout)| self.run_one(command, timeout, &payload));
-        futures::future::join_all(runs)
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
+            .map(|(command, timeout, must_succeed)| {
+                self.run_one(command, timeout, must_succeed, &payload)
+            });
+        futures::future::join_all(runs).await
     }
 
-    async fn run_one(&self, command: String, timeout: Duration, payload: &str) -> Option<Ran> {
-        let mut child = Command::new("sh")
+    async fn run_one(
+        &self,
+        command: String,
+        timeout: Duration,
+        must_succeed: bool,
+        payload: &str,
+    ) -> Ran {
+        let failed = |why: String| Ran {
+            code: None,
+            stdout: String::new(),
+            stderr: why,
+            must_succeed,
+        };
+        let mut child = match Command::new("sh")
             .arg("-c")
             .arg(&command)
             .current_dir(&self.working_dir)
             .env("CLAUDE_PROJECT_DIR", &self.project)
+            .env(crate::hooks::capture::HOOK_ENV, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|error| tracing::warn!(%command, %error, "Claude Code hook did not start"))
-            .ok()?;
+        {
+            Ok(child) => child,
+            Err(error) => {
+                tracing::warn!(%command, %error, "Claude Code hook did not start");
+                return failed(format!("it did not start: {error}"));
+            }
+        };
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(payload.as_bytes()).await;
         }
         match tokio::time::timeout(timeout, child.wait_with_output()).await {
-            Ok(Ok(output)) => Some(Ran {
+            Ok(Ok(output)) => Ran {
                 code: output.status.code(),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            }),
+                must_succeed,
+            },
             Ok(Err(error)) => {
                 tracing::warn!(%command, %error, "Claude Code hook failed");
-                None
+                failed(format!("it failed: {error}"))
             }
             Err(_) => {
                 tracing::warn!(%command, "Claude Code hook timed out");
-                None
+                failed(format!(
+                    "it ran past its {}s timeout",
+                    timeout.as_secs_f32()
+                ))
             }
         }
     }
 }
 
+/// Adds the hooks of tmux logging enforced to `groups`, in place of the settings' own
+/// `capture-hook`, so a call is submitted once, failing closed.
+fn enforce(groups: &mut HashMap<String, Vec<Group>>) {
+    for group in groups.values_mut().flatten() {
+        group.hooks.retain(|action| {
+            !action
+                .command
+                .as_deref()
+                .is_some_and(crate::hooks::capture::runs_capture_hook)
+        });
+    }
+    groups
+        .values_mut()
+        .for_each(|found| found.retain(|group| !group.hooks.is_empty()));
+    for (event, found) in enforced_groups() {
+        groups.entry(event).or_default().extend(found);
+    }
+}
+
+/// The hooks a run in tmux logging enforced mode adds to every session: this binary's
+/// `capture-hook` on every tool call, before and after, failing closed (see `capture`).
+fn enforced_groups() -> HashMap<String, Vec<Group>> {
+    let exe = std::env::current_exe()
+        .map(|exe| exe.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "rabies".to_string());
+    let action = Action {
+        kind: "command".to_string(),
+        command: Some(format!("{} capture-hook", shell_words::quote(&exe))),
+        timeout: Some(15.0),
+        on_failure: Some("block".to_string()),
+    };
+    ["PreToolUse", "PostToolUse", "PostToolUseFailure"]
+        .into_iter()
+        .map(|event| {
+            let group = Group {
+                matcher: None,
+                hooks: vec![action.clone()],
+            };
+            (event.to_string(), vec![group])
+        })
+        .collect()
+}
+
+/// A call's `tool_response` as Claude Code gives it: the shell's is Claude Code's `Bash`
+/// one, from the shell's `structured` output, with its `exit_code` besides; another
+/// tool's is its `text`.
+pub fn tool_response(tool: &str, text: &str, structured: Option<&Value>) -> Value {
+    let shell = tool.rsplit_once("__").map_or(tool, |(_, name)| name) == "shell";
+    match structured.filter(|_| shell).and_then(Value::as_object) {
+        Some(output) => json!({
+            "stdout": output.get("stdout").cloned().unwrap_or_else(|| json!("")),
+            "stderr": output.get("stderr").cloned().unwrap_or_else(|| json!("")),
+            "interrupted": output.get("interrupted").cloned().unwrap_or(json!(false)),
+            "isImage": false,
+            "exit_code": output.get("exit_code").cloned().unwrap_or(Value::Null),
+        }),
+        None => json!({ "content": text }),
+    }
+}
+
 /// Why a `PreToolUse` run refuses the call, if it does.
 fn refusal(ran: &Ran) -> Option<String> {
+    if ran.must_succeed && ran.failed() {
+        let why = match ran.code {
+            Some(code) => format!("it exited {code}"),
+            None => ran.stderr.trim().to_string(),
+        };
+        let said = ran.stderr.trim();
+        return Some(if ran.code.is_some() && !said.is_empty() {
+            format!("a PreToolUse hook that must succeed failed ({why}): {said}")
+        } else {
+            format!("a PreToolUse hook that must succeed failed ({why})")
+        });
+    }
     if ran.blocked() {
         let reason = ran.stderr.trim();
         return Some(if reason.is_empty() {
@@ -447,6 +602,99 @@ mod tests {
             code: Some(code),
             stdout: stdout.into(),
             stderr: stderr.into(),
+            must_succeed: false,
+        }
+    }
+
+    #[test]
+    fn a_hook_that_must_succeed_refuses_the_call_when_it_fails() {
+        let must = |code: Option<i32>, stderr: &str| Ran {
+            code,
+            stdout: String::new(),
+            stderr: stderr.into(),
+            must_succeed: true,
+        };
+        assert!(refusal(&must(Some(1), "socket gone"))
+            .unwrap()
+            .contains("socket gone"));
+        assert!(refusal(&must(Some(127), ""))
+            .unwrap()
+            .contains("exited 127"));
+        assert!(refusal(&must(None, "it ran past its 15s timeout"))
+            .unwrap()
+            .contains("timeout"));
+        assert_eq!(
+            refusal(&must(Some(2), "not logged")).as_deref(),
+            Some("not logged")
+        );
+        assert_eq!(refusal(&must(Some(0), "")), None);
+        // Without onFailure a failure lets the call go ahead, as in Claude Code.
+        assert_eq!(refusal(&ran(1, "", "socket gone")), None);
+    }
+
+    #[test]
+    fn the_shell_answers_hooks_with_claude_codes_bash_response() {
+        let output = json!({"stdout": "a\n", "stderr": "b", "exit_code": 3, "interrupted": false});
+        assert_eq!(
+            tool_response("developer__shell", "a\nb", Some(&output)),
+            json!({"stdout": "a\n", "stderr": "b", "interrupted": false, "isImage": false, "exit_code": 3})
+        );
+        assert_eq!(
+            tool_response("developer__write", "written", Some(&output)),
+            json!({"content": "written"})
+        );
+        assert_eq!(
+            tool_response("developer__shell", "ran", None),
+            json!({"content": "ran"})
+        );
+    }
+
+    #[test]
+    fn enforced_logging_replaces_the_settings_capture_hook_and_keeps_the_rest() {
+        let mut groups: HashMap<String, Vec<Group>> = serde_json::from_value(json!({
+            "PreToolUse": [
+                {"hooks": [{"type": "command", "command": "rabies capture-hook --source claude-code"}]},
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": "./lint.sh"}]}
+            ],
+            "PostToolUse": [{"hooks": [{"type": "command", "command": "'/opt/rabies' capture-hook"}]}]
+        }))
+        .unwrap();
+        enforce(&mut groups);
+        let commands = |event: &str| -> Vec<String> {
+            groups[event]
+                .iter()
+                .flat_map(|group| &group.hooks)
+                .filter_map(|action| action.command.clone())
+                .collect()
+        };
+        let pre = commands("PreToolUse");
+        assert_eq!(pre.len(), 2, "{pre:?}");
+        assert_eq!(pre[0], "./lint.sh");
+        assert!(pre[1].ends_with(" capture-hook") && !pre[1].contains("--source"));
+        assert_eq!(commands("PostToolUse").len(), 1);
+        assert_eq!(commands("PostToolUseFailure").len(), 1);
+    }
+
+    #[test]
+    fn enforced_logging_adds_the_capture_hook_everywhere() {
+        let _env = env_lock::lock_env([
+            ("RABIES_TMUX_LOGGING_ENFORCED", Some("true")),
+            ("GOOSE_TMUX_LOGGING_ENFORCED", None::<&str>),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = ClaudeHooks::load(dir.path()).expect("the capture hooks");
+        for event in ["PreToolUse", "PostToolUse", "PostToolUseFailure"] {
+            let action = hooks.groups[event]
+                .iter()
+                .flat_map(|group| &group.hooks)
+                .find(|action| {
+                    action
+                        .command
+                        .as_deref()
+                        .is_some_and(|command| command.ends_with(" capture-hook"))
+                })
+                .unwrap_or_else(|| panic!("{event}"));
+            assert_eq!(action.on_failure.as_deref(), Some("block"), "{event}");
         }
     }
 
@@ -594,36 +842,89 @@ mod tests {
         let compose = json!({"command": "docker compose down"});
         assert_eq!(
             hooks
-                .pre_tool_use("s", "developer__shell", &compose)
+                .pre_tool_use("s", "developer__shell", "t1", &compose)
                 .await
                 .as_deref(),
             Some("use just turbo-srv")
         );
         assert_eq!(
             hooks
-                .pre_tool_use("s", "developer__shell", &json!({"command": "ls"}))
+                .pre_tool_use("s", "developer__shell", "t2", &json!({"command": "ls"}))
                 .await,
             None
         );
         assert_eq!(
-            hooks.pre_tool_use("s", "developer__write", &compose).await,
+            hooks
+                .pre_tool_use("s", "developer__write", "t3", &compose)
+                .await,
             None
         );
 
         let write = json!({"path": "notes.md", "content": "x"});
+        let written = json!({"content": "written"});
         assert_eq!(
             hooks
-                .post_tool_use("s", "developer__write", &write, "written")
+                .post_tool_use("s", "developer__write", "t4", &write, written.clone())
                 .await,
             ["no em dashes"]
         );
         assert!(hooks
-            .post_tool_use("s", "developer__shell", &write, "ran")
+            .post_tool_use("s", "developer__shell", "t5", &write, written)
             .await
             .is_empty());
         // A hook past its timeout is stopped and says nothing.
         let started = std::time::Instant::now();
-        assert!(hooks.run("Stop", "", &json!({})).await.is_empty());
+        let stopped = hooks.run("Stop", "", &json!({})).await;
         assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].code, None);
+        assert!(feedback(&stopped[0]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_call_reaches_post_tool_use_failure_with_claude_codes_input() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().canonicalize().unwrap();
+        let seen = project.join("seen.json");
+        let hooks = ClaudeHooks {
+            project: project.clone(),
+            working_dir: project.clone(),
+            groups: serde_json::from_value(json!({
+                "PostToolUseFailure": [{"matcher": "Bash", "hooks": [
+                    {"type": "command", "command": format!("cat > '{}'; printf %s \"$RABIES_HOOK\" > '{}.env'; echo 'flaky test' >&2; exit 2", seen.display(), seen.display())}
+                ]}],
+                "PreToolUse": [{"hooks": [
+                    {"type": "command", "command": "exit 1", "onFailure": "block"},
+                ]}]
+            }))
+            .unwrap(),
+        };
+        let said = hooks
+            .post_tool_use_failure(
+                "s",
+                "developer__shell",
+                "t9",
+                &json!({"command": "false"}),
+                "Exit code 1\nboom",
+                Some(json!({"stdout": "", "stderr": "boom", "exit_code": 1})),
+            )
+            .await;
+        assert_eq!(said, ["flaky test"]);
+        let input: Value = serde_json::from_str(&std::fs::read_to_string(&seen).unwrap()).unwrap();
+        assert_eq!(input["hook_event_name"], "PostToolUseFailure");
+        assert_eq!(input["tool_name"], "Bash");
+        assert_eq!(input["tool_use_id"], "t9");
+        assert_eq!(input["error"], "Exit code 1\nboom");
+        assert_eq!(input["is_interrupt"], false);
+        assert_eq!(input["tool_response"]["stderr"], "boom");
+        // A hook can tell rabies ran it.
+        let env = std::fs::read_to_string(format!("{}.env", seen.display())).unwrap();
+        assert_eq!(env, "1");
+        // A hook that must succeed and exits 1 refuses every call.
+        assert!(hooks
+            .pre_tool_use("s", "developer__read", "t10", &json!({}))
+            .await
+            .unwrap()
+            .contains("must succeed"));
     }
 }

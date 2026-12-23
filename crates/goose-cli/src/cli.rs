@@ -88,6 +88,15 @@ pub const VERSION: &str = match option_env!("RABIES_VERSION") {
 pub struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
+
+    /// rabies: tmux logging enforced (see goose's `hooks::capture`).
+    #[arg(
+        long = "tmux-logging-enforced",
+        global = true,
+        help = "Submit every tool call to the capture at RT_CAPTURE_SOCKET, and run no shell command it hasn't acknowledged",
+        long_help = "Submit every tool call and its result to the capture process at RT_CAPTURE_SOCKET (default /run/rt/raw/capture.sock), and run no shell command it hasn't acknowledged. The run starts only once the capture acknowledges a first row. Also RABIES_TMUX_LOGGING_ENFORCED: true in the config file."
+    )]
+    tmux_logging_enforced: bool,
 }
 
 impl Cli {
@@ -1046,6 +1055,19 @@ enum Command {
         command: RecipeCommand,
     },
 
+    /// rabies: a Claude Code hook that submits a tool call to the capture
+    #[command(
+        name = "capture-hook",
+        about = "Submit a tool call to the capture at RT_CAPTURE_SOCKET, as a Claude Code hook",
+        long_about = "Reads a Claude Code hook's input on stdin (PreToolUse, PostToolUse or PostToolUseFailure) and submits it to the capture process at RT_CAPTURE_SOCKET, waiting for its acknowledgement. A shell command the capture doesn't acknowledge is refused (exit 2). --tmux-logging-enforced runs it on every tool call; Claude Code's settings can run it the same way."
+    )]
+    CaptureHook {
+        /// The row's `source`: by default `rabies` when rabies runs the hook, else
+        /// `claude-code`
+        #[arg(long)]
+        source: Option<String>,
+    },
+
     /// Skill utilities
     #[command(about = "Skill utilities")]
     Skills {
@@ -1351,6 +1373,7 @@ fn get_command_name(command: &Option<Command>) -> &'static str {
         Some(Command::Update { .. }) => "update",
         Some(Command::Recipe { .. }) => "recipe",
         Some(Command::Skills { .. }) => "skills",
+        Some(Command::CaptureHook { .. }) => "capture-hook",
         Some(Command::Plugin { .. }) => "plugin",
         Some(Command::Term { .. }) => "term",
         #[cfg(feature = "local-inference")]
@@ -2839,6 +2862,10 @@ pub async fn cli() -> anyhow::Result<()> {
     register_builtin_extensions(goose_mcp::BUILTIN_EXTENSIONS.clone());
 
     let cli = Cli::parse();
+    // rabies: the flag holds for this run and the sessions it starts, as the setting does.
+    if cli.tmux_logging_enforced {
+        std::env::set_var("RABIES_TMUX_LOGGING_ENFORCED", "true");
+    }
     // rabies: typed text wraps inside the prompt's side bar.
     cliclack::set_theme(crate::session::PromptTheme);
 
@@ -2958,6 +2985,7 @@ pub async fn cli() -> anyhow::Result<()> {
         }
         Some(Command::Recipe { command }) => handle_recipe_subcommand(command),
         Some(Command::Skills { command }) => handle_skills_subcommand(command).await,
+        Some(Command::CaptureHook { source }) => std::process::exit(run_capture_hook(source).await),
         Some(Command::Plugin { command }) => handle_plugin_subcommand(command).await,
         Some(Command::Term { command }) => handle_term_subcommand(command).await,
         #[cfg(feature = "local-inference")]
@@ -2980,9 +3008,54 @@ pub async fn cli() -> anyhow::Result<()> {
     }
 }
 
+/// rabies: `rabies capture-hook`, as `main` runs it before logging starts: a hook runs on
+/// every tool call, and a log file for each would bury the session's own.
+pub fn capture_hook() -> Option<i32> {
+    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("capture-hook")) {
+        return None;
+    }
+    let Some(Command::CaptureHook { source }) = Cli::parse().command else {
+        return None;
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    Some(runtime.block_on(run_capture_hook(source)))
+}
+
+async fn run_capture_hook(source: Option<String>) -> i32 {
+    use tokio::io::AsyncReadExt;
+    let mut input = String::new();
+    if let Err(error) = tokio::io::stdin().read_to_string(&mut input).await {
+        eprintln!("rabies capture-hook: could not read the hook's input: {error}");
+        return 2;
+    }
+    let source = source.unwrap_or_else(goose::hooks::capture::host);
+    let (code, said) = goose::hooks::capture::hook(&input, &source).await;
+    if !said.is_empty() {
+        eprintln!("{said}");
+    }
+    code
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_logging_flag_goes_anywhere_and_the_hook_takes_a_source() {
+        let cli = Cli::try_parse_from(["rabies", "--tmux-logging-enforced"]).unwrap();
+        assert!(cli.tmux_logging_enforced && cli.starts_interactive_session());
+        let cli =
+            Cli::try_parse_from(["rabies", "run", "-t", "hi", "--tmux-logging-enforced"]).unwrap();
+        assert!(cli.tmux_logging_enforced);
+        let cli =
+            Cli::try_parse_from(["rabies", "capture-hook", "--source", "claude-code"]).unwrap();
+        assert!(
+            matches!(cli.command, Some(Command::CaptureHook { source: Some(source) }) if source == "claude-code")
+        );
+    }
 
     #[test]
     fn completion_command_accepts_nushell_alias() {

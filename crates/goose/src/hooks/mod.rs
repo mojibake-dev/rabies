@@ -40,6 +40,7 @@ use tracing_futures::Instrument;
 
 use crate::plugins::discovery::{discover_enabled_plugins, DiscoveredPlugin};
 
+pub mod capture;
 pub mod claude;
 
 /// Default per-hook timeout when the plugin does not specify one.

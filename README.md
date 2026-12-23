@@ -248,10 +248,40 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   repository brings. `SessionStart` runs at the start and again after each
   compaction (`source: compact`), and what it gives goes in the system prompt;
   `PreToolUse` can refuse a call, with its reason for the model; `PostToolUse`
-  speaks to the model beside the tool's result. The shell, write and edit reach them
-  as Claude Code's `Bash`, `Write` and `Edit`, with Claude Code's input, and each
-  command gets `CLAUDE_PROJECT_DIR`. A hook's `"ask"` refuses the call, saying it
-  wants your approval, since nothing there can ask you.
+  speaks to the model beside the tool's result, and `PostToolUseFailure` beside a
+  failed one's, a shell command that exited non-zero among them. The shell, write
+  and edit reach them as Claude Code's `Bash`, `Write` and `Edit`, with Claude Code's
+  input: the shell's result comes as `stdout`, `stderr` and `exit_code`, and a
+  failure's `error` starts `Exit code N`. Each command gets `CLAUDE_PROJECT_DIR`. A
+  hook's `"ask"` refuses the call, saying it wants your approval, since nothing there
+  can ask you. Each command gets `RABIES_HOOK=1` too, so a hook can tell rabies from
+  Claude Code. A hook that can't start, times out or exits other than 0 or 2 lets the
+  call go ahead, as in Claude Code, unless it says `"onFailure": "block"`.
+- **tmux logging enforced.** A capture of the terminal (tmux `pipe-pane`, `script`)
+  sees only what the screen shows, and a command's full output reaches rabies
+  through a pipe. `rabies --tmux-logging-enforced` (or
+  `RABIES_TMUX_LOGGING_ENFORCED: true` in the config file) submits every tool call
+  and its result to a capture process, and runs no shell command it hasn't
+  acknowledged:
+  - The capture listens on the unix socket `RT_CAPTURE_SOCKET` (default
+    `/run/rt/raw/capture.sock`) and answers each line, a JSON row, with `OK`
+    within five seconds. A row is `{"source", "kind", "ts", "session", "data"}`:
+    a shell command's `tool_call` holds `cmd` and `cwd`, its `tool_result` `cmd`,
+    `rc` and the whole of `stdout` and `stderr`; another tool's rows are capped at
+    64 KiB.
+  - The run starts only once the capture acknowledges a first row (`enforced from
+    here`); otherwise it stops and names the socket. A shell command whose row isn't
+    acknowledged doesn't run, and the model is told why. A result that isn't is
+    told to the model, since the command already ran. Another tool's call goes
+    ahead.
+  - It is a Claude Code hook: `rabies capture-hook` on `PreToolUse`, `PostToolUse`
+    and `PostToolUseFailure` with `"onFailure": "block"`, in every session of the
+    run, subagents included, whatever `disableAllHooks` says, in place of any
+    `capture-hook` in the settings, so a call is logged once. Claude Code on the
+    same machine logs to the same capture by running `rabies capture-hook` from its
+    settings; a row's `source` says which agent ran it, as rabies sets
+    `RABIES_HOOK=1` for the hooks it runs.
+  - The sessions' files go where `XDG_DATA_HOME` points, a tmpfs if you like.
 - **`orchestrate`.** This subagent tool runs a fixed pipeline. Stages run in order,
   and the subagents within a stage run in parallel. Each stage gets the outputs of
   the stage before it. No model turn decides what runs next, and the parent hears

@@ -65,9 +65,10 @@ pub(crate) async fn fire_pre_tool_hooks(
     (!denials.content.is_empty()).then_some(denials)
 }
 
-/// rabies: Claude Code's PostToolUse hooks for the calls these effects answer, before
-/// the answers are kept: what the hooks tell the model joins the tool's result, as Claude
-/// Code shows it beside the result.
+/// rabies: Claude Code's PostToolUse hooks for the calls these effects answer, and its
+/// PostToolUseFailure hooks for those that failed, before the answers are kept: what the
+/// hooks tell the model joins the tool's result, as Claude Code shows it beside the
+/// result.
 pub(crate) async fn fire_claude_post_tool_hooks(
     tool_snapshot: &StdMutex<Option<Arc<ToolSnapshot>>>,
     session: &Session,
@@ -103,24 +104,58 @@ pub(crate) async fn fire_claude_post_tool_hooks(
             if call.name == FINAL_OUTPUT_TOOL_NAME {
                 continue;
             }
-            let Ok(result) = &mut response.tool_result else {
-                continue;
-            };
-            if result.is_error == Some(true) {
-                continue;
-            }
             let arguments = call
                 .arguments
                 .clone()
                 .map(serde_json::Value::Object)
                 .unwrap_or_else(|| serde_json::json!({}));
-            for said in hooks
-                .post_tool_use(&session.id, &call.name, &arguments, &text)
-                .await
-            {
+            let result = match &mut response.tool_result {
+                Ok(result) => result,
+                // A call that threw has no result to add to; its hooks still run.
+                Err(error) => {
+                    hooks
+                        .post_tool_use_failure(
+                            &session.id,
+                            &call.name,
+                            &response.id,
+                            &arguments,
+                            &error.message,
+                            None,
+                        )
+                        .await;
+                    continue;
+                }
+            };
+            let structured = result.structured_content.as_ref();
+            let streams = crate::hooks::claude::tool_response(&call.name, &text, structured);
+            let (event, said) = if result.is_error == Some(true) {
+                // Claude Code's text for a failed Bash call: `Exit code N`, then the output.
+                let error = match structured.and_then(|output| output["exit_code"].as_i64()) {
+                    Some(code) => format!("Exit code {code}\n{text}"),
+                    None => text.clone(),
+                };
+                let streams = streams.get("stdout").is_some().then_some(streams);
+                let said = hooks
+                    .post_tool_use_failure(
+                        &session.id,
+                        &call.name,
+                        &response.id,
+                        &arguments,
+                        &error,
+                        streams,
+                    )
+                    .await;
+                ("PostToolUseFailure", said)
+            } else {
+                let said = hooks
+                    .post_tool_use(&session.id, &call.name, &response.id, &arguments, streams)
+                    .await;
+                ("PostToolUse", said)
+            };
+            for said in said {
                 result
                     .content
-                    .push(ContentBlock::text(format!("PostToolUse hook: {said}")));
+                    .push(ContentBlock::text(format!("{event} hook: {said}")));
             }
         }
     }
@@ -212,13 +247,11 @@ async fn check_pre_tool_hooks(
     if let Some(hooks) = ClaudeHooks::load(working_dir) {
         let arguments = tool_input.clone().unwrap_or_else(|| serde_json::json!({}));
         if let Some(reason) = hooks
-            .pre_tool_use(session_id, &tool_call.name, &arguments)
+            .pre_tool_use(session_id, &tool_call.name, &request.id, &arguments)
             .await
         {
             return Some(HookDenial {
-                message: format!(
-                    "A PreToolUse hook in Claude Code's settings refused this call: {reason}"
-                ),
+                message: format!("A PreToolUse hook refused this call: {reason}"),
                 error_type: "hook_denied",
             });
         }

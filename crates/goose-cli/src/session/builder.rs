@@ -712,6 +712,15 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
     )
     .await;
 
+    // rabies: with tmux logging enforced, the run starts only once the capture takes a
+    // first row (see goose's `hooks::capture`).
+    if goose::hooks::capture::enforced() {
+        if let Err(error) = goose::hooks::capture::start(&session_id).await {
+            output::render_error(&format!("{error:#}"));
+            process::exit(1);
+        }
+    }
+
     if session_config.container.is_some() {
         session_manager
             .update(&session_id)

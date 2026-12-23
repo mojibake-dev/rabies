@@ -38,6 +38,11 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     enable_windows_vt_processing();
 
+    // rabies: a hook on every tool call, run before logging starts (see cli.rs).
+    if let Some(code) = goose_cli::cli::capture_hook() {
+        std::process::exit(code);
+    }
+
     // rabies: an interactive session runs under the session host (src/host.rs).
     #[cfg(unix)]
     if let Some(code) = goose_cli::host::host_interactive_session() {
