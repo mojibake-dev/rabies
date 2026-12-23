@@ -404,20 +404,30 @@ impl ToolInspector for PermissionInspector {
             if let Ok(tool_call) = &request.tool_call {
                 let tool_name = &tool_call.name;
 
+                // rabies: auto mode asks only what Claude Code's `bypassPermissions` still
+                // asks (<https://code.claude.com/docs/en/permission-modes>): the user's own
+                // ask list and what wrecks a machine. Everything else it runs.
+                let auto = goose_mode == GooseMode::Auto;
                 // rabies: a shell command that asks to write outside the sandbox asks the
-                // user in every mode, auto too, where the sandbox is all that stands; plan
-                // mode writes nothing. See `sandbox`.
-                let writes = if tool_name == "shell" {
-                    crate::agents::platform_extensions::developer::sandbox::writes_to_ask(
-                        tool_call.arguments.as_ref(),
-                    )
-                } else {
-                    Vec::new()
+                // user; auto mode asks only when it opens the whole sandbox, and plan mode
+                // writes nothing. See `sandbox`.
+                let writes = match tool_name.as_ref() {
+                    "shell" if auto => {
+                        crate::agents::platform_extensions::developer::sandbox::opens_wide(
+                            tool_call.arguments.as_ref(),
+                        )
+                    }
+                    "shell" => {
+                        crate::agents::platform_extensions::developer::sandbox::writes_to_ask(
+                            tool_call.arguments.as_ref(),
+                        )
+                    }
+                    _ => Vec::new(),
                 };
                 // rabies: the file tools run without a sandbox, so a change to what
-                // configures the shell, git, ssh or an agent asks in every mode, auto
-                // too, as a shell write outside the sandbox does. See `sandbox`.
-                let unasked_write = if matches!(tool_name.as_ref(), "write" | "edit") {
+                // configures the shell, git, ssh or an agent asks, as a shell write outside
+                // the sandbox does; auto mode runs it. See `sandbox`.
+                let unasked_write = if !auto && matches!(tool_name.as_ref(), "write" | "edit") {
                     let path = tool_call
                         .arguments
                         .as_ref()
@@ -439,9 +449,10 @@ impl ToolInspector for PermissionInspector {
                     None
                 };
                 // rabies: a step that can't be undone, or a command on the user's list,
-                // asks in every mode, auto too; plan mode refuses the first, since nothing
-                // changes before a plan is approved. See `command_rules`.
-                let command_asks = if tool_name == "shell" {
+                // asks; auto mode runs the steps that only throw work away, and plan mode
+                // refuses every step that can't be undone, since nothing changes before a
+                // plan is approved. See `command_rules`.
+                let mut command_asks = if tool_name == "shell" {
                     command_rules::asks(
                         tool_call.arguments.as_ref(),
                         &command_rules::ask_commands(),
@@ -449,6 +460,10 @@ impl ToolInspector for PermissionInspector {
                 } else {
                     command_rules::Asks::default()
                 };
+                let loses_work = !command_asks.work.is_empty();
+                if auto {
+                    command_asks.work.clear();
+                }
                 // rabies: a shell command that asks to run outside the sandbox asks the user
                 // in every mode, as Claude Code's `dangerouslyDisableSandbox` does; plan mode
                 // refuses it.
@@ -464,7 +479,9 @@ impl ToolInspector for PermissionInspector {
                     _ if !writes.is_empty() && goose_mode == GooseMode::Plan => {
                         InspectionAction::Deny
                     }
-                    _ if !command_asks.irreversible.is_empty() && goose_mode == GooseMode::Plan => {
+                    _ if (!command_asks.irreversible.is_empty() || loses_work)
+                        && goose_mode == GooseMode::Plan =>
+                    {
                         InspectionAction::Deny
                     }
                     _ if !writes.is_empty() => InspectionAction::RequireApproval(Some(format!(
@@ -484,7 +501,8 @@ impl ToolInspector for PermissionInspector {
                         InspectionAction::RequireApproval(Some(command_asks.reason()))
                     }
                     GooseMode::Plan => plan_mode_action(tool_name, self.trust(tool_name)),
-                    // These two ask in every mode, so they come before auto's allow.
+                    // Entering plan mode asks in every mode, so it comes before auto's
+                    // allow; auto mode never sets `unasked_write`.
                     _ if tool_name
                         == crate::agents::platform_extensions::plan::ENTER_PLAN_TOOL_NAME =>
                     {
@@ -533,12 +551,12 @@ impl ToolInspector for PermissionInspector {
 
                 let reason = match &action {
                     _ if !command_asks.is_empty() => {
-                        "A step that can't be undone, or one the user listed, asks in every mode"
+                        "A step that can't be undone, or one the user listed, asks first"
                             .to_string()
                     }
                     _ if unasked_write.is_some() => {
-                        "A change to what configures the shell, git, ssh or an agent asks in \
-                         every mode"
+                        "A change to what configures the shell, git, ssh or an agent asks \
+                         outside auto mode"
                             .to_string()
                     }
                     _ if goose_mode == GooseMode::Plan => {
@@ -768,7 +786,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writing_outside_the_sandbox_asks_in_every_mode_and_plan_mode_refuses() {
+    async fn writing_outside_the_sandbox_asks_outside_auto_mode_and_plan_mode_refuses() {
         let session_manager = Arc::new(crate::session::SessionManager::new(
             tempfile::tempdir().unwrap().keep(),
         ));
@@ -797,17 +815,47 @@ mod tests {
         let outside = serde_json::json!(["~/.aws"]);
         // Asked about where it really is.
         let home = dirs::home_dir().unwrap();
-        let aws = home.canonicalize().unwrap_or(home).join(".aws");
-        assert_eq!(
-            action(shell(outside.clone()), GooseMode::Auto).await,
+        let home = home.canonicalize().unwrap_or(home);
+        let aws = home.join(".aws");
+        let asked = |place: &std::path::Path| {
             InspectionAction::RequireApproval(Some(format!(
                 "This command asks to write outside the sandbox, to {}",
-                aws.display()
+                place.display()
             )))
-        );
+        };
+        for mode in [GooseMode::Approve, GooseMode::SmartApprove] {
+            assert_eq!(
+                action(shell(outside.clone()), mode).await,
+                asked(&aws),
+                "{mode:?}"
+            );
+        }
         assert_eq!(
-            action(shell(outside), GooseMode::Plan).await,
+            action(shell(outside.clone()), GooseMode::Plan).await,
             InspectionAction::Deny
+        );
+        // Auto mode runs it, as Claude Code's bypassPermissions does, unless it opens the
+        // whole sandbox: the root, the home folder or a folder above it.
+        assert_eq!(
+            action(shell(outside), GooseMode::Auto).await,
+            InspectionAction::Allow
+        );
+        for wide in [
+            std::path::PathBuf::from("/"),
+            home.clone(),
+            home.parent().unwrap().to_path_buf(),
+        ] {
+            let named = serde_json::json!([wide.display().to_string()]);
+            assert_eq!(
+                action(shell(named), GooseMode::Auto).await,
+                asked(&wide),
+                "{}",
+                wide.display()
+            );
+        }
+        assert_eq!(
+            action(shell(serde_json::json!(["~"])), GooseMode::Auto).await,
+            asked(&home)
         );
         // A cache is writable already, and nothing named is nothing to ask about.
         assert_eq!(
@@ -906,12 +954,35 @@ mod tests {
             action("ls -la", GooseMode::Auto).await,
             InspectionAction::Allow
         );
+        // A step that only throws work away runs in auto mode, asks in the others, and
+        // plan mode refuses it.
+        let reset = "git -C wt reset -q --hard HEAD~1";
+        assert_eq!(
+            action(reset, GooseMode::Auto).await,
+            InspectionAction::Allow
+        );
+        for mode in [GooseMode::Approve, GooseMode::SmartApprove] {
+            assert_eq!(
+                action(reset, mode).await,
+                InspectionAction::RequireApproval(Some(
+                    "This runs `git -C wt reset -q --hard HEAD~1`, which can't be undone"
+                        .to_string()
+                )),
+                "{mode:?}"
+            );
+        }
+        assert_eq!(action(reset, GooseMode::Plan).await, InspectionAction::Deny);
+        // A local machine-wrecking step still asks in auto mode.
+        assert!(matches!(
+            action("mkfs.ext4 /dev/sdb1", GooseMode::Auto).await,
+            InspectionAction::RequireApproval(Some(reason)) if reason.contains("can't be undone")
+        ));
     }
 
-    /// Asking to plan and changing what configures the shell or an agent ask in auto mode
-    /// too, where nothing else does: they must not fall to auto's allow.
+    /// Asking to plan asks in auto mode too: it must not fall to auto's allow. Changing
+    /// what configures the shell or an agent asks only outside auto mode.
     #[tokio::test]
-    async fn plan_entry_and_protected_writes_ask_in_auto_mode() {
+    async fn plan_entry_asks_in_auto_mode_and_protected_writes_only_outside_it() {
         let session_manager = Arc::new(crate::session::SessionManager::new(
             tempfile::tempdir().unwrap().keep(),
         ));
@@ -923,22 +994,18 @@ mod tests {
             metadata: None,
             tool_meta: None,
         };
-        let action = |request: ToolRequest| {
+        let action_in = |request: ToolRequest, mode| {
             let inspector = &inspector;
             async move {
                 inspector
-                    .inspect(
-                        goose_test_support::TEST_SESSION_ID,
-                        &[request],
-                        &[],
-                        GooseMode::Auto,
-                    )
+                    .inspect(goose_test_support::TEST_SESSION_ID, &[request], &[], mode)
                     .await
                     .unwrap()
                     .remove(0)
                     .action
             }
         };
+        let action = |request: ToolRequest| action_in(request, GooseMode::Auto);
         let enter = request(
             crate::agents::platform_extensions::plan::ENTER_PLAN_TOOL_NAME,
             object!({}),
@@ -951,10 +1018,17 @@ mod tests {
             return;
         };
         let rc = home.join(".bashrc").display().to_string();
-        assert!(matches!(
-            action(request("write", object!({"path": rc, "content": "x"}))).await,
-            InspectionAction::RequireApproval(Some(_))
-        ));
+        let write_rc = || request("write", object!({"path": rc.clone(), "content": "x"}));
+        assert_eq!(action(write_rc()).await, InspectionAction::Allow);
+        for mode in [GooseMode::Approve, GooseMode::SmartApprove] {
+            assert!(
+                matches!(
+                    action_in(write_rc(), mode).await,
+                    InspectionAction::RequireApproval(Some(_))
+                ),
+                "{mode:?}"
+            );
+        }
         let ordinary = std::env::temp_dir().join("notes.md").display().to_string();
         assert_eq!(
             action(request(

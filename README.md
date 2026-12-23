@@ -106,18 +106,20 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     [sandbox-runtime](https://github.com/anthropics/sandbox-runtime), the sandbox
     Claude Code runs commands in.
   - A command that needs to write elsewhere, such as `aws sso login` into `~/.aws`,
-    asks you, in every mode. The agent names the directory in the shell's `writable`
-    after the sandbox refuses the write, and you allow it once, allow it for good
-    (it joins `RABIES_SHELL_SANDBOX_WRITABLE` in the config file), or refuse. Auto
-    mode asks nothing else, so it asks this: there the sandbox is all that stands
-    between a command and your keys. Claude Code asks the same way before it runs a
-    refused command [outside its
-    sandbox](https://code.claude.com/docs/en/sandbox-reference.md), where the whole
-    command leaves the sandbox; here only that directory opens. You're asked about
-    where a directory really is: a symlink named `build` that points at `~/.ssh` is
-    asked about as `~/.ssh`, and a relative directory that leads outside the working
-    directory is refused. Plan mode refuses, and a headless run refuses too, since
-    nobody is there to ask.
+    asks you in `approve` and `smart_approve`. The agent names the directory in the
+    shell's `writable` after the sandbox refuses the write, and you allow it once,
+    allow it for good (it joins `RABIES_SHELL_SANDBOX_WRITABLE` in the config file),
+    or refuse. Claude Code asks the same way before it runs a refused command
+    [outside its sandbox](https://code.claude.com/docs/en/sandbox-reference.md),
+    where the whole command leaves the sandbox; here only that directory opens.
+    You're asked about where a directory really is: a symlink named `build` that
+    points at `~/.ssh` is asked about as `~/.ssh`, and a relative directory that
+    leads outside the working directory is refused. Auto mode runs it without
+    asking, as Claude Code's
+    [`bypassPermissions`](https://code.claude.com/docs/en/permission-modes) does,
+    unless it opens `/`, your home folder or a folder above it, which would leave
+    nothing of the sandbox; that asks in every mode. Plan mode refuses, and a
+    headless run refuses what would ask, since nobody is there to ask.
   - In plan mode there is no writing, and the shell reaches the network, whichever
     mode the session came from, so the agent can read what a plan rests on (docs,
     source, an issue tracker, a results page) with the tools it would use after
@@ -158,13 +160,21 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     Sockets with no path ([abstract sockets](https://man7.org/linux/man-pages/man7/unix.7.html))
     belong to the network namespace, so plan mode bound for approval reaches none
     and the workspace policy reaches them as you do.
-- **Commands that ask first, in every mode.** The sandbox keeps a command to the
-  working tree, but it can't see into another machine, so some commands ask in auto
-  mode too, and plan mode refuses the ones that can't be undone:
-  - A built-in list of steps that can't be undone: formatting, partitioning or
+- **Commands that ask first.** The sandbox keeps a command to the working tree, but
+  it can't see into another machine, so some commands ask, and plan mode refuses the
+  ones that can't be undone. Auto mode asks only what Claude Code's
+  [`bypassPermissions`](https://code.claude.com/docs/en/permission-modes) still asks,
+  your own rules and removals of critical paths, so it runs a step that only throws
+  work away. People accept 93% of the prompts Claude Code shows
+  ([Anthropic](https://www.anthropic.com/engineering/claude-code-auto-mode)), and a
+  question in auto mode stops the work until you come back to it.
+  - A built-in list of steps that can't be undone. Formatting, partitioning or
     writing over a disk, destroying a pool, volume or dataset, changing an encrypted
-    volume's keys, firmware boot entries and keys, and discarding work git can't
-    bring back. Their listing and dry-run forms don't ask.
+    volume's keys, firmware boot entries and keys, and a forced delete over ssh of
+    `/`, a folder just under it or the home folder ask in every mode. Discarding
+    work git can't bring back (`reset --hard`, `clean -f`, `push --force`) and any
+    other forced delete over ssh ask in `approve` and `smart_approve`; auto mode
+    runs them. Their listing and dry-run forms don't ask.
   - Your own list, `RABIES_ASK_COMMANDS` in the config file: command names, such as
     `ssh`, or `ssh:db1` to ask only when an argument holds `db1`.
   - A rule holds for each command in a line (`a && b`, `$(…)`) and looks through
@@ -176,7 +186,8 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   - A command that asks to run outside the sandbox (the shell's `unsandboxed`), as
     Claude Code's `dangerouslyDisableSandbox` does: for a write the sandbox refuses
     by name, such as `.gitmodules` in a new worktree, which `writable` can't allow.
-    The question starts on No and offers no "always allow"; plan mode refuses it.
+    It opens the whole sandbox, so it asks in every mode, auto too. The question
+    starts on No and offers no "always allow"; plan mode refuses it.
 - **`/goal`.** `/goal <condition>` keeps the agent working across turns. After each
   turn, a separate evaluator judges the condition met, not met or impossible. The
   evaluator is a model call with no tools that sees only the transcript.

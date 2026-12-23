@@ -1,9 +1,16 @@
-//! rabies: shell commands that ask first in every mode, auto too. Two lists name them:
-//! the user's (`RABIES_ASK_COMMANDS`, such as `ssh` or `ssh:db1` for one host) and a
-//! built-in one of steps that can't be undone, such as formatting a filesystem or writing
-//! over a raw device. The sandbox keeps a local command to the working tree, but it can't
-//! see into another machine: `ssh host '…'` runs there with nothing between it and the
-//! disk, so a listed step asks wherever it runs.
+//! rabies: shell commands that ask first. Two lists name them: the user's
+//! (`RABIES_ASK_COMMANDS`, such as `ssh` or `ssh:db1` for one host) and a built-in one of
+//! steps that can't be undone, such as formatting a filesystem or writing over a raw
+//! device. The sandbox keeps a local command to the working tree, but it can't see into
+//! another machine: `ssh host '…'` runs there with nothing between it and the disk, so a
+//! listed step asks wherever it runs.
+//!
+//! The user's list and the steps that wreck a machine ask in every mode. The steps that
+//! only throw work away (git's, and a forced delete over ssh) run in auto mode without
+//! asking, as Claude Code's `bypassPermissions` runs everything but explicit ask rules
+//! and removals of critical paths
+//! (<https://code.claude.com/docs/en/permission-modes>); a forced delete of one of those
+//! over ssh still asks.
 //!
 //! A command is parsed, not searched: the bash grammar Codex CLI uses for the same check
 //! (tree-sitter-bash, <https://github.com/tree-sitter/tree-sitter-bash>; Codex's
@@ -39,23 +46,26 @@ pub fn ask_commands() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// What a shell call must ask first: the built-in list's reasons (`irreversible`) and the
+/// What a shell call must ask first: the built-in list's reasons, those that wreck a
+/// machine (`irreversible`) and those that only throw work away (`work`), and the
 /// user's (`listed`), each empty when nothing matched.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Asks {
     pub irreversible: Vec<String>,
+    pub work: Vec<String>,
     pub listed: Vec<String>,
 }
 
 impl Asks {
     pub fn is_empty(&self) -> bool {
-        self.irreversible.is_empty() && self.listed.is_empty()
+        self.irreversible.is_empty() && self.work.is_empty() && self.listed.is_empty()
     }
 
     /// The question's text: every reason, the built-in ones first.
     pub fn reason(&self) -> String {
         self.irreversible
             .iter()
+            .chain(&self.work)
             .chain(&self.listed)
             .cloned()
             .collect::<Vec<_>>()
@@ -84,7 +94,7 @@ pub fn asks_for(script: &str, rules: &[String]) -> Asks {
         push_once(&mut asks.irreversible, reason);
     }
     for command in &found.commands {
-        if irreversible(command) {
+        if let Some(loss) = irreversible(command) {
             let shown = crate::utils::safe_truncate(
                 &std::iter::once(command.name.as_str())
                     .chain(command.args.iter().map(String::as_str))
@@ -97,7 +107,11 @@ pub fn asks_for(script: &str, rules: &[String]) -> Asks {
             } else {
                 format!("This runs `{shown}`, which can't be undone")
             };
-            push_once(&mut asks.irreversible, reason);
+            let reasons = match loss {
+                Loss::Machine => &mut asks.irreversible,
+                Loss::Work => &mut asks.work,
+            };
+            push_once(reasons, reason);
         }
         if let Some((name, text)) = listed(command, rules) {
             let with = text
@@ -405,14 +419,24 @@ fn listed<'a>(command: &Command, rules: &'a [String]) -> Option<(&'a str, Option
 
 /// A step that can't be undone: the command's name, a pattern its arguments must hold
 /// (none: any), a pattern that exempts it (its listing or dry-run form), whether it asks
-/// only on another machine (where the sandbox doesn't reach). Each is a class that reads
-/// the same on more than one system, and none of it is ever shown to the model: a
-/// question names only the command.
+/// only on another machine (where the sandbox doesn't reach), and what it loses. Each is
+/// a class that reads the same on more than one system, and none of it is ever shown to
+/// the model: a question names only the command.
 struct Rule {
     name: &'static str,
     when: Option<&'static str>,
     unless: Option<&'static str>,
     remote_only: bool,
+    loses: Loss,
+}
+
+/// What a step that can't be undone loses: the machine (a disk, a pool, the boot chain,
+/// a critical path), which asks in every mode, or work (uncommitted changes, a remote's
+/// history, files deleted over ssh), which auto mode runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Loss {
+    Machine,
+    Work,
 }
 
 const fn rule(
@@ -425,6 +449,7 @@ const fn rule(
         when,
         unless,
         remote_only: false,
+        loses: Loss::Machine,
     }
 }
 
@@ -434,6 +459,7 @@ struct Compiled {
     when: Option<Regex>,
     unless: Option<Regex>,
     remote_only: bool,
+    loses: Loss,
 }
 
 static IRREVERSIBLE: LazyLock<Vec<Compiled>> = LazyLock::new(|| {
@@ -563,19 +589,24 @@ static IRREVERSIBLE: LazyLock<Vec<Compiled>> = LazyLock::new(|| {
         ),
         // Work git can't bring back: uncommitted changes, untracked files, a remote's
         // history.
-        rule(
-            "git",
-            Some(
-                r"(^|\s)(reset(\s.*)?\s--hard|clean(\s.*)?\s(-\w*f\w*|--force)|push(\s.*)?\s(-\w*f\w*|--force|--mirror))(\s|$)",
-            ),
-            Some(r"(^|\s)clean(\s.*)?\s(-\w*n\w*|--dry-run)(\s|$)"),
-        ),
-        // Deleting by force, where the sandbox doesn't reach.
+        Rule {
+            loses: Loss::Work,
+            ..rule(
+                "git",
+                Some(
+                    r"(^|\s)(reset(\s.*)?\s--hard|clean(\s.*)?\s(-\w*f\w*|--force)|push(\s.*)?\s(-\w*f\w*|--force|--mirror))(\s|$)",
+                ),
+                Some(r"(^|\s)clean(\s.*)?\s(-\w*n\w*|--dry-run)(\s|$)"),
+            )
+        },
+        // Deleting by force, where the sandbox doesn't reach; a critical path loses the
+        // machine (see `critical_path`).
         Rule {
             name: "rm",
             when: Some(r"(^|\s)(-\w*[rRf]\w*|--recursive|--force)(\s|$)"),
             unless: None,
             remote_only: true,
+            loses: Loss::Work,
         },
     ];
     RULES
@@ -585,12 +616,13 @@ static IRREVERSIBLE: LazyLock<Vec<Compiled>> = LazyLock::new(|| {
             when: rule.when.map(|when| Regex::new(when).unwrap()),
             unless: rule.unless.map(|unless| Regex::new(unless).unwrap()),
             remote_only: rule.remote_only,
+            loses: rule.loses,
         })
         .collect()
 });
 
-/// Whether `command` is on the built-in list.
-fn irreversible(command: &Command) -> bool {
+/// Whether `command` is on the built-in list, and what it loses.
+fn irreversible(command: &Command) -> Option<Loss> {
     // A copy onto a device: `dd of=`, or `tee` with a device among its files.
     let onto_device = match command.name.as_str() {
         "dd" => command
@@ -601,18 +633,47 @@ fn irreversible(command: &Command) -> bool {
         _ => false,
     };
     if onto_device {
-        return true;
+        return Some(Loss::Machine);
     }
     let args = command.args.join(" ");
-    IRREVERSIBLE.iter().any(|rule| {
-        rule.name.is_match(&command.name)
-            && (command.remote || !rule.remote_only)
-            && rule.when.as_ref().is_none_or(|when| when.is_match(&args))
-            && !rule
-                .unless
-                .as_ref()
-                .is_some_and(|unless| unless.is_match(&args))
-    })
+    let loses = IRREVERSIBLE
+        .iter()
+        .find(|rule| {
+            rule.name.is_match(&command.name)
+                && (command.remote || !rule.remote_only)
+                && rule.when.as_ref().is_none_or(|when| when.is_match(&args))
+                && !rule
+                    .unless
+                    .as_ref()
+                    .is_some_and(|unless| unless.is_match(&args))
+        })?
+        .loses;
+    if command.name == "rm" && command.args.iter().any(|arg| critical_path(arg)) {
+        return Some(Loss::Machine);
+    }
+    Some(loses)
+}
+
+/// Whether a forced delete of `arg` takes a machine with it: the root, a folder just
+/// under it (`/etc`, `/home`), or the home folder, which is where a command over ssh
+/// starts, so `.` and `*` are it too. Claude Code's `bypassPermissions` still asks before
+/// removing such paths (<https://code.claude.com/docs/en/permission-modes>).
+fn critical_path(arg: &str) -> bool {
+    if arg.starts_with('-') {
+        return false;
+    }
+    let mut path = arg;
+    while let Some(shorter) = path
+        .strip_suffix("/*")
+        .or_else(|| path.strip_suffix('*'))
+        .or_else(|| path.strip_suffix('/'))
+    {
+        path = shorter;
+    }
+    matches!(path, "" | "." | ".." | "~" | "$HOME" | "${HOME}")
+        || path
+            .strip_prefix('/')
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
 #[cfg(test)]
@@ -772,13 +833,48 @@ mod tests {
     #[test]
     fn deleting_by_force_asks_only_on_another_machine() {
         assert!(asks("rm -rf build").is_empty());
-        assert!(asks("ssh host rm -rf /var/db/app")
+        let found = asks("ssh host rm -rf /var/db/app");
+        assert!(found
             .reason()
             .starts_with("Over ssh, this runs `rm -rf /var/db/app`"));
+        assert_eq!((found.irreversible.len(), found.work.len()), (0, 1));
     }
 
     #[test]
-    fn git_steps_that_lose_work_ask() {
+    fn a_forced_delete_of_a_critical_path_over_ssh_loses_the_machine() {
+        for script in [
+            "ssh host rm -rf /",
+            "ssh host 'rm -rf /*'",
+            "ssh host rm -rf /etc/",
+            "ssh host 'rm -rf ~'",
+            "ssh host 'rm -rf $HOME/'",
+            "ssh host 'rm -rf .'",
+            "ssh host 'rm -rf *'",
+            "ssh host 'cd /srv && rm -rf build /home'",
+        ] {
+            let found = asks(script);
+            assert_eq!(
+                (found.irreversible.len(), found.work.len()),
+                (1, 0),
+                "{script}: {found:?}"
+            );
+        }
+        for script in [
+            "ssh host rm -rf /var/db/app",
+            "ssh host 'rm -rf ~/build'",
+            "ssh host 'rm -rf ./build/*'",
+        ] {
+            let found = asks(script);
+            assert_eq!(
+                (found.irreversible.len(), found.work.len()),
+                (0, 1),
+                "{script}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_steps_that_lose_work_ask_as_work() {
         for script in [
             "git reset --hard origin/main",
             "git clean -fdx",
@@ -786,7 +882,10 @@ mod tests {
             "git push -f origin main",
             "git -C repo reset --hard",
         ] {
-            assert!(asks(script).reason().contains("`git "), "{script}");
+            let found = asks(script);
+            assert!(found.reason().contains("`git "), "{script}");
+            assert!(found.irreversible.is_empty(), "{script}: {found:?}");
+            assert_eq!(found.work.len(), 1, "{script}: {found:?}");
         }
     }
 

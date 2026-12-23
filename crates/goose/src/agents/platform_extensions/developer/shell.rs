@@ -203,7 +203,7 @@ pub struct ShellParams {
     /// Directories outside the working directory that this command must write to, such
     /// as a CLI's login cache (`~/.aws` for `aws sso login`). Name them only after the
     /// sandbox refused a write the command needs ("Operation not permitted"), as narrowly
-    /// as works. The user is asked, and may allow a directory for good.
+    /// as works. The user may be asked, and may allow a directory for good.
     #[serde(default)]
     pub writable: Vec<String>,
     /// rabies: run this one command outside the sandbox, as Claude Code's
@@ -489,7 +489,7 @@ impl ShellTool {
                 rendered.push_str(
                     "\n\nThe shell's sandbox may have refused a write. If this command must \
                      write outside the working directory (a login or credential cache, say), run \
-                     it again with `writable` naming that directory; the user is asked. If it \
+                     it again with `writable` naming that directory; the user may be asked. If it \
                      must write a file the sandbox protects by name, such as `.gitmodules`, a \
                      shell start-up file or git hooks, run it again with `unsandboxed`; the \
                      user is asked, and it runs outside the sandbox.",

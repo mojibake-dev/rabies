@@ -8,12 +8,14 @@
 //!   working directory that is the home folder or `/` is not made writable: that would
 //!   open every dotfile under it.
 //!   A command that needs to write elsewhere, such as `aws sso login` into `~/.aws`,
-//!   names the directories in the shell's `writable`, and the user is asked in every
-//!   mode: auto mode asks nothing else, so the sandbox is all that stands there. The
-//!   user can allow a directory for good, which adds it to
+//!   names the directories in the shell's `writable`, and the user is asked, outside
+//!   auto mode. The user can allow a directory for good, which adds it to
 //!   `GOOSE_SHELL_SANDBOX_WRITABLE` in the config file. Claude Code asks the same way
 //!   before it runs a refused command outside its sandbox, but there the whole command
-//!   leaves the sandbox (<https://code.claude.com/docs/en/sandbox-reference.md>).
+//!   leaves the sandbox (<https://code.claude.com/docs/en/sandbox-reference.md>). Auto
+//!   mode runs it without asking, as Claude Code's `bypassPermissions` does
+//!   (<https://code.claude.com/docs/en/permission-modes>), unless it opens the root or
+//!   the home folder ([`opens_wide`]), which would leave nothing of the sandbox.
 //! - `ReadOnly` (plan mode): no writes outside the per-user temp directory, and the
 //!   network to read from, whichever mode the session came from: a plan rests on docs,
 //!   source and trackers, and plan mode is the same mode wherever it starts.
@@ -425,9 +427,6 @@ fn real(path: &Path) -> PathBuf {
     }
 }
 
-/// The directories a shell call's `writable` names that the shell may not write to
-/// already, wherever it runs (the caches and what the user allowed for good): what the
-/// user is asked about. A relative one is always asked about.
 /// rabies: whether a shell call asks to run outside the sandbox (its `unsandboxed`),
 /// which the user is asked about in every mode.
 pub fn asks_out(arguments: Option<&serde_json::Map<String, serde_json::Value>>) -> bool {
@@ -437,6 +436,31 @@ pub fn asks_out(arguments: Option<&serde_json::Map<String, serde_json::Value>>) 
         .unwrap_or(false)
 }
 
+/// The directories a shell call's `writable` names that open the whole sandbox: the
+/// root, the home folder or a folder above it, which auto mode still asks about. A
+/// relative one opens only what it names inside the working directory (see `shell`).
+pub fn opens_wide(arguments: Option<&serde_json::Map<String, serde_json::Value>>) -> Vec<String> {
+    let home = dirs::home_dir().map(|home| real(&home));
+    arguments
+        .and_then(|arguments| arguments.get("writable"))
+        .and_then(|writable| writable.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.as_str())
+        .filter(|path| {
+            let path = expand(path);
+            !path.is_relative() && {
+                let path = real(&path);
+                path.parent().is_none() || home.as_ref().is_some_and(|home| home.starts_with(&path))
+            }
+        })
+        .map(shown)
+        .collect()
+}
+
+/// The directories a shell call's `writable` names that the shell may not write to
+/// already, wherever it runs (the caches and what the user allowed for good): what the
+/// user is asked about outside auto mode. A relative one is always asked about.
 pub fn writes_to_ask(
     arguments: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Vec<String> {
@@ -463,7 +487,7 @@ pub fn writes_to_ask(
         .collect()
 }
 
-/// What a `write` or `edit` to `path` must ask about first, in every mode: the file
+/// What a `write` or `edit` to `path` must ask about first, outside auto mode: the file
 /// tools run without a sandbox, so this is all that stands between them and what the
 /// sandboxed shell may not write: the git files `guarded` names, the protected names
 /// anywhere, and the places under the home directory in [`HOME_GUARDED`].
