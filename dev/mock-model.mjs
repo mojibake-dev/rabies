@@ -463,12 +463,13 @@ function decide(body) {
     ]);
   }
   if (first.includes('run peers')) {
-    // `run peers PID`: list the peers, then message the rabies session PID.
-    const pid = first.match(/run peers (\d+)/)?.[1];
+    // `run peers PID` or `run peers NAME`: list the peers, then message the rabies
+    // session PID, or the session named NAME.
+    const to = first.match(/run peers (\S+)/)?.[1] ?? '';
     return script('PEERS', [
       () => call(tool('peers'), {}),
       () => call(tool('peer_send'), {
-        to: `rabies:${pid}`,
+        to: /^\d+$/.test(to) ? `rabies:${to}` : to,
         text: 'Hello from another rabies session. Reply with one line if this arrived.',
       }),
     ]);

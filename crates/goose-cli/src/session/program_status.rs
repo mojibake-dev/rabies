@@ -4,10 +4,14 @@
 //! terminal shows on its tab or window; VS Code shows it only when
 //! `terminal.integrated.tabs.title` is `${sequence}`.
 //! <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Operating-System-Commands>
+//!
+//! rabies: told to the machine's other agents too, while the inbox is open: the same
+//! name, and busy, waiting or idle, in the session's entry in Claude Code's session list
+//! ([`Listing`]), where Claude Code sessions find it.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use goose::agents::platform_extensions::peers::scrub_name;
+use goose::agents::platform_extensions::peers::{peer_name, Listing, Status};
 use goose::config::Config;
 use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
@@ -47,6 +51,11 @@ struct Reporter {
     /// Counts the times the mark has started turning; what turns it stops once the
     /// count has moved on.
     turns: u64,
+    /// rabies: the session's entry in Claude Code's session list, while its inbox is
+    /// open ([`list`]).
+    listing: Option<Listing>,
+    /// What the listing says the session is doing.
+    doing: Status,
 }
 
 impl Reporter {
@@ -59,6 +68,23 @@ impl Reporter {
         };
         title(&format!("{mark} {}", named(self.name.as_deref())))
     }
+
+    /// rabies: the listing says the title's name and what the session is doing.
+    fn relist(&mut self) {
+        let name = named(self.name.as_deref());
+        if let Some(listing) = self.listing.as_mut() {
+            listing.update(&name, self.doing);
+        }
+    }
+}
+
+/// rabies: Claude Code's word for what the session is doing.
+fn doing(status: ProgramStatus) -> Status {
+    match status {
+        ProgramStatus::Working => Status::Busy,
+        ProgramStatus::Blocked(_) => Status::Waiting,
+        _ => Status::Idle,
+    }
 }
 
 static REPORTER: Mutex<Reporter> = Mutex::new(Reporter {
@@ -67,6 +93,8 @@ static REPORTER: Mutex<Reporter> = Mutex::new(Reporter {
     name: None,
     frame: 0,
     turns: 0,
+    listing: None,
+    doing: Status::Idle,
 });
 
 /// rabies: OSC 0, which sets the title; an empty one hands it back to the terminal.
@@ -77,18 +105,7 @@ fn title(text: &str) -> String {
 /// rabies: the session's name as its peers see it, or without one, `rabies · ` and the
 /// directory, as goose's title was.
 fn named(name: Option<&str>) -> String {
-    let name = scrub_name(name.unwrap_or_default());
-    if !name.is_empty() {
-        return name;
-    }
-    let dir = std::env::current_dir()
-        .ok()
-        .and_then(|dir| {
-            dir.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        })
-        .unwrap_or_default();
-    format!("rabies \u{b7} {}", scrub_name(&dir))
+    peer_name(name, &std::env::current_dir().unwrap_or_default())
 }
 
 /// rabies: the name the title gives the session, or none for `rabies · ` and the
@@ -99,9 +116,19 @@ pub fn name(name: Option<&str>) {
         return;
     }
     reporter.name = name.map(str::to_string);
+    reporter.relist();
     if reporter.enabled {
         write(&reporter.title());
     }
+}
+
+/// rabies: lists the session in Claude Code's session list, with `inbox` as its address,
+/// until the session stops reporting ([`disable`]); true when it is listed.
+pub fn list(inbox: &std::path::Path, session_id: &str) -> bool {
+    let mut reporter = REPORTER.lock().unwrap();
+    let name = named(reporter.name.as_deref());
+    reporter.listing = Listing::open(inbox, session_id, &name, reporter.doing);
+    reporter.listing.is_some()
 }
 
 /// rabies: puts the title up again, as after a redraw; before the session reports, the
@@ -155,10 +182,18 @@ pub fn disable() {
     }
     reporter.enabled = false;
     reporter.last = None;
+    // rabies: the entry goes with the inbox.
+    reporter.listing = None;
+    reporter.doing = Status::Idle;
 }
 
 pub fn report(status: ProgramStatus, msg: Option<&str>) {
     let mut reporter = REPORTER.lock().unwrap();
+    // rabies: peers hear it whether or not the terminal does.
+    if reporter.doing != doing(status) {
+        reporter.doing = doing(status);
+        reporter.relist();
+    }
     if !reporter.enabled {
         return;
     }
@@ -258,6 +293,24 @@ mod tests {
             name: name.map(str::to_string),
             frame,
             turns: 1,
+            listing: None,
+            doing: Status::Idle,
+        }
+    }
+
+    #[test]
+    fn peers_see_the_session_busy_waiting_on_its_user_or_idle() {
+        assert_eq!(doing(ProgramStatus::Working), Status::Busy);
+        for kind in [BlockedKind::Permission, BlockedKind::Question] {
+            assert_eq!(doing(ProgramStatus::Blocked(kind)), Status::Waiting);
+        }
+        for status in [
+            ProgramStatus::Idle,
+            ProgramStatus::Done,
+            ProgramStatus::Error,
+            ProgramStatus::Clear,
+        ] {
+            assert_eq!(doing(status), Status::Idle);
         }
     }
 

@@ -363,11 +363,22 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   and `it` categories and ranking by SearXNG's own score. `web_fetch` returns a page
   as markdown.
 - **Peer messaging.**
-  - `peers` lists the Claude Code and rabies sessions on this machine.
+  - `peers` lists the Claude Code and rabies sessions on this machine, by name.
   - `peer_send` writes into their inbox sockets, in Claude Code's cross-session
     format whichever kind of session receives it.
   - An interactive rabies session listens on `~/.local/state/rabies/inbox/<pid>.sock`
-    for replies and new messages; other rabies sessions address it as `rabies:<pid>`.
+    for replies and new messages, and lists itself where Claude Code sessions list
+    themselves (`~/.claude/sessions/<pid>.json`), under the name its title shows and
+    as busy, waiting or idle. So `claude agents`, and ListAgents and SendMessage in
+    any Claude Code session, find it by name, and so does `peer_send`; `rabies:<pid>`
+    still works. Claude Code doesn't document that file's fields, so the entry has
+    the ones Claude Code 2.1.322 was seen to check; it goes when the session closes,
+    and Claude Code drops it if the process dies first.
+  - A session goes by one name everywhere: its title, its listing and the name it
+    signs messages with are the name it was given, or until it has one, `rabies · `
+    and its directory. A sender's name shows as the sender wrote it, less control
+    and invisible characters and `"<>`, so it matches the list and a reply by name
+    reaches it.
   - A peer's message reaches the model as a request from another agent, never as the
     user's approval.
   - It goes to the model as Claude Code takes one: at once when the prompt is

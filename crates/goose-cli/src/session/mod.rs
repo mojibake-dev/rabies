@@ -804,12 +804,22 @@ impl CliSession {
         {
             self.inbox = inbox.clone();
         }
+        // Claude Code sessions find it by name in Claude Code's session list, listed
+        // with this session's name from the start (a /resume follows another's).
         #[cfg(unix)]
         if let Some(inbox) = &inbox {
+            if let Ok(info) = self.status_info().await {
+                rabies_ui::name_the_box(info.name.as_deref());
+            }
+            let listed = if program_status::list(inbox.path(), &self.session_id) {
+                ", listed in claude agents"
+            } else {
+                ""
+            };
             println!(
                 "{}",
                 console::style(format!(
-                    "  {} inbox open at {} (rabies:{})",
+                    "  {} inbox open at {} (rabies:{}{listed})",
                     goose::glyphs::MAIL,
                     inbox.path().display(),
                     std::process::id()

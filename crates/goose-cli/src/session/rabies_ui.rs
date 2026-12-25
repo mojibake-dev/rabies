@@ -3,6 +3,7 @@
 //! notification, edit diffs, @file mentions and wrapping in cliclack's prompts.
 
 use console::{style, Color};
+use goose::agents::platform_extensions::peers::UNNAMED;
 use goose::config::{Config, GooseMode};
 use goose::conversation::message::{Message, MessageContent};
 use rmcp::model::{Annotations, Role, TextContent};
@@ -189,9 +190,6 @@ pub async fn status_line(info: &StatusInfo) -> Status {
 fn rule(cols: usize) -> String {
     style("\u{2500}".repeat(cols)).dim().to_string()
 }
-
-/// The name a session has until it is named: the CLI creates every session with it.
-const UNNAMED: &str = "CLI Session";
 
 /// The session's name as the input box shows it, if it has one ([`name_the_box`]).
 static BOX_NAME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
