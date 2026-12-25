@@ -51,6 +51,8 @@ pub struct StatusInfo {
     pub cost_usd: Option<f64>,
     /// The active `/goal` condition, if any.
     pub goal: Option<String>,
+    /// rabies: when the active goal was set, for the row that says it runs.
+    pub goal_since: Option<chrono::DateTime<chrono::Utc>>,
     /// rabies: the effort level sent with each request, max unless another is saved.
     pub effort: Option<oi_kit_providers::thinking::ThinkingEffort>,
     /// rabies: whether ultra mode is on.
@@ -61,6 +63,13 @@ pub struct StatusInfo {
 }
 
 impl StatusInfo {
+    /// rabies: the goal the row under the status shows, while one is active.
+    pub fn goal_row(&self) -> Option<Goal> {
+        self.goal.as_ref().map(|_| Goal {
+            since: self.goal_since,
+        })
+    }
+
     fn context_percent(&self) -> Option<usize> {
         self.context_tokens
             .filter(|_| self.context_limit > 0)
@@ -120,7 +129,8 @@ pub fn git_branch(start: &Path) -> Option<String> {
     None
 }
 
-/// The status line after the mode: the model, the goal, context, cost and branch.
+/// The status line after the mode: the model, context, cost and branch. An active goal
+/// has its own row under it ([`goal_row`]).
 fn status_details(info: &StatusInfo) -> String {
     let mut details = Vec::new();
     if let Some(percent) = info.context_percent() {
@@ -138,9 +148,6 @@ fn status_details(info: &StatusInfo) -> String {
     }
     if info.ultra {
         line.push_str(&format!(" · {}", style("ultra").magenta().bold()));
-    }
-    if info.goal.is_some() {
-        line.push_str(&format!(" · {}", style("\u{25CE} goal").magenta()));
     }
     if !details.is_empty() {
         line.push_str(
@@ -321,6 +328,49 @@ impl rustyline::hint::Hint for Footer {
     }
 }
 
+/// rabies: the active goal, as the row under the status shows it ([`show_goal`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Goal {
+    /// When it was set, when that is known.
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+static GOAL: std::sync::Mutex<Option<Goal>> = std::sync::Mutex::new(None);
+
+/// rabies: the goal the row under the status shows, or none for no row; the next draw
+/// shows it. Returns the goal it showed before.
+pub fn show_goal(goal: Option<Goal>) -> Option<Goal> {
+    GOAL.lock()
+        .map(|mut shown| std::mem::replace(&mut *shown, goal))
+        .unwrap_or_default()
+}
+
+/// rabies: a session's goal as its row shows it.
+pub fn goal_of(session: &goose::session::Session) -> Option<Goal> {
+    let state = goose::session::GoalState::of(session);
+    state.goal.as_ref().map(|_| Goal {
+        since: state.running_since(),
+    })
+}
+
+/// rabies: the active goal's row under the status, as Claude Code shows it: `◎ /goal
+/// active` and how long it has run. A badge, so it shows whatever the status line is.
+fn goal_row(cols: usize) -> Option<String> {
+    let goal = (*GOAL.lock().ok()?)?;
+    Some(goal_line(goal, chrono::Utc::now(), cols))
+}
+
+fn goal_line(goal: Goal, now: chrono::DateTime<chrono::Utc>, cols: usize) -> String {
+    let mut text = "\u{25CE} /goal active".to_string();
+    if let Some(since) = goal.since {
+        let ran = (now - since).to_std().unwrap_or_default();
+        let ran = goose::agents::state_machine::format_goal_duration(ran);
+        text.push_str(&format!(" \u{00B7} {ran}"));
+    }
+    let text = console::truncate_str(&text, cols.saturating_sub(3), "\u{2026}").into_owned();
+    format!("  {}", style(text).magenta())
+}
+
 /// The status the row under the input box starts with.
 fn status_row(status: &Status, mode: GooseMode) -> String {
     match status {
@@ -343,7 +393,11 @@ pub fn footer(status: &Status, mode: GooseMode, notice: Option<&str>, newline_ke
     };
     // One column short of the edge, so the row never wraps.
     let row = beside(&left, &right, cols - 1, notice.is_some());
-    Footer(format!("\n{}\n{row}", rule(cols)))
+    let mut footer = format!("\n{}\n{row}", rule(cols));
+    if let Some(goal) = goal_row(cols) {
+        footer.push_str(&format!("\n{goal}"));
+    }
+    Footer(footer)
 }
 
 /// The commands matching what is typed, with what each does, in the footer's place under
@@ -445,6 +499,7 @@ pub fn typing_box<'a>(
     }
     let keys = style(keys.join(" \u{00B7} ")).dim().to_string();
     lines.push(beside(&row, &keys, cols - 1, false));
+    lines.extend(goal_row(cols));
     lines.join("\n")
 }
 
@@ -1088,6 +1143,27 @@ mod tests {
     }
 
     #[test]
+    fn an_active_goal_says_so_and_how_long_it_has_run() {
+        let now = chrono::Utc::now();
+        let line = |since, cols| {
+            console::strip_ansi_codes(&goal_line(Goal { since }, now, cols)).into_owned()
+        };
+        let set = now - chrono::Duration::seconds(125);
+        assert_eq!(
+            line(Some(set), 80),
+            "  \u{25CE} /goal active \u{00B7} 2m 5s"
+        );
+        assert_eq!(line(None, 80), "  \u{25CE} /goal active");
+        // A clock set back never shows a negative time.
+        assert_eq!(
+            line(Some(now + chrono::Duration::seconds(9)), 80),
+            "  \u{25CE} /goal active \u{00B7} 0s"
+        );
+        // A narrow terminal cuts the row rather than wrapping it.
+        assert!(console::measure_text_width(&line(Some(set), 12)) <= 11);
+    }
+
+    #[test]
     fn status_json_speaks_the_claude_code_shape() {
         let info = StatusInfo {
             session_id: "s1".into(),
@@ -1099,6 +1175,7 @@ mod tests {
             context_limit: 200,
             cost_usd: Some(0.5),
             goal: Some("tests pass".into()),
+            goal_since: None,
             effort: Some(oi_kit_providers::thinking::ThinkingEffort::High),
             ultra: true,
             name: None,
@@ -1108,7 +1185,8 @@ mod tests {
         assert_eq!(value["effort"]["level"], "high");
         assert_eq!(value["ultra"], true);
         let details = console::strip_ansi_codes(&status_details(&info)).into_owned();
-        assert!(details.contains("\u{25CE} goal"), "{details}");
+        // The goal has its own row.
+        assert!(!details.contains("\u{25CE}"), "{details}");
         assert!(
             details.contains("z-ai/glm-5.3 high \u{00B7} ultra"),
             "{details}"

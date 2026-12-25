@@ -139,6 +139,12 @@ impl GoalState {
     pub fn of(session: &Session) -> Self {
         Self::from_extension_data(&session.extension_data).unwrap_or_default()
     }
+
+    /// rabies: when the active goal was set, while one is and that is known.
+    pub fn running_since(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.goal.as_ref()?;
+        self.progress.as_ref().map(|progress| progress.started_at)
+    }
 }
 
 /// rabies: the checkpoint taken before each prompt, for `/rewind`.

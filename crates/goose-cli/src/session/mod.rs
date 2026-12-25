@@ -1272,6 +1272,9 @@ impl CliSession {
             goal: session
                 .as_ref()
                 .and_then(|s| goose::session::GoalState::of(s).goal),
+            goal_since: session
+                .as_ref()
+                .and_then(|s| goose::session::GoalState::of(s).running_since()),
             effort: model_config.thinking_effort(),
             ultra: session
                 .as_ref()
@@ -1288,6 +1291,7 @@ impl CliSession {
         let info = self.status_info().await?;
         let status = rabies_ui::status_line(&info).await;
         rabies_ui::name_the_box(info.name.as_deref());
+        rabies_ui::show_goal(info.goal_row());
 
         let off = matches!(status, rabies_ui::Status::Off);
         {
@@ -1515,6 +1519,7 @@ impl CliSession {
         let info = self.status_info().await?;
         let status = rabies_ui::status_line(&info).await;
         rabies_ui::name_the_box(info.name.as_deref());
+        rabies_ui::show_goal(info.goal_row());
         let mut cache = self.completion_cache.write().unwrap();
         cache.mode = info.mode;
         cache.mode_changed = false;
@@ -2170,6 +2175,11 @@ impl CliSession {
             show_draft(&draft, &footer);
         }
         let cwd = std::env::current_dir().unwrap_or_default();
+        // rabies: `/goal` sets its goal inside the turn, and a goal can end in one, so the
+        // row under the box follows the session's goal while the turn runs, and its time.
+        let boxed = keys.is_some();
+        let mut goal_tick = tokio::time::interval(Duration::from_secs(1));
+        goal_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // rabies: peers' messages go into the turn as they arrive, as typed ones do.
         #[cfg(unix)]
         let mut peers = TurnPeers::new(self.inbox.clone());
@@ -2601,6 +2611,18 @@ impl CliSession {
                         show_draft(&draft, &footer);
                     }
                 },
+                _ = goal_tick.tick(), if boxed => {
+                    let goal = self
+                        .services
+                        .session_manager
+                        .get_session(&self.session_id, false)
+                        .await
+                        .ok()
+                        .and_then(|session| rabies_ui::goal_of(&session));
+                    if rabies_ui::show_goal(goal).is_some() || goal.is_some() {
+                        show_draft(&draft, &footer);
+                    }
+                }
                 _ = peers.arrived() => {
                     let (notices, message) = peers.take(self.bypasses_permissions(), &cwd);
                     if !notices.is_empty() {

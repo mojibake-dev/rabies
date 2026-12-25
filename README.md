@@ -193,6 +193,9 @@ extensions, recipes and the rest. This file covers only what rabies changes.
   evaluator is a model call with no tools that sees only the transcript.
   - The evaluator's reason steers the next turn.
   - The loop stops after three turns without a tool call.
+  - While a goal is set, a `◎ /goal active` row under the status line says so and
+    how long it has run, during its turns too; a status line command of your own
+    doesn't hide it.
   - A condition that needs root, a password, someone's approval or a way around the
     sandbox counts as impossible.
   - The semantics follow
@@ -394,8 +397,8 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     mode can keep answering each other; nothing limits that yet.
 - **Terminal.** The rest of the CLI changes are smaller:
   - the input sits between two rules, as in Claude Code, with a status line under
-    it showing mode, model, context use, cost and the active goal; a command of your
-    own can replace it;
+    it showing mode, model, context use and cost; a command of your own can replace
+    it;
   - typing `/` opens a menu of the commands that match under the input, with what
     each does: the prompt's own, goose's, recipes and skills. Up and Down pick one,
     Tab completes it and Enter runs it, as in Claude Code. A command's name, once it

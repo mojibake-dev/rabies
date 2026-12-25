@@ -7,6 +7,7 @@
 
 mod effects;
 pub(crate) mod goal_check;
+pub use goal_check::format_duration as format_goal_duration;
 mod inference_preparation;
 mod ops_auto_effort;
 mod ops_btw;
