@@ -1,40 +1,19 @@
 use anyhow::Result;
-use async_trait::async_trait;
-use rmcp::model::Role;
-use serde_json::{json, Value};
+use futures::future::BoxFuture;
 use std::path::PathBuf;
-use std::process::Stdio;
-use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 
+use super::acp_tooling::resolved_acp_command;
 use super::base::{
-    stream_from_single_message, ConfigKey, MessageStream, Provider, ProviderDef, ProviderMetadata,
+    current_working_dir, ConfigKey, ProviderDef, ProviderDescriptor, ProviderMetadata,
 };
 use super::catalog::ProviderSetupMetadata;
-use super::utils::filter_extensions_from_system_prompt;
-use crate::config::search_path::SearchPaths;
-use crate::conversation::message::{Message, MessageContent};
-use crate::subprocess::configure_subprocess;
-use futures::future::BoxFuture;
-use oi_kit_providers::conversation::token_usage::{ProviderUsage, Usage};
-use oi_kit_providers::errors::ProviderError;
-use oi_kit_providers::model::ModelConfig;
-use oi_kit_providers::request_log::{start_log, LoggerHandleExt};
-use rmcp::model::Tool;
+use crate::acp::{extension_configs_to_mcp_servers, AcpProvider, AcpProviderConfig};
+use crate::config::{Config, ExtensionConfig};
 
-const CURSOR_AGENT_PROVIDER_NAME: &str = "cursor-agent";
-pub const CURSOR_AGENT_DEFAULT_MODEL: &str = "auto";
-// Fallback when `cursor-agent models` cannot be queried.
-pub const CURSOR_AGENT_KNOWN_MODELS: &[&str] = &[
-    "auto",
-    "composer-2",
-    "composer-2-fast",
-    "composer-2.5",
-    "composer-2.5-fast",
-];
+pub(crate) const CURSOR_AGENT_PROVIDER_NAME: &str = "cursor-agent";
+const CURSOR_AGENT_DOC_URL: &str = "https://cursor.com/cli";
 
-pub const CURSOR_AGENT_DOC_URL: &str = "https://docs.cursor.com/en/cli/overview";
+pub struct CursorAgentProvider;
 
 const CURSOR_AGENT_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -464,9 +443,7 @@ impl oi_kit_providers::base::ProviderDescriptor for CursorAgentProvider {
         ProviderMetadata::new(
             CURSOR_AGENT_PROVIDER_NAME,
             "Cursor Agent",
-            "Execute AI models via cursor-agent CLI tool",
-            CURSOR_AGENT_DEFAULT_MODEL,
-            CURSOR_AGENT_KNOWN_MODELS.to_vec(),
+            "Use Cursor Agent through ACP.",
             CURSOR_AGENT_DOC_URL,
             vec![ConfigKey::new(
                 "CURSOR_AGENT_COMMAND",
@@ -476,60 +453,47 @@ impl oi_kit_providers::base::ProviderDescriptor for CursorAgentProvider {
                 true,
             )],
         )
+        .with_setup_steps(vec![
+            "Install the Cursor CLI and run `cursor-agent login`.",
+            "Choose a project you trust. goose starts Cursor with `--trust` for that directory.",
+        ])
         .with_setup(
             ProviderSetupMetadata::cli_agent(
                 "cursor-agent",
                 &["cursor-agent", "cursor_agent", "cursor"],
             )
-            .with_docs_url("https://docs.cursor.com/en/cli/overview")
+            .with_docs_url(CURSOR_AGENT_DOC_URL)
             .with_capabilities(true, true, true),
         )
     }
 }
 
 impl ProviderDef for CursorAgentProvider {
-    type Provider = Self;
+    type Provider = AcpProvider;
+    const SESSION_BOUND: bool = true;
+    const RUNS_OWN_TOOL_LOOP: bool = true;
 
     fn from_env(
-        _extensions: Vec<crate::config::ExtensionConfig>,
-        tls_config: Option<crate::providers::api_client::TlsConfig>,
-    ) -> BoxFuture<'static, Result<Self::Provider>> {
-        Box::pin(Self::from_env(tls_config))
-    }
-}
-
-#[async_trait]
-impl Provider for CursorAgentProvider {
-    fn get_name(&self) -> &str {
-        &self.name
+        extensions: Vec<ExtensionConfig>,
+        tls_config: Option<super::api_client::TlsConfig>,
+    ) -> BoxFuture<'static, Result<AcpProvider>> {
+        Self::from_env_with_working_dir(extensions, current_working_dir(), tls_config)
     }
 
-    fn uses_local_session_naming(&self) -> bool {
-        true
+    fn from_env_with_working_dir(
+        extensions: Vec<ExtensionConfig>,
+        working_dir: PathBuf,
+        _tls_config: Option<super::api_client::TlsConfig>,
+    ) -> BoxFuture<'static, Result<AcpProvider>> {
+        Box::pin(async move { Self::connect(working_dir, &extensions).await })
     }
 
-    fn skip_canonical_filtering(&self) -> bool {
-        // Cursor model IDs are CLI/account-specific and often absent from the
-        // canonical registry. Keep the live list intact for inventory/config.
-        true
-    }
-
-    async fn fetch_supported_models(&self) -> Result<Vec<String>, ProviderError> {
-        match self.list_models_from_cli().await {
-            Ok(models) if !models.is_empty() => Ok(models),
-            Ok(_) => {
-                tracing::debug!(
-                    "cursor-agent returned no models; falling back to known static models"
-                );
-                Ok(static_known_models())
-            }
-            Err(error) => {
-                tracing::debug!(
-                    error = %error,
-                    "failed to list models via cursor-agent; falling back to known static models"
-                );
-                Ok(static_known_models())
-            }
+    fn from_env_with_default_model(
+        extensions: Vec<ExtensionConfig>,
+        tls_config: Option<super::api_client::TlsConfig>,
+    ) -> BoxFuture<'static, Result<AcpProvider>> {
+        if !extensions.is_empty() {
+            return Self::from_env(extensions, tls_config);
         }
     }
 
@@ -567,155 +531,69 @@ impl Provider for CursorAgentProvider {
     }
 }
 
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
-
-    const SENTINEL: &str = "loupe-sensitive-cursor-prompt";
-
-    fn recording_cli(directory: &Path) -> PathBuf {
-        let command = directory.join("cursor-agent-recording-shim");
-        fs::write(
-            &command,
-            r#"#!/bin/sh
-record_dir=${0%/*}
-printf '%s\n' "$@" > "$record_dir/args"
-cat > "$record_dir/stdin"
-printf '%s\n' '{"type":"result","result":"ok"}'
-"#,
+impl CursorAgentProvider {
+    async fn connect(work_dir: PathBuf, extensions: &[ExtensionConfig]) -> Result<AcpProvider> {
+        let config = AcpProviderConfig {
+            command: resolved_acp_command(CURSOR_AGENT_PROVIDER_NAME)?,
+            args: vec![
+                "--workspace".into(),
+                work_dir.to_string_lossy().into_owned(),
+                "--trust".into(),
+                "acp".into(),
+            ],
+            env_remove: vec![],
+            work_dir,
+            mcp_servers: extension_configs_to_mcp_servers(extensions),
+            session_mode_id: Some("agent".into()),
+            session_config_options: vec![],
+            model_config_option_id: Some("model".into()),
+            mode_mapping: Default::default(),
+        };
+        AcpProvider::connect(
+            CURSOR_AGENT_PROVIDER_NAME.into(),
+            Config::global().resolve_goose_mode()?,
+            config,
         )
-        .unwrap();
-        fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
-        command
+        .await
+    }
+}
+
+pub(crate) fn resolve_model(name: &str, available: &[String]) -> String {
+    if available.iter().any(|id| id == name) {
+        return name.to_owned();
     }
 
-    async fn assert_prompt_uses_stdin(messages: Vec<Message>) {
-        let directory = tempfile::tempdir().unwrap();
-        let provider = CursorAgentProvider {
-            command: recording_cli(directory.path()),
-            name: CURSOR_AGENT_PROVIDER_NAME.to_string(),
-        };
+    // Saved CLI selections predate Cursor's ACP variant IDs.
+    available
+        .iter()
+        .find(|id| {
+            if name == "auto" {
+                return *id == "default[]";
+            }
+            if let Some(base) = name.strip_suffix("-fast") {
+                return id.strip_suffix("[fast=true]") == Some(base);
+            }
+            matches!(id.strip_prefix(name), Some("[]" | "[fast=false]"))
+        })
+        .cloned()
+        .unwrap_or_else(|| name.to_owned())
+}
 
-        let lines = provider
-            .execute_command(
-                &ModelConfig::new(CURSOR_AGENT_DEFAULT_MODEL),
-                "system instructions",
-                &messages,
-                &[],
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(lines, vec![r#"{"type":"result","result":"ok"}"#]);
-        let args = fs::read_to_string(directory.path().join("args")).unwrap();
-        let stdin = fs::read_to_string(directory.path().join("stdin")).unwrap();
-        assert!(!args.contains(SENTINEL));
-        assert!(stdin.contains(SENTINEL));
-        assert!(!args.lines().any(|arg| arg == "-p"));
-        assert!(args.contains("--model\nauto"));
-        assert!(args.lines().any(|arg| arg == "--print"));
-        assert!(args.contains("--output-format\njson"));
-        assert!(args.contains("--force"));
+#[test]
+fn resolve_saved_cursor_models() {
+    let models = [
+        "default[]".into(),
+        "composer-2.5[fast=true]".into(),
+        "composer-2.5[fast=false]".into(),
+    ];
+    for (saved, expected) in [
+        ("auto", "default[]"),
+        ("composer-2.5-fast", "composer-2.5[fast=true]"),
+        ("composer-2.5", "composer-2.5[fast=false]"),
+    ] {
+        assert_eq!(resolve_model(saved, &models), expected);
     }
-
-    #[tokio::test]
-    async fn initial_prompt_is_sent_on_stdin() {
-        assert_prompt_uses_stdin(vec![Message::user().with_text(SENTINEL)]).await;
-    }
-
-    #[tokio::test]
-    async fn resumed_conversation_is_sent_on_stdin() {
-        assert_prompt_uses_stdin(vec![
-            Message::user().with_text("first turn"),
-            Message::assistant().with_text("first response"),
-            Message::user().with_text(SENTINEL),
-        ])
-        .await;
-    }
-
-    #[test]
-    fn session_naming_is_local() {
-        let provider = CursorAgentProvider {
-            command: PathBuf::from("cursor-agent"),
-            name: CURSOR_AGENT_PROVIDER_NAME.to_string(),
-        };
-
-        assert!(provider.uses_local_session_naming());
-    }
-
-    #[tokio::test]
-    async fn former_session_title_phrase_reaches_cli() {
-        let directory = tempfile::tempdir().unwrap();
-        let provider = CursorAgentProvider {
-            command: recording_cli(directory.path()),
-            name: CURSOR_AGENT_PROVIDER_NAME.to_string(),
-        };
-
-        let (message, _) = provider
-            .complete(
-                &ModelConfig::new(CURSOR_AGENT_DEFAULT_MODEL),
-                "answer in four words or less",
-                &[Message::user().with_text("ordinary request")],
-                &[],
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(message.as_concat_text(), "ok");
-        assert!(fs::read_to_string(directory.path().join("stdin"))
-            .unwrap()
-            .contains("answer in four words or less"));
-    }
-
-    #[test]
-    fn parse_models_output_extracts_ids_and_preserves_auto() {
-        let stdout = r#"
-Available models
-
-auto - Auto
-composer-2-fast - Composer 2 Fast (current, default)
-gpt-5 - GPT-5
-sonnet-4 - Claude Sonnet 4
-sonnet-4-thinking - Claude Sonnet 4 Thinking
-"#;
-        let models = parse_cursor_agent_models_output(stdout);
-        assert_eq!(
-            models,
-            vec![
-                "auto".to_string(),
-                "composer-2-fast".to_string(),
-                "gpt-5".to_string(),
-                "sonnet-4".to_string(),
-                "sonnet-4-thinking".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_models_output_inserts_auto_when_missing() {
-        let stdout = "composer-2 - Composer 2\ngpt-5 - GPT-5\n";
-        let models = parse_cursor_agent_models_output(stdout);
-        assert_eq!(models.first().map(String::as_str), Some("auto"));
-        assert!(models.iter().any(|m| m == "composer-2"));
-        assert!(models.iter().any(|m| m == "gpt-5"));
-    }
-
-    #[test]
-    fn parse_models_output_ignores_status_and_tip_lines() {
-        let stdout = "No models available for this account.
-Tip: use --model <id> to switch.
-";
-        let models = parse_cursor_agent_models_output(stdout);
-        assert!(models.is_empty());
-    }
-
-    #[test]
-    fn parse_models_output_strips_ansi_codes() {
-        let stdout = "\u{1b}[36mcomposer-2-fast\u{1b}[39m - Composer 2 Fast\n";
-        let models = parse_cursor_agent_models_output(stdout);
-        assert!(models.iter().any(|m| m == "composer-2-fast"));
-    }
+    let exact = ["default[]".into(), "auto".into()];
+    assert_eq!(resolve_model("auto", &exact), "auto");
+    assert_eq!(resolve_model("auto", &[]), "auto");
 }
