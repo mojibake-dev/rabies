@@ -546,6 +546,10 @@ const PROMPT_COMMANDS: &[(&str, &str)] = &[
     ("/rename", "Rename this session"),
     ("/resume", "Pick an earlier session and continue it"),
     ("/t", "Switch between the light, dark and ANSI themes"),
+    (
+        "/tmux-logging-enforced",
+        "Submit every tool call to the capture first: on, off or status",
+    ),
 ];
 
 /// Commands by name, with what each does.

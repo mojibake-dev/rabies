@@ -277,6 +277,19 @@ extensions, recipes and the rest. This file covers only what rabies changes.
     acknowledged doesn't run, and the model is told why. A result that isn't is
     told to the model, since the command already ran. Another tool's call goes
     ahead.
+  - `/tmux-logging-enforced` turns it on or off for the rest of the session, for a
+    session that starts with you at the keyboard and is handed to the agent later.
+    Each way writes a marker row, `enforced from here` or `released`, and it turns
+    on only once the capture acknowledges that row. `/tmux-logging-enforced status`
+    shows the socket, how the last row went and how many rows are held.
+  - While it is on, a row under the input box shows the socket and the last row:
+    green when it was logged, red when the capture missed it, yellow while rows it
+    missed earlier are still held.
+  - A row the capture misses is held for it. Once the capture acknowledges a row
+    again, each held row follows as a `message` row, `{"text", "row"}`: what came
+    of the call, and the row as it would have gone. The held rows sit in rabies's
+    data directory, readable only by you, and every hook that submits to the same
+    socket shares them, Claude Code's too.
   - It is a Claude Code hook: `rabies capture-hook` on `PreToolUse`, `PostToolUse`
     and `PostToolUseFailure` with `"onFailure": "block"`, in every session of the
     run, subagents included, whatever `disableAllHooks` says, in place of any

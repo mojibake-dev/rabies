@@ -1026,6 +1026,10 @@ impl CliSession {
                 history.save(editor);
                 say(self.autocompact(&args).await?);
             }
+            InputResult::TmuxLogging(args) => {
+                history.save(editor);
+                self.handle_tmux_logging(&args).await;
+            }
             InputResult::Plan(task) => {
                 history.save(editor);
                 self.handle_goose_mode("plan", false).await?;
@@ -1292,6 +1296,7 @@ impl CliSession {
         let status = rabies_ui::status_line(&info).await;
         rabies_ui::name_the_box(info.name.as_deref());
         rabies_ui::show_goal(info.goal_row());
+        rabies_ui::show_capture(rabies_ui::capture_now());
 
         let off = matches!(status, rabies_ui::Status::Off);
         {
@@ -1409,6 +1414,62 @@ impl CliSession {
         }
     }
 
+    /// rabies: `/tmux-logging-enforced`: `on` or `off` for the rest of the session, with a
+    /// marker row each way, or the other of the two when bare; `status` says where rows go,
+    /// how the last one went and how many wait for the capture (see goose's
+    /// `hooks::capture`). It turns on only once the capture takes the marker.
+    async fn handle_tmux_logging(&self, args: &str) {
+        use goose::hooks::capture;
+        let enforced = capture::enforced();
+        let on = match args.trim() {
+            "" => !enforced,
+            "on" => true,
+            "off" => false,
+            "status" => {
+                let lines = rabies_ui::capture_status(
+                    enforced,
+                    &capture::health(),
+                    capture::held(),
+                    chrono::Utc::now(),
+                );
+                rabies_ui::notice(&lines.join("\n  "));
+                return;
+            }
+            other => {
+                output::render_error(&format!(
+                    "/tmux-logging-enforced takes on, off or status, not '{other}'"
+                ));
+                return;
+            }
+        };
+        let socket = capture::socket();
+        match (on, enforced) {
+            (true, true) => rabies_ui::notice(&format!(
+                "tmux logging is already enforced, to {}",
+                socket.display()
+            )),
+            (false, false) => rabies_ui::notice("tmux logging isn't enforced"),
+            (true, false) => match capture::enforce(&self.session_id).await {
+                Ok(()) => rabies_ui::notice(&format!(
+                    "tmux logging enforced from here, to {}: no shell command runs until \
+                     the capture acknowledges it",
+                    socket.display()
+                )),
+                Err(error) => output::render_error(&format!("{error:#}")),
+            },
+            (false, true) => match capture::release(&self.session_id).await {
+                Ok(()) => rabies_ui::notice(
+                    "tmux logging released: tool calls run without the capture from here",
+                ),
+                Err(error) => rabies_ui::notice(&format!(
+                    "tmux logging released. The capture at {} missed the marker row \
+                     ({error:#}), so it is held until the capture takes a row again",
+                    socket.display()
+                )),
+            },
+        }
+    }
+
     /// rabies: `/autocompact`, as Claude Code's: the window compaction works in, saved
     /// for later sessions and capped at each model's own window; `auto` goes back to the
     /// model's default (400K on a 1M model, else none, where the token limit caps it).
@@ -1520,6 +1581,7 @@ impl CliSession {
         let status = rabies_ui::status_line(&info).await;
         rabies_ui::name_the_box(info.name.as_deref());
         rabies_ui::show_goal(info.goal_row());
+        rabies_ui::show_capture(rabies_ui::capture_now());
         let mut cache = self.completion_cache.write().unwrap();
         cache.mode = info.mode;
         cache.mode_changed = false;
@@ -2176,10 +2238,11 @@ impl CliSession {
         }
         let cwd = std::env::current_dir().unwrap_or_default();
         // rabies: `/goal` sets its goal inside the turn, and a goal can end in one, so the
-        // row under the box follows the session's goal while the turn runs, and its time.
+        // rows under the box follow the session's goal while the turn runs, and its time,
+        // and the capture tmux logging enforced submits each tool call to.
         let boxed = keys.is_some();
-        let mut goal_tick = tokio::time::interval(Duration::from_secs(1));
-        goal_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut rows_tick = tokio::time::interval(Duration::from_secs(1));
+        rows_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // rabies: peers' messages go into the turn as they arrive, as typed ones do.
         #[cfg(unix)]
         let mut peers = TurnPeers::new(self.inbox.clone());
@@ -2611,7 +2674,7 @@ impl CliSession {
                         show_draft(&draft, &footer);
                     }
                 },
-                _ = goal_tick.tick(), if boxed => {
+                _ = rows_tick.tick(), if boxed => {
                     let goal = self
                         .services
                         .session_manager
@@ -2619,7 +2682,11 @@ impl CliSession {
                         .await
                         .ok()
                         .and_then(|session| rabies_ui::goal_of(&session));
-                    if rabies_ui::show_goal(goal).is_some() || goal.is_some() {
+                    let capture = rabies_ui::capture_now();
+                    let shown = capture.is_some() || goal.is_some();
+                    let had_goal = rabies_ui::show_goal(goal).is_some();
+                    let had_capture = rabies_ui::show_capture(capture).is_some();
+                    if shown || had_goal || had_capture {
                         show_draft(&draft, &footer);
                     }
                 }

@@ -6,6 +6,7 @@ use console::{style, Color};
 use goose::agents::platform_extensions::peers::UNNAMED;
 use goose::config::{Config, GooseMode};
 use goose::conversation::message::{Message, MessageContent};
+use goose::hooks::capture::{self, Health};
 use rmcp::model::{Annotations, Role, TextContent};
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Write};
@@ -371,6 +372,110 @@ fn goal_line(goal: Goal, now: chrono::DateTime<chrono::Utc>, cols: usize) -> Str
     format!("  {}", style(text).magenta())
 }
 
+/// rabies: the capture tmux logging enforced submits to, as the row under the status shows
+/// it ([`show_capture`]).
+static CAPTURE: std::sync::Mutex<Option<Health>> = std::sync::Mutex::new(None);
+
+/// rabies: the capture the row under the status shows, or none for no row; the next draw
+/// shows it. Returns what it showed before.
+pub fn show_capture(capture: Option<Health>) -> Option<Health> {
+    CAPTURE
+        .lock()
+        .map(|mut shown| std::mem::replace(&mut *shown, capture))
+        .unwrap_or_default()
+}
+
+/// rabies: the capture as its row shows it, while tmux logging is enforced.
+pub fn capture_now() -> Option<Health> {
+    capture::enforced().then(capture::health)
+}
+
+/// rabies: tmux logging enforced's row under the status: the capture's socket, and how
+/// its last row went, green when it was logged, red when it was missed, yellow while
+/// rows it missed earlier are still held for it. A badge, as the goal's is.
+fn capture_row(cols: usize) -> Option<String> {
+    let health = CAPTURE.lock().ok()?.clone()?;
+    Some(capture_line(&health, chrono::Utc::now(), cols))
+}
+
+fn capture_line(health: &Health, now: chrono::DateTime<chrono::Utc>, cols: usize) -> String {
+    let mut text = format!(
+        "\u{25CF} tmux logging enforced \u{00B7} {}",
+        health.socket.display()
+    );
+    if let Some(last) = &health.last {
+        let did = if last.ok { "logged" } else { "missed a row" };
+        text.push_str(&format!(" \u{00B7} {did} {} ago", ago(last.at, now)));
+    }
+    if health.holding {
+        text.push_str(" \u{00B7} rows held");
+    }
+    let text = console::truncate_str(&text, cols.saturating_sub(3), "\u{2026}").into_owned();
+    format!("  {}", style(text).fg(capture_color(health)))
+}
+
+fn capture_color(health: &Health) -> Color {
+    match (health.last.as_ref().map(|last| last.ok), health.holding) {
+        (Some(false), _) => Color::Red,
+        (Some(true), false) => Color::Green,
+        _ => Color::Yellow,
+    }
+}
+
+/// How long ago `at` was, as the goal's row says how long it has run.
+fn ago(at: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> String {
+    goose::agents::state_machine::format_goal_duration((now - at).to_std().unwrap_or_default())
+}
+
+/// rabies: what `/tmux-logging-enforced status` says: whether the mode is on, where rows
+/// go, how the last one went, and how many wait for the capture.
+pub fn capture_status(
+    enforced: bool,
+    health: &Health,
+    held: usize,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<String> {
+    let last = match &health.last {
+        None => "Last row: none yet".to_string(),
+        Some(last) => {
+            let at = last
+                .at
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S");
+            let ago = ago(last.at, now);
+            match &last.error {
+                None if last.ok => format!("Last row: logged at {at}, {ago} ago"),
+                error => format!(
+                    "Last row: missed at {at}, {ago} ago: {}",
+                    error.as_deref().unwrap_or("no reason given")
+                ),
+            }
+        }
+    };
+    let held = match held {
+        0 => "Held: none".to_string(),
+        1 => "Held: 1 row, sent as a message row once the capture takes a row again".to_string(),
+        n => format!("Held: {n} rows, sent as message rows once the capture takes a row again"),
+    };
+    vec![
+        format!(
+            "tmux logging is {}",
+            if enforced { "enforced" } else { "not enforced" }
+        ),
+        format!("Capture: {}", health.socket.display()),
+        last,
+        held,
+    ]
+}
+
+/// rabies: the rows under the status: tmux logging enforced's, then the goal's.
+fn badge_rows(cols: usize) -> Vec<String> {
+    capture_row(cols)
+        .into_iter()
+        .chain(goal_row(cols))
+        .collect()
+}
+
 /// The status the row under the input box starts with.
 fn status_row(status: &Status, mode: GooseMode) -> String {
     match status {
@@ -394,8 +499,8 @@ pub fn footer(status: &Status, mode: GooseMode, notice: Option<&str>, newline_ke
     // One column short of the edge, so the row never wraps.
     let row = beside(&left, &right, cols - 1, notice.is_some());
     let mut footer = format!("\n{}\n{row}", rule(cols));
-    if let Some(goal) = goal_row(cols) {
-        footer.push_str(&format!("\n{goal}"));
+    for badge in badge_rows(cols) {
+        footer.push_str(&format!("\n{badge}"));
     }
     Footer(footer)
 }
@@ -499,7 +604,7 @@ pub fn typing_box<'a>(
     }
     let keys = style(keys.join(" \u{00B7} ")).dim().to_string();
     lines.push(beside(&row, &keys, cols - 1, false));
-    lines.extend(goal_row(cols));
+    lines.extend(badge_rows(cols));
     lines.join("\n")
 }
 
@@ -1161,6 +1266,65 @@ mod tests {
         );
         // A narrow terminal cuts the row rather than wrapping it.
         assert!(console::measure_text_width(&line(Some(set), 12)) <= 11);
+    }
+
+    #[test]
+    fn enforced_logging_shows_where_rows_go_and_how_the_last_went() {
+        let now = chrono::Utc::now();
+        let health = |ok: bool, holding: bool| Health {
+            socket: PathBuf::from("/run/rt/raw/capture.sock"),
+            last: Some(capture::Last {
+                ok,
+                at: now - chrono::Duration::seconds(4),
+                error: (!ok).then(|| "could not connect".to_string()),
+            }),
+            holding,
+        };
+        let line = |health: &Health, cols| {
+            console::strip_ansi_codes(&capture_line(health, now, cols)).into_owned()
+        };
+        let logged = health(true, false);
+        assert_eq!(
+            line(&logged, 100),
+            "  \u{25CF} tmux logging enforced \u{00B7} /run/rt/raw/capture.sock \u{00B7} logged 4s ago"
+        );
+        assert_eq!(capture_color(&logged), Color::Green);
+        let missed = health(false, true);
+        assert_eq!(
+            line(&missed, 100),
+            "  \u{25CF} tmux logging enforced \u{00B7} /run/rt/raw/capture.sock \u{00B7} missed a row 4s ago \u{00B7} rows held"
+        );
+        assert_eq!(capture_color(&missed), Color::Red);
+        assert_eq!(capture_color(&health(true, true)), Color::Yellow);
+        assert!(console::measure_text_width(&line(&logged, 30)) <= 29);
+
+        let status = capture_status(true, &missed, 2, now);
+        assert_eq!(status[0], "tmux logging is enforced");
+        assert_eq!(status[1], "Capture: /run/rt/raw/capture.sock");
+        assert!(
+            status[2].starts_with("Last row: missed at ")
+                && status[2].ends_with(", 4s ago: could not connect"),
+            "{}",
+            status[2]
+        );
+        assert_eq!(
+            status[3],
+            "Held: 2 rows, sent as message rows once the capture takes a row again"
+        );
+        let fresh = Health {
+            last: None,
+            holding: false,
+            ..logged
+        };
+        let status = capture_status(false, &fresh, 0, now);
+        assert_eq!(
+            (status[0].as_str(), status[2].as_str(), status[3].as_str()),
+            (
+                "tmux logging is not enforced",
+                "Last row: none yet",
+                "Held: none"
+            )
+        );
     }
 
     #[test]

@@ -21,12 +21,29 @@
 //! (`cmd`, `cwd`; `cmd`, `rc`, `stdout`, `stderr`); another tool's are capped at 64 KiB
 //! and submitted as well as they can be, as the shell is the one that must not run
 //! unlogged.
+//!
+//! `/tmux-logging-enforced` turns the mode on or off for the rest of a session, with a
+//! marker row each way (`enforced from here`, `released`), since a session may start with
+//! a person at the keyboard and be handed to the agent later ([`enforce`], [`release`]).
+//!
+//! Each hook runs as a process of its own, so what the capture last did with a row, and
+//! the rows it missed, are kept on disk, one store per socket in rabies's data directory
+//! (on a tmpfs where `XDG_DATA_HOME` points to one), shared by every hook that submits
+//! to it, rabies's or Claude Code's ([`health`]). The status row under rabies's input box
+//! reads it. A row the capture misses is held there, and once the capture acknowledges a
+//! row again, the held rows follow as `message` rows, `{"text", "row"}`: what came of the
+//! call, and the row as it would have gone.
 
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
 use serde_json::{json, Value};
+
+use crate::config::paths::Paths;
 
 /// The setting that turns the mode on, `RABIES_TMUX_LOGGING_ENFORCED` by its user name.
 pub const ENFORCED_KEY: &str = "GOOSE_TMUX_LOGGING_ENFORCED";
@@ -39,12 +56,23 @@ pub const HOOK_ENV: &str = "RABIES_HOOK";
 const DEADLINE: Duration = Duration::from_secs(5);
 /// The most of another tool's input or result a row carries.
 const CAP: usize = 64 * 1024;
+/// Past this many bytes of rows held for the capture, a row is held with its data capped
+/// as another tool's is.
+const HOLD_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// `/tmux-logging-enforced`'s word for the rest of this process, over the setting: 0
+/// leaves it to the setting, 1 is on and 2 is off.
+static TOGGLED: AtomicU8 = AtomicU8::new(0);
 
 /// Whether this run is in tmux logging enforced mode.
 pub fn enforced() -> bool {
-    crate::config::Config::global()
-        .get_param::<bool>(ENFORCED_KEY)
-        .unwrap_or(false)
+    match TOGGLED.load(Ordering::SeqCst) {
+        1 => true,
+        2 => false,
+        _ => crate::config::Config::global()
+            .get_param::<bool>(ENFORCED_KEY)
+            .unwrap_or(false),
+    }
 }
 
 /// The `source` of a hook's rows: `rabies` when rabies runs it, else `claude-code`.
@@ -76,15 +104,272 @@ pub fn row(source: &str, kind: &str, session: &str, data: Value) -> Value {
     json!({
         "source": source,
         "kind": kind,
-        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "ts": now(),
         "session": session,
         "data": data,
     })
 }
 
-/// Submits `row` and waits for its acknowledgement.
-pub async fn submit(row: &Value) -> Result<()> {
-    submit_to(&socket(), row, DEADLINE).await
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Submits `row`, waits for its acknowledgement and keeps what came of it for the status
+/// row. Once the capture acknowledges it, the rows held for the capture follow; a row it
+/// misses is held, with `then` saying what came of the call, unless `then` is `None`.
+async fn log(row: &Value, then: Option<&str>) -> Result<()> {
+    let socket = socket();
+    let store = Store::of(&socket);
+    let submitted = submit_to(&socket, row, DEADLINE).await;
+    store.note(submitted.as_ref().err());
+    match (&submitted, then) {
+        (Ok(()), _) => store.flush(&socket).await,
+        (Err(error), Some(then)) => store.hold(row, &format!("{error:#}"), then),
+        (Err(_), None) => {}
+    }
+    submitted
+}
+
+/// What the capture last did with a row, as the status row and `/tmux-logging-enforced
+/// status` show it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Health {
+    pub socket: PathBuf,
+    /// The last row any hook submitted to it, if one has.
+    pub last: Option<Last>,
+    /// Whether rows it missed are held for it.
+    pub holding: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Last {
+    /// Whether it was acknowledged.
+    pub ok: bool,
+    pub at: DateTime<Utc>,
+    /// Why not, when it wasn't.
+    pub error: Option<String>,
+}
+
+/// How the capture at the socket is doing.
+pub fn health() -> Health {
+    let socket = socket();
+    let store = Store::of(&socket);
+    let last = std::fs::read_to_string(&store.last)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok());
+    let holding = store
+        .held_files()
+        .iter()
+        .any(|path| std::fs::metadata(path).is_ok_and(|meta| meta.len() > 0));
+    Health {
+        socket,
+        last,
+        holding,
+    }
+}
+
+/// How many rows are held for the capture at the socket.
+pub fn held() -> usize {
+    Store::of(&socket())
+        .held_files()
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+        .sum()
+}
+
+/// The store for one socket, in rabies's data directory: `<socket>.json`, what the
+/// capture did with the last row, and `<socket>.held`, the rows it missed, one per line,
+/// the socket's path escaped as a file name.
+struct Store {
+    dir: PathBuf,
+    name: String,
+    last: PathBuf,
+    held: PathBuf,
+}
+
+impl Store {
+    fn of(socket: &Path) -> Self {
+        let dir = Paths::data_dir().join("capture");
+        let name = socket
+            .to_string_lossy()
+            .replace('%', "%25")
+            .replace('/', "%2F");
+        Self {
+            last: dir.join(format!("{name}.json")),
+            held: dir.join(format!("{name}.held")),
+            dir,
+            name,
+        }
+    }
+
+    /// Keeps what came of the last row: acknowledged, or missed and why.
+    fn note(&self, error: Option<&anyhow::Error>) {
+        let last = json!({
+            "ok": error.is_none(),
+            "at": now(),
+            "error": error.map(|error| format!("{error:#}")),
+        });
+        let _ = std::fs::create_dir_all(&self.dir);
+        let temp = self
+            .dir
+            .join(format!("{}.json.{}", self.name, std::process::id()));
+        if std::fs::write(&temp, last.to_string()).is_ok() {
+            let _ = std::fs::rename(&temp, &self.last);
+        }
+    }
+
+    /// Holds a row the capture missed, with why and what came of the call. Only the owner
+    /// can read the file, since a row holds a command's whole output.
+    fn hold(&self, row: &Value, error: &str, then: &str) {
+        use std::io::Write;
+        let mut row = row.clone();
+        if std::fs::metadata(&self.held).map_or(0, |meta| meta.len()) > HOLD_LIMIT {
+            row["data"] = capped(&row["data"]);
+        }
+        let held = json!({
+            "text": format!("The capture missed this row: {error}. {then}"),
+            "row": row,
+        });
+        let _ = std::fs::create_dir_all(&self.dir);
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options
+            .open(&self.held)
+            .and_then(|mut file| file.write_all(format!("{held}\n").as_bytes()));
+        if let Err(error) = written {
+            tracing::warn!(path = %self.held.display(), %error, "could not hold a row for the capture");
+        }
+    }
+
+    /// The held file and those hooks have taken from it to hand over ([`Store::claim`]).
+    fn held_files(&self) -> Vec<PathBuf> {
+        let taken = format!("{}.held.", self.name);
+        let mut files = vec![self.held.clone()];
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            files.extend(
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with(&taken))
+                    .map(|entry| entry.path()),
+            );
+        }
+        files
+    }
+
+    /// Takes the held rows for this process to hand over, so no other hook sends them
+    /// too: the held file, and what a hook that died while handing rows over had taken,
+    /// each renamed to `<socket>.held.<pid>.<n>`.
+    fn claim(&self) -> Vec<PathBuf> {
+        let me = std::process::id();
+        let taken = format!("{}.held.", self.name);
+        let mut sources = vec![self.held.clone()];
+        sources.extend(self.held_files().into_iter().skip(1).filter(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .and_then(|name| {
+                    let rest = name.strip_prefix(&taken)?.to_string();
+                    rest.split('.').next()?.parse::<u32>().ok()
+                })
+                .is_some_and(|pid| pid != me && !alive(pid))
+        }));
+        sources
+            .into_iter()
+            .enumerate()
+            .filter_map(|(n, source)| {
+                let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+                let mine = self.dir.join(format!("{taken}{me}.{nanos}{n}"));
+                std::fs::rename(&source, &mine).ok().map(|()| mine)
+            })
+            .collect()
+    }
+
+    /// Hands the capture the rows held for it, as `message` rows, for up to [`DEADLINE`]
+    /// in all; what it doesn't take stays held. A row cut off on the way is held again,
+    /// so the capture may get it twice but never not at all.
+    async fn flush(&self, socket: &Path) {
+        let claimed = self.claim();
+        if claimed.is_empty() {
+            return;
+        }
+        let lines: Vec<String> = claimed
+            .iter()
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .flat_map(|text| {
+                text.lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let started = Instant::now();
+        let mut kept = Vec::new();
+        let mut lines = lines.into_iter();
+        while let Some(line) = lines.next() {
+            let left = DEADLINE.saturating_sub(started.elapsed());
+            let Ok(held) = serde_json::from_str::<Value>(&line) else {
+                tracing::warn!("dropped a held capture row that is not JSON");
+                continue;
+            };
+            let source = held["row"]["source"]
+                .as_str()
+                .unwrap_or("rabies")
+                .to_string();
+            let session = held["row"]["session"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let message = row(&source, "message", &session, held);
+            // What stays held shows on the status row; the next row says how the capture
+            // is doing.
+            if left.is_zero() || submit_to(socket, &message, left).await.is_err() {
+                kept.push(line);
+                kept.extend(lines);
+                break;
+            }
+        }
+        self.rehold(&kept);
+        for path in claimed {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Puts rows a hand-over didn't get through back in the held file.
+    fn rehold(&self, lines: &[String]) {
+        use std::io::Write;
+        if lines.is_empty() {
+            return;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        if let Err(error) = options
+            .open(&self.held)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+        {
+            tracing::warn!(path = %self.held.display(), %error, "could not hold rows for the capture again");
+        }
+    }
+}
+
+/// Whether process `pid` is still running.
+#[cfg(unix)]
+fn alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 sends nothing; it only asks whether the process exists.
+    let found = unsafe { libc::kill(pid, 0) } == 0;
+    found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn alive(_pid: u32) -> bool {
+    true
 }
 
 #[cfg(unix)]
@@ -120,26 +405,54 @@ async fn submit_to(_socket: &std::path::Path, _row: &Value, _deadline: Duration)
     bail!("the capture is a unix socket, and this system has none")
 }
 
+fn marker(session: &str, text: &str) -> Value {
+    row("rabies", "message", session, json!({ "text": text }))
+}
+
 /// The first row of an enforced run, which must be acknowledged before it starts.
 pub async fn start(session: &str) -> Result<()> {
-    let first = row(
-        "rabies",
-        "message",
-        session,
-        json!({ "text": "enforced from here" }),
-    );
-    submit(&first).await.with_context(|| {
-        format!(
-            "tmux logging is enforced, and the capture at {} did not take a first row",
-            socket().display()
-        )
-    })
+    log(&marker(session, "enforced from here"), None)
+        .await
+        .with_context(|| {
+            format!(
+                "tmux logging is enforced, and the capture at {} did not take a first row",
+                socket().display()
+            )
+        })
+}
+
+/// `/tmux-logging-enforced on`: enforced from here, once the capture acknowledges the
+/// marker row.
+pub async fn enforce(session: &str) -> Result<()> {
+    log(&marker(session, "enforced from here"), None)
+        .await
+        .with_context(|| {
+            format!(
+                "tmux logging is not enforced: the capture at {} did not take the marker row",
+                socket().display()
+            )
+        })?;
+    TOGGLED.store(1, Ordering::SeqCst);
+    Ok(())
+}
+
+/// `/tmux-logging-enforced off`: released from here, after the marker row. The mode is
+/// off whatever the capture does; a marker it misses is held for it.
+pub async fn release(session: &str) -> Result<()> {
+    let logged = log(
+        &marker(session, "released"),
+        Some("Logging was released all the same."),
+    )
+    .await;
+    TOGGLED.store(2, Ordering::SeqCst);
+    logged
 }
 
 /// What a hook's run of `rabies capture-hook` does with its `input`: the exit code, and
 /// what it says on stderr. A shell command whose row isn't acknowledged is refused
 /// (exit 2, as a `PreToolUse` hook refuses); a result that isn't is told to the model,
-/// since the command already ran; another tool's call goes ahead.
+/// since the command already ran; another tool's call goes ahead. Any row the capture
+/// misses is held for it.
 pub async fn hook(input: &str, source: &str) -> (i32, String) {
     let Ok(input) = serde_json::from_str::<Value>(input) else {
         return (
@@ -151,7 +464,12 @@ pub async fn hook(input: &str, source: &str) -> (i32, String) {
         return (0, String::new());
     };
     let session = input["session_id"].as_str().unwrap_or_default();
-    let Err(error) = submit(&row(source, kind, session, data)).await else {
+    let then = match kind {
+        "tool_call" if required => "The command was refused and did not run.",
+        "tool_call" => "The call went ahead.",
+        _ => "The call had already run.",
+    };
+    let Err(error) = log(&row(source, kind, session, data), Some(then)).await else {
         return (0, String::new());
     };
     let socket = socket();
@@ -169,7 +487,8 @@ pub async fn hook(input: &str, source: &str) -> (i32, String) {
             2,
             format!(
                 "tmux logging is enforced and the capture at {} did not acknowledge this \
-                 result ({error:#}); the command ran, and its result is not in the log.",
+                 result ({error:#}); the command ran, and its result goes in the log late, \
+                 once the capture takes a row again.",
                 socket.display()
             ),
         ),
@@ -283,7 +602,16 @@ mod tests {
             .tempdir_in("/tmp")
             .unwrap();
         let path = dir.path().join("c.sock");
-        let listener = UnixListener::bind(&path).unwrap();
+        let received = capture_at(&path, answer);
+        (dir, path, received)
+    }
+
+    /// A capture at `path`, as [`capture`] makes one.
+    fn capture_at(
+        path: &Path,
+        answer: Option<&'static str>,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+        let listener = UnixListener::bind(path).unwrap();
         let (lines, received) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -303,7 +631,147 @@ mod tests {
                 });
             }
         });
-        (dir, path, received)
+        received
+    }
+
+    /// The lines a capture has read so far.
+    fn read_so_far(lines: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<Value> {
+        std::iter::from_fn(|| lines.try_recv().ok())
+            .map(|line| serde_json::from_str(&line).unwrap())
+            .collect()
+    }
+
+    /// Leaves the mode to the setting again when a test that toggled it ends.
+    struct Untoggle;
+
+    impl Drop for Untoggle {
+        fn drop(&mut self) {
+            TOGGLED.store(0, Ordering::SeqCst);
+        }
+    }
+
+    // Under serial_test's lock too, which the tests that move the data root without the
+    // env lock take.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_missed_row_is_held_and_follows_the_next_acknowledged_one_as_a_message() {
+        let dir = tempfile::Builder::new()
+            .prefix("cap")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = dir.path().join("c.sock");
+        let root = dir.path().join("root");
+        let _env = env_lock::lock_env([
+            (SOCKET_ENV, Some(path.to_str().unwrap())),
+            ("GOOSE_PATH_ROOT", Some(root.to_str().unwrap())),
+            ("RABIES_PATH_ROOT", None),
+        ]);
+
+        // No capture: the result is held, and so is the shell call it refuses.
+        let result = r#"{"session_id":"s1","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"seq 3"},"tool_response":{"stdout":"1\n2\n3\n","exit_code":0}}"#;
+        assert_eq!(hook(result, "rabies").await.0, 2);
+        let call = r#"{"session_id":"s2","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"touch x"}}"#;
+        assert_eq!(hook(call, "claude-code").await.0, 2);
+        let missed = health();
+        assert_eq!(missed.socket, path);
+        let last = missed.last.unwrap();
+        assert!(!last.ok && last.error.unwrap().contains("could not connect"));
+        assert!(missed.holding);
+        assert_eq!(held(), 2);
+
+        // Rows a hook that died had taken to hand over are handed over too.
+        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        dead.wait().unwrap();
+        let store = Store::of(&path);
+        let orphan = store
+            .dir
+            .join(format!("{}.held.{}.1", store.name, dead.id()));
+        let stray = json!({"text": "The capture missed this row: gone. The call went ahead.",
+            "row": row("rabies", "tool_call", "s3", json!({"tool": "Write"}))});
+        std::fs::write(&orphan, format!("{stray}\n")).unwrap();
+        assert_eq!(held(), 3);
+
+        // The capture is back: the next row goes first, then each held one as a message.
+        let mut lines = capture_at(&path, Some("OK\n"));
+        let write = r#"{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{}}"#;
+        assert_eq!(hook(write, "rabies").await, (0, String::new()));
+        let rows = read_so_far(&mut lines);
+        assert_eq!(rows.len(), 4, "{rows:#?}");
+        assert_eq!(rows[0]["kind"], "tool_call");
+        assert_eq!(rows[0]["data"]["tool"], "Write");
+        let late = &rows[1];
+        assert_eq!(
+            (&late["kind"], &late["source"], &late["session"]),
+            (&json!("message"), &json!("rabies"), &json!("s1"))
+        );
+        let text = late["data"]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("The capture missed this row: could not connect")
+                && text.ends_with("The call had already run."),
+            "{text}"
+        );
+        assert_eq!(late["data"]["row"]["data"]["stdout"], "1\n2\n3\n");
+        let refused = &rows[2]["data"];
+        assert_eq!(rows[2]["source"], "claude-code");
+        assert!(refused["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("The command was refused and did not run."));
+        assert_eq!(refused["row"]["data"]["cmd"], "touch x");
+        assert_eq!(rows[3]["session"], "s3");
+        let back = health();
+        assert!(back.last.unwrap().ok && !back.holding);
+        assert_eq!(held(), 0);
+        assert!(!orphan.exists());
+    }
+
+    // Under serial_test's lock too, which the tests that move the data root without the
+    // env lock take.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_mode_turns_on_and_off_with_a_marker_row_each_way() {
+        let _untoggle = Untoggle;
+        let (dir, path, mut lines) = capture(Some("OK\n"));
+        let root = tempfile::tempdir().unwrap();
+        let _env = env_lock::lock_env([
+            (SOCKET_ENV, Some(path.to_str().unwrap())),
+            ("GOOSE_PATH_ROOT", Some(root.path().to_str().unwrap())),
+            ("RABIES_PATH_ROOT", None),
+            ("RABIES_TMUX_LOGGING_ENFORCED", None),
+            (ENFORCED_KEY, None),
+        ]);
+        assert!(!enforced());
+        enforce("s1").await.unwrap();
+        assert!(enforced());
+        release("s1").await.unwrap();
+        assert!(!enforced());
+        let markers: Vec<_> = read_so_far(&mut lines)
+            .iter()
+            .map(|row| (row["kind"].clone(), row["data"]["text"].clone()))
+            .collect();
+        assert_eq!(
+            markers,
+            [
+                (json!("message"), json!("enforced from here")),
+                (json!("message"), json!("released")),
+            ]
+        );
+
+        // Without a capture, the mode doesn't turn on; it turns off, and the marker waits.
+        drop(dir);
+        let error = enforce("s1").await.unwrap_err();
+        assert!(!enforced());
+        let said = format!("{error:#}");
+        assert!(
+            said.starts_with("tmux logging is not enforced")
+                && said.contains(path.to_str().unwrap()),
+            "{said}"
+        );
+        TOGGLED.store(1, Ordering::SeqCst);
+        let released = release("s1").await;
+        assert!(released.is_err());
+        assert!(!enforced());
+        assert_eq!(held(), 1);
     }
 
     #[tokio::test]
@@ -428,7 +896,7 @@ mod tests {
         let result = r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"ls"},"tool_response":{}}"#;
         let (code, said) = hook(result, "rabies").await;
         assert_eq!(code, 2);
-        assert!(said.contains("not in the log"), "{said}");
+        assert!(said.contains("goes in the log late"), "{said}");
         assert_eq!(hook("not json", "rabies").await.0, 2);
     }
 }

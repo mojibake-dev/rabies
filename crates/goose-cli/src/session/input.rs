@@ -53,6 +53,9 @@ pub enum InputResult {
     Effort(String),
     /// rabies: `/autocompact`, with what follows it (empty shows the window).
     AutoCompact(String),
+    /// rabies: `/tmux-logging-enforced`, with what follows it (`on`, `off`, `status`;
+    /// empty turns it the other way).
+    TmuxLogging(String),
 }
 
 #[derive(Debug)]
@@ -572,6 +575,9 @@ pub(super) fn handle_slash_command(input: &str) -> Option<InputResult> {
                     .to_string(),
             ))
         }
+        s if s == "/tmux-logging-enforced" || s.starts_with("/tmux-logging-enforced ") => Some(
+            InputResult::TmuxLogging(argument(s, "/tmux-logging-enforced").unwrap_or_default()),
+        ),
         s if s == "/effort" || s.starts_with("/effort ") => Some(InputResult::Effort(
             s.strip_prefix("/effort")
                 .unwrap_or_default()
@@ -749,6 +755,7 @@ fn help_text() -> String {
 /mode [name] - Pick the mode from a list, or name it ({modes}); saved for the next sessions, except plan
 /effort [level] - Pick how hard the model thinks, or name it (off, low, medium, high, max; max is the default); /effort ultra turns ultra mode on or off
 /autocompact [tokens] - Show the window compaction works in, set it (500k, 1M) or go back to the model's default (auto)
+/tmux-logging-enforced [on|off|status] - Submit every tool call to the capture at RT_CAPTURE_SOCKET first, from here on, or stop; status shows where rows go and how the last one went
 /plan [task] - Plan mode for this session, optionally starting on a task
 /rename <name> - Rename this session
 /resume [name or id] - Continue an earlier session, picked from a list if not named
@@ -955,6 +962,22 @@ mod tests {
             handle_slash_command("/new"),
             Some(InputResult::New)
         ));
+    }
+
+    #[test]
+    fn tmux_logging_enforced_takes_on_off_status_or_nothing() {
+        for (typed, args) in [
+            ("/tmux-logging-enforced", ""),
+            ("/tmux-logging-enforced on", "on"),
+            ("/tmux-logging-enforced  off ", "off"),
+            ("/tmux-logging-enforced status", "status"),
+        ] {
+            assert!(
+                matches!(handle_slash_command(typed), Some(InputResult::TmuxLogging(ref got)) if got == args),
+                "{typed}"
+            );
+        }
+        assert!(handle_slash_command("/tmux-logging-enforcedx").is_none());
     }
 
     #[test]
