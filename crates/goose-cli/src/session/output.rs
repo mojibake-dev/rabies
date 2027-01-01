@@ -336,10 +336,7 @@ pub fn render_message_with_state(
                 println!("Image: [data: {}, type: {}]", image.data, image.mime_type);
             }
             MessageContent::Thinking(t) => render_thinking(&t.thinking, theme),
-            MessageContent::RedactedThinking(_) => {
-                println!("\n{}", style("Thinking:").dim().italic());
-                print_markdown("Thinking was redacted", theme);
-            }
+            MessageContent::RedactedThinking(_) => render_redacted_thinking(theme),
             MessageContent::SystemNotification(notification) => {
                 match notification.notification_type {
                     SystemNotificationType::ThinkingMessage
@@ -432,8 +429,7 @@ pub fn render_message_streaming(
             }
             MessageContent::RedactedThinking(_) => {
                 flush_markdown_buffer(buffer, theme);
-                println!("\n{}", style("Thinking:").dim().italic());
-                print_markdown("Thinking was redacted", theme);
+                render_redacted_thinking(theme);
             }
             MessageContent::SystemNotification(notification) => {
                 match notification.notification_type {
@@ -554,6 +550,14 @@ fn render_thinking(text: &str, theme: Theme) {
     if should_show_thinking() && !text.is_empty() {
         println!("\n{}", style("Thinking:").dim().italic());
         print_markdown(text, theme);
+    }
+}
+
+fn render_redacted_thinking(theme: Theme) {
+    if should_show_thinking() {
+        println!("\n{}", style("Thinking:").dim().italic());
+        print_markdown("Thinking was redacted", theme);
+        println!();
     }
 }
 

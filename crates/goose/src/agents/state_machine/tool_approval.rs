@@ -1,10 +1,14 @@
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use async_trait::async_trait;
 use oi_kit_agent::tool_approval::{ApprovalDecision, ToolApproval};
+use rmcp::model::{CallToolRequestParams, JsonObject};
 
 use crate::agents::tool_execution::DECLINED_RESPONSE;
+use crate::agents::tool_snapshot::ToolSnapshot;
+use crate::agents::StateMachineServices;
 use crate::config::permission::PermissionLevel;
 use crate::config::GooseMode;
 
@@ -21,14 +25,24 @@ use crate::tool_inspection::{
     get_security_finding_id_from_results, InspectionAction, InspectionResult, ToolInspectionManager,
 };
 
+const SECURITY_FINDING_ID_KEY: &str = "goose.security_finding_id";
+
 pub struct GooseToolApproval<'a> {
     tool_inspection_manager: &'a ToolInspectionManager,
+    tools: Arc<Mutex<Option<Arc<ToolSnapshot>>>>,
+    services: Arc<StateMachineServices>,
 }
 
 impl<'a> GooseToolApproval<'a> {
-    pub fn new(tool_inspection_manager: &'a ToolInspectionManager) -> Self {
+    pub fn new(
+        tool_inspection_manager: &'a ToolInspectionManager,
+        tools: Arc<Mutex<Option<Arc<ToolSnapshot>>>>,
+        services: Arc<StateMachineServices>,
+    ) -> Self {
         Self {
             tool_inspection_manager,
+            tools,
+            services,
         }
     }
 }
@@ -54,7 +68,7 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
         let to_inspect: Vec<ToolRequest> =
             requests.iter().map(|request| (*request).clone()).collect();
         if to_inspect.is_empty() {
-            return Ok(requests.iter().map(|_| ApprovalDecision::Allow).collect());
+            return Ok(Vec::new());
         }
 
         let inspection_results = self
@@ -104,16 +118,36 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
                     get_security_finding_id_from_results(&request.id, &inspection_results)
                 {
                     tracing::info!(
-                        monotonic_counter.goose.prompt_injection_user_decisions = 1,
                         security.event_type = "approval_request",
                         security.finding_id = %finding_id,
                         tool.request_id = %request.id,
                         "security finding: approval requested"
                     );
-                }
-                ApprovalDecision::Ask { prompt }
-            })
-            .collect())
+                    serde_json::json!({ SECURITY_FINDING_ID_KEY: finding_id })
+                });
+            decisions.push(ApprovalDecision::Ask { prompt, metadata });
+        }
+        Ok(decisions)
+    }
+
+    fn confirmation_arguments(
+        &self,
+        session: &Session,
+        request_id: &str,
+        call: &CallToolRequestParams,
+    ) -> JsonObject {
+        let mut arguments = call.arguments.clone().unwrap_or_default();
+        if call.name == "write" {
+            let tools = self.tools.lock().expect("tool snapshot unavailable");
+            if let Some(path) = tools
+                .as_ref()
+                .filter(|tools| tools.scope_id() == session.id)
+                .and_then(|tools| tools.approved_write_path(request_id))
+            {
+                arguments.insert("path".into(), path.into());
+            }
+        }
+        arguments
     }
 
     async fn on_confirmation(
@@ -121,6 +155,7 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
         session: &Session,
         request: &ToolRequest,
         permission: &Permission,
+        metadata: Option<&serde_json::Value>,
     ) -> Result<()> {
         // rabies: plan mode asks about a server's tool only whether it reads, so "always"
         // there puts it on the user's read-only list, not among the tools always allowed
@@ -141,6 +176,21 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
         let Ok(tool_call) = &request.tool_call else {
             return Ok(());
         };
+        if level == PermissionLevel::AlwaysAllow && tool_call.name == "write" {
+            let tools = self
+                .tools
+                .lock()
+                .expect("tool snapshot unavailable")
+                .clone();
+            let Some(tools) = tools.filter(|tools| tools.scope_id() == session.id) else {
+                return Ok(());
+            };
+            if tools.is_builtin_write(tool_call).await {
+                // A write whose destination changed must still ask before a new attempt.
+                tools.always_allow_approved_write(&request.id, &self.services.permission_manager);
+                return Ok(());
+            }
+        }
         self.tool_inspection_manager
             .update_permission_manager(&tool_call.name, level)
             .await;

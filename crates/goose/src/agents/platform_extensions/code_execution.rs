@@ -41,7 +41,8 @@ struct ToolGraphNode {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ExecuteWithToolGraph {
-    /// JavaScript defining async function run(). Await tools.call(name, arguments).
+    /// JavaScript defining async function run(). Goose calls run() automatically.
+    /// Do not call run() yourself. Await tools.call(name, arguments) inside run().
     code: String,
     /// Optional DAG of tool calls for desktop display.
     #[serde(default)]

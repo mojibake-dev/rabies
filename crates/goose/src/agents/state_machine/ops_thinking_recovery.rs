@@ -9,7 +9,8 @@ use tracing::warn;
 
 use crate::agents::state_machine::effects::GooseEffect;
 use crate::agents::state_machine::{
-    applied, ends_turn, messages_since_kickoff, not_applicable, Emitter, Operation, OperationResult,
+    applied, ends_turn, messages_since_kickoff, not_applicable, yielded_with, Emitter, Operation,
+    OperationResult,
 };
 use crate::conversation::message::{Message, MessageContent};
 use crate::conversation::Conversation;
@@ -153,7 +154,7 @@ impl Operation<Session, GooseEffect> for ThinkingRecoveryOperation {
                 .with_text(THINKING_ONLY_TURN_MESSAGE)
                 .with_visibility(true, false);
             let message = emit.message(message);
-            applied([message.into()])
+            yielded_with([message.into()])
         }
     }
 }

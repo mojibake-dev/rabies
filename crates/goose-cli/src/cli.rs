@@ -295,6 +295,17 @@ pub struct InputOptions {
     )]
     pub system: Option<String>,
 
+    /// Read the additional system prompt from a file
+    #[arg(
+        long = "system-file",
+        value_name = "FILE",
+        help = "Read the additional system prompt from a file",
+        long_help = "Like --system, but the text is read from FILE, so long or multiline instructions do not have to fit in one command-line argument",
+        conflicts_with = "system",
+        conflicts_with = "recipe"
+    )]
+    pub system_file: Option<String>,
+
     #[arg(
         long,
         value_name = "KEY=VALUE",
@@ -2135,6 +2146,17 @@ async fn log_session_completion(
     }
 }
 
+/// The additional system prompt of a run: `--system`, or the contents of
+/// `--system-file` (the two conflict, so at most one is set).
+fn additional_system_prompt(input_opts: &InputOptions) -> Result<Option<String>> {
+    match &input_opts.system_file {
+        Some(file) => std::fs::read_to_string(file)
+            .map(Some)
+            .map_err(|err| anyhow::anyhow!("Cannot read --system-file {file}: {err}")),
+        None => Ok(input_opts.system.clone()),
+    }
+}
+
 fn parse_run_input(
     input_opts: &InputOptions,
     quiet: bool,
@@ -2152,7 +2174,7 @@ fn parse_run_input(
             Ok(Some((
                 InputConfig {
                     contents: Some(contents),
-                    additional_system_prompt: input_opts.system.clone(),
+                    additional_system_prompt: additional_system_prompt(input_opts)?,
                 },
                 None,
             )))
@@ -2168,7 +2190,7 @@ fn parse_run_input(
             Ok(Some((
                 InputConfig {
                     contents: Some(contents),
-                    additional_system_prompt: None,
+                    additional_system_prompt: additional_system_prompt(input_opts)?,
                 },
                 None,
             )))
@@ -2176,7 +2198,7 @@ fn parse_run_input(
         (_, Some(text), _) => Ok(Some((
             InputConfig {
                 contents: Some(text.clone()),
-                additional_system_prompt: input_opts.system.clone(),
+                additional_system_prompt: additional_system_prompt(input_opts)?,
             },
             None,
         ))),
