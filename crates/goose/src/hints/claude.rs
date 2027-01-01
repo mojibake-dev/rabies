@@ -59,7 +59,7 @@ pub(crate) fn memory_dir(dir: &Path) -> PathBuf {
 }
 
 /// A project's path as Claude Code names its folder: every character but an ASCII letter
-/// or digit as `-`, so `/Users/eli/.pi` is `-Users-eli--pi`.
+/// or digit as `-`, so `/Users/me/.pi` is `-Users-me--pi`.
 fn project_folder_name(project: &Path) -> String {
     project
         .to_string_lossy()
@@ -399,12 +399,12 @@ mod tests {
     #[test]
     fn a_project_folder_is_named_as_claude_code_names_it() {
         assert_eq!(
-            project_folder_name(Path::new("/Users/eli/Code/mojibake/thuum")),
-            "-Users-eli-Code-mojibake-thuum"
+            project_folder_name(Path::new("/Users/me/Code/games/server")),
+            "-Users-me-Code-games-server"
         );
         assert_eq!(
-            project_folder_name(Path::new("/Users/eli/.pi/claude-bridge")),
-            "-Users-eli--pi-claude-bridge"
+            project_folder_name(Path::new("/Users/me/.pi/claude-bridge")),
+            "-Users-me--pi-claude-bridge"
         );
         assert_eq!(
             project_folder_name(Path::new("/a/Project O.R.C.A Zine")),
